@@ -1,0 +1,178 @@
+import Foundation
+import SwiftUI
+
+/// User-tunable settings, persisted to UserDefaults. Bindings flow through @Published so
+/// SwiftUI views update when settings change.
+@MainActor
+final class AppSettings: ObservableObject {
+    @Published var claudePath: String { didSet { defaults.set(claudePath, forKey: Keys.claudePath) } }
+    @Published var pythonPath: String { didSet { defaults.set(pythonPath, forKey: Keys.pythonPath) } }
+    @Published var libraryDirectoryPath: String { didSet { defaults.set(libraryDirectoryPath, forKey: Keys.libraryDirectory) } }
+    @Published var defaultBudgetMode: BudgetMode { didSet { defaults.set(defaultBudgetMode.rawValue, forKey: Keys.defaultBudget) } }
+    @Published var defaultField: ResearchField { didSet { defaults.set(defaultField.rawValue, forKey: Keys.defaultField) } }
+    @Published var defaultAuthor: String { didSet { defaults.set(defaultAuthor, forKey: Keys.defaultAuthor) } }
+    @Published var defaultInstitution: String { didSet { defaults.set(defaultInstitution, forKey: Keys.defaultInstitution) } }
+    @Published var ingestModel: String { didSet { defaults.set(ingestModel, forKey: Keys.ingestModel) } }
+    @Published var reasoningModel: String { didSet { defaults.set(reasoningModel, forKey: Keys.reasoningModel) } }
+    @Published var pluginModel: String { didSet { defaults.set(pluginModel, forKey: Keys.pluginModel) } }
+
+    private let defaults: UserDefaults
+
+    private enum Keys {
+        static let claudePath = "auto_research.claudePath"
+        static let pythonPath = "auto_research.pythonPath"
+        static let libraryDirectory = "auto_research.libraryDirectory"
+        static let defaultBudget = "auto_research.defaultBudget"
+        static let defaultField = "auto_research.defaultField"
+        static let defaultAuthor = "auto_research.defaultAuthor"
+        static let defaultInstitution = "auto_research.defaultInstitution"
+        static let ingestModel = "auto_research.ingestModel"
+        static let reasoningModel = "auto_research.reasoningModel"
+        static let pluginModel = "auto_research.pluginModel"
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.claudePath = defaults.string(forKey: Keys.claudePath) ?? Self.discoverBinary("claude")
+        if let saved = defaults.string(forKey: Keys.pythonPath), Self.pythonCanImportAutoResearch(pythonPath: saved) {
+            self.pythonPath = saved
+        } else {
+            let discovered = Self.discoverPython()
+            self.pythonPath = discovered
+            defaults.set(discovered, forKey: Keys.pythonPath)
+        }
+        self.libraryDirectoryPath = defaults.string(forKey: Keys.libraryDirectory) ?? Self.defaultLibraryDirectory()
+        if let raw = defaults.string(forKey: Keys.defaultBudget), let mode = BudgetMode(rawValue: raw) {
+            self.defaultBudgetMode = mode
+        } else {
+            self.defaultBudgetMode = .caffeinatedPostDoc
+        }
+        if let raw = defaults.string(forKey: Keys.defaultField), let f = ResearchField(rawValue: raw) {
+            self.defaultField = f
+        } else {
+            self.defaultField = .econ
+        }
+        self.defaultAuthor = defaults.string(forKey: Keys.defaultAuthor) ?? NSFullUserName()
+        self.defaultInstitution = defaults.string(forKey: Keys.defaultInstitution) ?? ""
+        self.ingestModel = defaults.string(forKey: Keys.ingestModel) ?? ""
+        self.reasoningModel = defaults.string(forKey: Keys.reasoningModel) ?? ""
+        self.pluginModel = defaults.string(forKey: Keys.pluginModel) ?? ""
+    }
+
+    var libraryDirectoryURL: URL {
+        URL(fileURLWithPath: (libraryDirectoryPath as NSString).expandingTildeInPath, isDirectory: true)
+    }
+
+    func ensureLibraryDirectoryExists() throws {
+        try FileManager.default.createDirectory(at: libraryDirectoryURL, withIntermediateDirectories: true)
+    }
+
+    // MARK: - Discovery helpers
+
+    /// Default library location: ~/Documents/auto-research
+    static func defaultLibraryDirectory() -> String {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents")
+        return docs.appendingPathComponent("auto-research").path
+    }
+
+    /// Search common install locations for a Python interpreter, preferring one
+    /// that can actually import auto_research. Falls back to the first existing
+    /// interpreter so the user can see the error and fix it in Settings.
+    static func discoverPython() -> String {
+        let home = NSHomeDirectory()
+        let candidates = [
+            "\(home)/miniconda3/bin/python3",
+            "\(home)/anaconda3/bin/python3",
+            "\(home)/.pyenv/shims/python3",
+            "\(home)/.local/bin/python3",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+        ]
+        let existing = candidates.filter { FileManager.default.isExecutableFile(atPath: $0) }
+        for c in existing where pythonCanImportAutoResearch(pythonPath: c) {
+            return c
+        }
+        if let first = existing.first { return first }
+        return runWhich("python3") ?? "/usr/local/bin/python3"
+    }
+
+    /// Returns true if the given Python can `import auto_research`. Runs from /tmp so
+    /// sys.path[0] (the cwd) can't fake a successful import from a sibling source tree.
+    static func pythonCanImportAutoResearch(pythonPath: String) -> Bool {
+        guard !pythonPath.isEmpty, FileManager.default.isExecutableFile(atPath: pythonPath) else {
+            return false
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonPath)
+        proc.arguments = ["-c", "import auto_research"]
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        proc.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
+        do {
+            try proc.run()
+        } catch {
+            return false
+        }
+        proc.waitUntilExit()
+        return proc.terminationStatus == 0
+    }
+
+    /// Best-effort: locate the auto-research source repo so we can suggest the exact
+    /// `pip install -e <repo>` command. Looks adjacent to the running .app, then in a
+    /// known default Developer/ path.
+    static func discoverEngineRepoPath() -> String? {
+        let fm = FileManager.default
+        let bundle = Bundle.main.bundleURL
+        var candidates: [URL] = []
+        candidates.append(bundle.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
+        candidates.append(bundle.deletingLastPathComponent().deletingLastPathComponent())
+        candidates.append(URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Developer/2026/auto-research"))
+        for c in candidates {
+            if fm.fileExists(atPath: c.appendingPathComponent("pyproject.toml").path),
+               fm.fileExists(atPath: c.appendingPathComponent("auto_research").path) {
+                return c.path
+            }
+        }
+        return nil
+    }
+
+    /// Search common install locations for an executable.
+    static func discoverBinary(_ name: String) -> String {
+        let candidates = [
+            "/opt/homebrew/bin/\(name)",
+            "/usr/local/bin/\(name)",
+            "/usr/bin/\(name)",
+            "\(NSHomeDirectory())/.local/bin/\(name)",
+            "\(NSHomeDirectory())/miniconda3/bin/\(name)",
+            "\(NSHomeDirectory())/anaconda3/bin/\(name)",
+            "\(NSHomeDirectory())/.claude/bin/\(name)",
+        ]
+        for c in candidates {
+            if FileManager.default.isExecutableFile(atPath: c) {
+                return c
+            }
+        }
+        // Last resort — try `/usr/bin/env which`. This works in development.
+        return runWhich(name) ?? "/usr/local/bin/\(name)"
+    }
+
+    private static func runWhich(_ name: String) -> String? {
+        let proc = Process()
+        proc.launchPath = "/usr/bin/env"
+        proc.arguments = ["which", name]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+        proc.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (s?.isEmpty == false) ? s : nil
+    }
+}

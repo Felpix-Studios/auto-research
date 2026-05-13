@@ -1,0 +1,136 @@
+"""Integration test: full orchestrator run against the fake-claude binary.
+
+Skips the real `ingest` stage because pymupdf needs real PDFs. Instead, we pre-populate
+the workspace as if ingest had already run.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+import auto_research.orchestrator as orchestrator_module
+from auto_research.orchestrator import run as orchestrator_run
+from auto_research.reporters import final_report
+from auto_research.state import RunState, ThreadStatus
+from auto_research.workspace import create_workspace
+
+FAKE_CLAUDE = (Path(__file__).parent / "fixtures" / "fake_claude.py").resolve()
+
+
+@pytest.fixture
+def fake_claude_bin(tmp_path: Path) -> Path:
+    shim = tmp_path / "fake-claude"
+    shim.write_text(f"#!/bin/bash\nexec python3 {FAKE_CLAUDE} \"$@\"\n")
+    shim.chmod(0o755)
+    return shim
+
+
+def _prime_workspace_post_ingest(ws: Path) -> None:
+    # Pretend ingest already ran by writing paper_summaries.md
+    (ws / "quality_reports" / "paper_summaries.md").write_text(
+        "# Paper Summaries\n\n"
+        "## Fake Paper 1\n"
+        "- **File:** `fake1.pdf`\n"
+        "\n**Methods.** Fake methods.\n"
+        "\n**Key findings.** Fake findings.\n"
+        "\n**Identified gaps.** Fake gap.\n\n"
+        "## Fake Paper 2\n"
+        "- **File:** `fake2.pdf`\n"
+        "\n**Methods.** Fake methods.\n"
+        "\n**Key findings.** Fake findings.\n"
+        "\n**Identified gaps.** Fake gap.\n"
+    )
+
+
+def test_full_orchestrator_skipping_ingest(tmp_path: Path, fake_claude_bin: Path):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    _prime_workspace_post_ingest(ws)
+
+    # Initialize state with ingest already complete
+    state = RunState(workspace_path=str(ws), budget_mode="fast-and-dirty", stages_completed=["ingest"])
+    state.save(ws / "state.json")
+
+    rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
+    assert rc == 0
+
+    final_state = RunState.load(ws / "state.json")
+    assert final_state.status == "done"
+    assert "draft" in final_state.stages_completed
+    assert "qa_loop" in final_state.stages_completed
+    assert final_state.manuscript_path is not None
+
+    # Artifacts
+    assert (ws / "manuscripts").iterdir(), "no manuscripts produced"
+    assert (ws / "run-report.md").exists()
+    assert (ws / "CAVEATS.md").exists()
+
+    # Events log
+    events = (ws / "events.jsonl").read_text().splitlines()
+    assert len(events) > 0
+    types = {json.loads(e)["type"] for e in events}
+    assert "engine_start" in types
+    assert "engine_done" in types
+    assert "stage_start" in types
+
+
+def test_qa_loop_converges_on_pass(tmp_path: Path, fake_claude_bin: Path):
+    """The fake responds with Score 95 and zero fatal flaws — qa_loop should converge in 1 round."""
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    _prime_workspace_post_ingest(ws)
+    state = RunState(workspace_path=str(ws), budget_mode="caffeinated-post-doc", stages_completed=["ingest"])
+    state.save(ws / "state.json")
+
+    rc = orchestrator_run(ws, "caffeinated-post-doc", claude_bin=str(fake_claude_bin))
+    assert rc == 0
+
+    final = RunState.load(ws / "state.json")
+    assert final.qa_rounds_run == 1
+    assert final.quality_gate_score == 95
+    assert final.fatal_flaws_count == 0
+
+
+def test_failed_state_restarts_by_default_and_filters_old_events(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch
+):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    old_run_id = "old-run"
+    state = RunState(
+        workspace_path=str(ws),
+        budget_mode="fast-and-dirty",
+        run_id=old_run_id,
+        status=ThreadStatus.FAILED.value,
+        stages_completed=["old_stage"],
+        error="old failure",
+    )
+    state.save(ws / "state.json")
+    (ws / "events.jsonl").write_text(
+        '{"type":"claude_done","stage":"old_stage","cost_usd":999,'
+        '"tokens_in":999,"tokens_out":999,"run_id":"old-run"}\n'
+    )
+
+    def dummy_stage(state, runner, budget, emit):
+        emit.emit("info", stage="dummy", message="dummy complete")
+        return state
+
+    monkeypatch.setattr(
+        orchestrator_module,
+        "STAGES",
+        [("dummy", dummy_stage), ("report", final_report.run)],
+    )
+
+    rc = orchestrator_module.run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
+    assert rc == 0
+
+    final = RunState.load(ws / "state.json")
+    assert final.status == ThreadStatus.DONE.value
+    assert final.run_id != old_run_id
+    assert final.error is None
+    assert final.stages_completed == ["dummy", "report"]
+    report = (ws / "run-report.md").read_text()
+    assert "$999" not in report

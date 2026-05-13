@@ -1,0 +1,171 @@
+import Foundation
+
+@MainActor
+final class ThreadStore: ObservableObject {
+    @Published var threads: [ResearchThread] = []
+
+    private let settings: AppSettings
+
+    init(settings: AppSettings) {
+        self.settings = settings
+        reload()
+    }
+
+    func reload() {
+        try? settings.ensureLibraryDirectoryExists()
+        let fm = FileManager.default
+        let libURL = settings.libraryDirectoryURL
+        let contents = (try? fm.contentsOfDirectory(
+            at: libURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        var loaded: [ResearchThread] = []
+        for url in contents {
+            if url.lastPathComponent.hasPrefix(".") { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            loaded.append(ResearchThread(workspaceURL: url))
+        }
+        loaded.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        self.threads = loaded
+    }
+
+    func createThread(
+        name: String,
+        field: ResearchField,
+        budget: BudgetMode,
+        pdfURLs: [URL]
+    ) throws -> ResearchThread {
+        let slug = Self.slugify(name)
+        guard !slug.isEmpty else {
+            throw NSError(
+                domain: "AutoResearch",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Name produced an empty slug; pick a name with at least one alphanumeric character."]
+            )
+        }
+
+        try settings.ensureLibraryDirectoryExists()
+        let workspaceURL = settings.libraryDirectoryURL.appendingPathComponent(slug, isDirectory: true)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: workspaceURL.path) {
+            let stateJSON = workspaceURL.appendingPathComponent("state.json")
+            if fm.fileExists(atPath: stateJSON.path) {
+                throw NSError(
+                    domain: "AutoResearch",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "A thread named '\(slug)' already exists."]
+                )
+            }
+            try? fm.removeItem(at: workspaceURL)
+        }
+
+        if !AppSettings.pythonCanImportAutoResearch(pythonPath: settings.pythonPath) {
+            let repo = AppSettings.discoverEngineRepoPath() ?? "<path-to-auto-research-repo>"
+            throw NSError(
+                domain: "AutoResearch",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: """
+                The selected Python at \(settings.pythonPath) cannot import the auto_research package.
+
+                Either open Settings → Paths and choose a Python that has it installed, or run in Terminal:
+                    \(settings.pythonPath) -m pip install -e \(repo)
+                """]
+            )
+        }
+
+        try fm.createDirectory(at: workspaceURL, withIntermediateDirectories: true)
+        var keepWorkspace = false
+        defer {
+            if !keepWorkspace {
+                try? fm.removeItem(at: workspaceURL)
+            }
+        }
+
+        let papersDir = workspaceURL.appendingPathComponent("references/papers", isDirectory: true)
+        try fm.createDirectory(at: papersDir, withIntermediateDirectories: true)
+
+        for pdf in pdfURLs {
+            let dest = papersDir.appendingPathComponent(pdf.lastPathComponent)
+            try fm.copyItem(at: pdf, to: dest)
+        }
+
+        let author = settings.defaultAuthor.isEmpty ? "Unknown Author" : settings.defaultAuthor
+        let initProcess = Process()
+        initProcess.executableURL = URL(fileURLWithPath: settings.pythonPath)
+        initProcess.arguments = [
+            "-m", "auto_research.engine", "init",
+            "--workspace", workspaceURL.path,
+            "--field", field.rawValue,
+            "--author", author,
+            "--project-name", name,
+            "--institution", settings.defaultInstitution,
+            "--mode", budget.rawValue,
+        ]
+        let stderrPipe = Pipe()
+        initProcess.standardError = stderrPipe
+        initProcess.standardOutput = Pipe()
+
+        do {
+            try initProcess.run()
+        } catch {
+            throw NSError(
+                domain: "AutoResearch",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to launch python: \(error.localizedDescription)"]
+            )
+        }
+        initProcess.waitUntilExit()
+
+        if initProcess.terminationStatus != 0 {
+            let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            let stderrText = String(data: stderrData, encoding: .utf8) ?? ""
+            throw NSError(
+                domain: "AutoResearch",
+                code: Int(initProcess.terminationStatus),
+                userInfo: [
+                    NSLocalizedDescriptionKey: "engine init exited \(initProcess.terminationStatus): \(stderrText)"
+                ]
+            )
+        }
+
+        let thread = ResearchThread(workspaceURL: workspaceURL)
+        thread.budgetMode = budget
+        threads.insert(thread, at: 0)
+        keepWorkspace = true
+        return thread
+    }
+
+    func deleteThread(_ thread: ResearchThread) {
+        thread.cancel()
+        try? FileManager.default.trashItem(at: thread.workspaceURL, resultingItemURL: nil)
+        if let idx = threads.firstIndex(where: { $0.id == thread.id }) {
+            threads.remove(at: idx)
+        } else if let idx = threads.firstIndex(where: { $0.workspaceURL == thread.workspaceURL }) {
+            threads.remove(at: idx)
+        }
+    }
+
+    private static func slugify(_ raw: String) -> String {
+        let lowered = raw.lowercased()
+        let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789")
+        var out = ""
+        var lastWasDash = false
+        for ch in lowered {
+            if allowed.contains(ch) {
+                out.append(ch)
+                lastWasDash = false
+            } else {
+                if !lastWasDash {
+                    out.append("-")
+                    lastWasDash = true
+                }
+            }
+        }
+        while out.hasPrefix("-") { out.removeFirst() }
+        while out.hasSuffix("-") { out.removeLast() }
+        return out
+    }
+}

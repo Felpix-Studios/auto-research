@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-research"
+version = "0.1.0"
+description = "Drives the social-science-research Claude Code plugin to auto-generate research papers."
+authors = [{ name = "Kevin Li" }]
+requires-python = ">=3.11"
+dependencies = [
+    "pymupdf>=1.24",
+    "bibtexparser>=1.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.5",
+    "pytest>=8.0",
+]
+
+[project.scripts]
+auto-research-engine = "auto_research.engine:main"
+
+[tool.setuptools.packages.find]
+include = ["auto_research*"]
+exclude = ["tests*", "scripts*", "macos*"]
+
+[tool.setuptools.package-data]
+auto_research = ["templates/*.md"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "RUF"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

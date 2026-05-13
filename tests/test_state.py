@@ -1,0 +1,54 @@
+from pathlib import Path
+
+from auto_research.state import RunState, ThreadStatus
+
+
+def test_runstate_defaults():
+    s = RunState(workspace_path="/tmp/ws", budget_mode="fast-and-dirty")
+    assert s.status == ThreadStatus.IDLE.value
+    assert s.stages_completed == []
+    assert s.cost_usd == 0.0
+    assert s.manuscript_path is None
+
+
+def test_runstate_roundtrip(tmp_path: Path):
+    s = RunState(
+        workspace_path=str(tmp_path),
+        budget_mode="caffeinated-post-doc",
+        status=ThreadStatus.RUNNING.value,
+        stages_completed=["ingest", "gap_finder"],
+        cost_usd=1.23,
+        gap_topic="something interesting",
+        gap_topic_slug="something-interesting",
+    )
+    sp = tmp_path / "state.json"
+    s.save(sp)
+    loaded = RunState.load(sp)
+    assert loaded == s
+
+
+def test_load_or_create_creates(tmp_path):
+    s = RunState.load_or_create(tmp_path, "fast-and-dirty")
+    assert s.budget_mode == "fast-and-dirty"
+    assert s.status == ThreadStatus.IDLE.value
+
+
+def test_load_or_create_loads(tmp_path):
+    s = RunState(workspace_path=str(tmp_path), budget_mode="x", cost_usd=5.5)
+    s.save(tmp_path / "state.json")
+    again = RunState.load_or_create(tmp_path, "ignored")
+    assert again.cost_usd == 5.5
+
+
+def test_runstate_tolerates_extra_fields(tmp_path):
+    """Future-proof: state.json may contain fields we don't know about."""
+    import json
+
+    data = {
+        "workspace_path": str(tmp_path),
+        "budget_mode": "fast-and-dirty",
+        "unknown_field_from_the_future": 42,
+    }
+    (tmp_path / "state.json").write_text(json.dumps(data))
+    s = RunState.load(tmp_path / "state.json")
+    assert s.workspace_path == str(tmp_path)

@@ -1,0 +1,71 @@
+"""RunState dataclass — the engine's single mutable record, persisted to state.json."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+
+
+class ThreadStatus(StrEnum):
+    IDLE = "idle"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+def utcnow_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+@dataclass
+class RunState:
+    workspace_path: str
+    budget_mode: str
+    run_id: str | None = None
+    status: str = ThreadStatus.IDLE.value
+    current_stage: str | None = None
+    stages_completed: list[str] = field(default_factory=list)
+    cost_usd: float = 0.0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    qa_rounds_run: int = 0
+    quality_gate_score: int | None = None
+    fatal_flaws_count: int | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    error: str | None = None
+    manuscript_path: str | None = None
+    gap_topic: str | None = None
+    gap_topic_slug: str | None = None
+    used_theoretical_fallback: bool = False
+    paper_summaries_path: str | None = None
+    project_spec_path: str | None = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> RunState:
+        valid = set(cls.__dataclass_fields__.keys())
+        return cls(**{k: v for k, v in data.items() if k in valid})
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.to_json())
+
+    @classmethod
+    def load(cls, path: Path) -> RunState:
+        return cls.from_dict(json.loads(path.read_text()))
+
+    @classmethod
+    def load_or_create(cls, workspace: Path, mode: str) -> RunState:
+        state_path = workspace / "state.json"
+        if state_path.exists():
+            return cls.load(state_path)
+        return cls(workspace_path=str(workspace), budget_mode=mode)

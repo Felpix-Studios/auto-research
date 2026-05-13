@@ -1,0 +1,77 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from auto_research.workspace import create_workspace, ensure_plugin_settings
+
+
+def test_create_workspace_creates_all_dirs(tmp_path: Path):
+    create_workspace(tmp_path / "ws", field="econ", author="Test User", project_name="proj-1")
+    ws = tmp_path / "ws"
+    for sub in (
+        "references/papers",
+        "quality_reports",
+        "manuscripts",
+        "scripts",
+        "output/tables",
+        "output/figures",
+        "output/analysis",
+        "output/diagnostics",
+        ".claude",
+    ):
+        assert (ws / sub).is_dir(), sub
+
+
+def test_create_workspace_seeds_files(tmp_path: Path):
+    create_workspace(tmp_path / "ws", field="econ", author="Test", project_name="P", institution="MIT")
+    ws = tmp_path / "ws"
+    profile = (ws / "references" / "domain-profile.md").read_text()
+    assert "Economics" in profile
+
+    cmd = (ws / "CLAUDE.md").read_text()
+    assert "P" in cmd
+    assert "Test" in cmd
+    assert "MIT" in cmd
+
+    assert (ws / "Bibliography_base.bib").exists()
+    assert (ws / ".claude" / "settings.json").exists()
+    settings = json.loads((ws / ".claude" / "settings.json").read_text())
+    assert "enabledPlugins" in settings
+    assert settings["enabledPlugins"]["social-science-research@felpix-research"] is True
+    assert settings["enabledPlugins"]["social-science-research@kevinli"] is True
+
+
+def test_create_workspace_polisci(tmp_path: Path):
+    create_workspace(tmp_path / "ws", field="polisci", author="A", project_name="P")
+    assert "Political Science" in (tmp_path / "ws" / "references" / "domain-profile.md").read_text()
+
+
+def test_create_workspace_rejects_unknown_field(tmp_path: Path):
+    with pytest.raises(ValueError):
+        create_workspace(tmp_path / "ws", field="biology", author="A", project_name="P")
+
+
+def test_create_workspace_idempotent(tmp_path: Path):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    # Modify the seeded CLAUDE.md to check it's not overwritten
+    cmd = ws / "CLAUDE.md"
+    cmd.write_text("# custom\n")
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    assert cmd.read_text() == "# custom\n"
+
+
+def test_ensure_plugin_settings_merges_existing_settings(tmp_path: Path):
+    ws = tmp_path / "ws"
+    settings = ws / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"enabledPlugins": {"other@source": True}, "theme": "dark"}))
+
+    ensure_plugin_settings(ws)
+
+    data = json.loads(settings.read_text())
+    assert data["theme"] == "dark"
+    assert data["enabledPlugins"]["other@source"] is True
+    assert data["enabledPlugins"]["social-science-research@felpix-research"] is True
+    assert data["enabledPlugins"]["social-science-research@kevinli"] is True
