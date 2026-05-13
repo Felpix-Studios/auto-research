@@ -8,6 +8,7 @@ final class EngineProcess {
     private let ingestModel: String
     private let reasoningModel: String
     private let pluginModel: String
+    private let resume: Bool
 
     private let process = Process()
     private let stdoutPipe = Pipe()
@@ -24,7 +25,7 @@ final class EngineProcess {
     var onTerminate: ((Int32) -> Void)?
 
     @MainActor
-    init(workspaceURL: URL, mode: BudgetMode, settings: AppSettings) {
+    init(workspaceURL: URL, mode: BudgetMode, settings: AppSettings, resume: Bool = false) {
         self.workspaceURL = workspaceURL
         self.mode = mode
         self.pythonPath = settings.pythonPath
@@ -32,6 +33,7 @@ final class EngineProcess {
         self.ingestModel = settings.ingestModel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.reasoningModel = settings.reasoningModel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.pluginModel = settings.pluginModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.resume = resume
     }
 
     var stderrTail: String {
@@ -57,6 +59,9 @@ final class EngineProcess {
         }
         if !pluginModel.isEmpty {
             arguments.append(contentsOf: ["--plugin-model", pluginModel])
+        }
+        if resume {
+            arguments.append("--resume")
         }
         process.arguments = arguments
         process.currentDirectoryURL = workspaceURL

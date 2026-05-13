@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from auto_research.json_utils import extract_first_json_object
 from auto_research.schemas import DATA_DECISION_SCHEMA
+from auto_research.user_context import append_context_to_prompt
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -52,6 +53,7 @@ def run(
         field=field,
         rigor_hint=budget.rigor_hint,
     )
+    prompt = append_context_to_prompt(prompt, workspace)
     try:
         data = runner.run_json(
             prompt,

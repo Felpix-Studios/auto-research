@@ -1,4 +1,5 @@
 import io
+import json
 from pathlib import Path
 
 import pytest
@@ -120,6 +121,25 @@ def test_run_emits_events(tmp_path: Path, fake_claude_bin: Path):
     out = stream.getvalue()
     assert '"type": "claude_invocation"' in out
     assert '"type": "claude_done"' in out
+
+
+def test_run_writes_trace_files_and_paths(tmp_path: Path, fake_claude_bin: Path):
+    stream = io.StringIO()
+    emitter = EventEmitter(stream=stream, run_id="run-1")
+    runner = ClaudeRunner(claude_bin=str(fake_claude_bin))
+
+    runner.run("hello trace", workspace=tmp_path, emit=emitter, stage="trace_test")
+
+    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+    invocation = next(ev for ev in events if ev["type"] == "claude_invocation")
+    done = next(ev for ev in events if ev["type"] == "claude_done")
+    assert invocation["prompt_path"].endswith("/prompt.md")
+    assert done["trace_path"].startswith("traces/run-1/")
+    assert (tmp_path / invocation["prompt_path"]).read_text() == "hello trace"
+    assert (tmp_path / done["trace_path"] / "stream.jsonl").exists()
+    assert (tmp_path / done["assistant_text_path"]).exists()
+    assert (tmp_path / done["result_text_path"]).exists()
+    assert done["session_id"] == "fake"
 
 
 def test_lit_review_writes_file(tmp_path: Path, fake_claude_bin: Path):

@@ -26,6 +26,28 @@ struct EngineEvent: Identifiable, Hashable {
     var manuscriptPath: String? { data["manuscript_path"]?.asString }
     var promptPreview: String? { data["prompt_preview"]?.asString }
     var exitCode: Int? { data["exit_code"]?.asInt }
+    var artifactPath: String? { data["path"]?.asString }
+    var promptPath: String? { data["prompt_path"]?.asString }
+    var tracePath: String? { data["trace_path"]?.asString }
+    var assistantTextPath: String? { data["assistant_text_path"]?.asString }
+    var resultTextPath: String? { data["result_text_path"]?.asString }
+    var absolutePath: String? { data["absolute_path"]?.asString }
+    var outputFiles: [String] {
+        guard let raw = data["output_files"]?.value as? [Any] else { return [] }
+        return raw.compactMap { $0 as? String }
+    }
+
+    var rawPrettyJSON: String {
+        var full = data
+        full["type"] = AnyCodable(type)
+        full["ts"] = AnyCodable(ts)
+        guard let encoded = try? JSONEncoder.prettySorted.encode(full),
+              let text = String(data: encoded, encoding: .utf8)
+        else {
+            return "\(type) \(data)"
+        }
+        return text
+    }
 
     /// A short, human-friendly line for the event list.
     var oneLineSummary: String {
@@ -38,11 +60,31 @@ struct EngineEvent: Identifiable, Hashable {
                 return "engine done (\(s)) — \(m)"
             }
             return "engine done (\(s))"
+        case "pause_requested":
+            return "pause requested"
+        case "pause_acknowledged":
+            return "paused at stage boundary"
         case "stage_start":
             return "▶︎ \(stage ?? "?")"
         case "stage_end":
             let dur = durationSeconds.map { String(format: "%.1fs", $0) } ?? "?"
             return "✓ \(stage ?? "?") (\(dur))"
+        case "file_created":
+            return "created \(artifactPath ?? "")"
+        case "file_modified":
+            return "modified \(artifactPath ?? "")"
+        case "input_queued":
+            return "input queued"
+        case "user_input_applied":
+            return "user input applied"
+        case "attachment_queued":
+            return "attachment queued \(artifactPath ?? "")"
+        case "attachment_summary_start":
+            return "summarizing uploaded attachment(s)"
+        case "attachment_summary_done":
+            return "attachment summary ready"
+        case "attachment_summary_failed":
+            return "attachment summary issue: \(message ?? "")"
         case "claude_invocation":
             let preview = promptPreview ?? ""
             return "→ claude \(stage ?? "?"): \(preview.prefix(80))"
@@ -75,5 +117,13 @@ struct EngineEvent: Identifiable, Hashable {
         rest.removeValue(forKey: "type")
         rest.removeValue(forKey: "ts")
         return EngineEvent(type: type, ts: ts, data: rest)
+    }
+}
+
+private extension JSONEncoder {
+    static var prettySorted: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return encoder
     }
 }

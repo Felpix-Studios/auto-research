@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 import auto_research.orchestrator as orchestrator_module
+from auto_research.control import request_pause
 from auto_research.orchestrator import run as orchestrator_run
 from auto_research.reporters import final_report
 from auto_research.state import RunState, ThreadStatus
@@ -134,3 +135,43 @@ def test_failed_state_restarts_by_default_and_filters_old_events(
     assert final.stages_completed == ["dummy", "report"]
     report = (ws / "run-report.md").read_text()
     assert "$999" not in report
+
+
+def test_pause_at_stage_boundary_then_resume(tmp_path: Path, monkeypatch):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+    calls: list[str] = []
+
+    def stage_one(state, runner, budget, emit):
+        calls.append("one")
+        request_pause(ws)
+        return state
+
+    def stage_two(state, runner, budget, emit):
+        calls.append("two")
+        return state
+
+    monkeypatch.setattr(
+        orchestrator_module,
+        "STAGES",
+        [("one", stage_one), ("two", stage_two)],
+    )
+
+    rc = orchestrator_module.run(ws, "fast-and-dirty", claude_bin="unused")
+
+    paused = RunState.load(ws / "state.json")
+    assert rc == 0
+    assert paused.status == ThreadStatus.PAUSED.value
+    assert paused.stages_completed == ["one"]
+    assert paused.resume_markdown_path == "RESUME.md"
+    assert (ws / "RESUME.md").exists()
+    assert calls == ["one"]
+
+    rc = orchestrator_module.run(ws, "fast-and-dirty", claude_bin="unused", resume=True)
+
+    final = RunState.load(ws / "state.json")
+    assert rc == 0
+    assert final.status == ThreadStatus.DONE.value
+    assert final.stages_completed == ["one", "two"]
+    assert calls == ["one", "two"]

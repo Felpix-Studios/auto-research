@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.user_context import append_context_to_prompt
+
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
     from auto_research.claude_runner import ClaudeRunner
@@ -27,6 +29,7 @@ def run(
 ) -> RunState:
     workspace = Path(state.workspace_path)
     prompt = f"/write-paper from spec\n\n{BYPASS_SUFFIX}\n\n{budget.rigor_hint}."
+    prompt = append_context_to_prompt(prompt, workspace)
     before = _snapshot_manuscripts(workspace)
     result = runner.run(prompt, workspace, emit=emit, stage="draft")
     if result.exit_code != 0:

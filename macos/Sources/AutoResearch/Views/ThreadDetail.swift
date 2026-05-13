@@ -3,6 +3,7 @@ import SwiftUI
 struct ThreadDetail: View {
     @EnvironmentObject var settings: AppSettings
     @ObservedObject var thread: ResearchThread
+    @State private var showDetailedEvents: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -13,7 +14,7 @@ struct ThreadDetail: View {
                 Text(thread.status.label).foregroundStyle(.secondary)
             }
 
-            if let stage = thread.currentStage, thread.status == .running {
+            if let stage = thread.currentStage, thread.status == .running || thread.status == .pausing {
                 Label("Stage: \(stage)", systemImage: "gearshape.2")
                     .foregroundStyle(.blue)
             }
@@ -56,12 +57,38 @@ struct ThreadDetail: View {
                     }
                     .buttonStyle(.borderedProminent)
                 case .running:
+                    Button {
+                        thread.requestPause(settings: settings)
+                    } label: {
+                        Label("Pause", systemImage: "pause.fill")
+                    }
+                case .pausing:
+                    Button {
+                    } label: {
+                        Label("Pausing...", systemImage: "pause.fill")
+                    }
+                    .disabled(true)
+                case .paused:
+                    Button {
+                        thread.resume(settings: settings)
+                    } label: {
+                        Label("Resume", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                case .done:
+                    EmptyView()
+                }
+
+                Spacer()
+
+                switch thread.status {
+                case .running, .pausing:
                     Button(role: .destructive) {
                         thread.cancel()
                     } label: {
                         Label("Cancel", systemImage: "stop.fill")
                     }
-                case .done:
+                default:
                     EmptyView()
                 }
 
@@ -83,12 +110,32 @@ struct ThreadDetail: View {
             }
 
             GroupBox("Events") {
-                EventListView(events: thread.events)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Spacer()
+                        Toggle("Detailed", isOn: $showDetailedEvents)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                    EventListView(
+                        events: thread.events,
+                        workspaceURL: thread.workspaceURL,
+                        detailed: showDetailedEvents
+                    )
                     .frame(minHeight: 220, maxHeight: .infinity)
+                }
             }
+
+            ProjectInputBar(thread: thread)
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .navigationTitle(thread.name)
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Toggle("Detailed", isOn: $showDetailedEvents)
+                    .keyboardShortcut("o", modifiers: [.control])
+            }
+        }
     }
 }

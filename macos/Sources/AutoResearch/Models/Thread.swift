@@ -27,6 +27,10 @@ final class ResearchThread: ObservableObject, Identifiable {
     @Published var startedAt: String? = nil
     @Published var finishedAt: String? = nil
     @Published var gapTopic: String? = nil
+    @Published var pauseRequestedAt: String? = nil
+    @Published var pausedAt: String? = nil
+    @Published var resumeMarkdownPath: String? = nil
+    @Published var userContextRevision: Int = 0
 
     private var engineProcess: EngineProcess? = nil
 
@@ -67,6 +71,10 @@ final class ResearchThread: ObservableObject, Identifiable {
         self.startedAt = dict["started_at"]?.asString
         self.finishedAt = dict["finished_at"]?.asString
         self.gapTopic = dict["gap_topic"]?.asString
+        self.pauseRequestedAt = dict["pause_requested_at"]?.asString
+        self.pausedAt = dict["paused_at"]?.asString
+        self.resumeMarkdownPath = dict["resume_markdown_path"]?.asString
+        self.userContextRevision = dict["user_context_revision"]?.asInt ?? 0
         if let raw = dict["stages_completed"]?.value as? [Any] {
             self.stagesCompleted = raw.compactMap { $0 as? String }
         }
@@ -89,16 +97,27 @@ final class ResearchThread: ObservableObject, Identifiable {
     // MARK: - Engine control
 
     func start(settings: AppSettings) {
+        startEngine(settings: settings, resume: false)
+    }
+
+    func resume(settings: AppSettings) {
+        startEngine(settings: settings, resume: true)
+    }
+
+    private func startEngine(settings: AppSettings, resume: Bool) {
         guard engineProcess == nil else { return }
         // Reset relevant state for a fresh run.
         self.error = nil
         self.status = .running
-        self.startedAt = ISO8601DateFormatter().string(from: Date())
+        if !resume {
+            self.startedAt = ISO8601DateFormatter().string(from: Date())
+        }
 
         let proc = EngineProcess(
             workspaceURL: workspaceURL,
             mode: budgetMode,
-            settings: settings
+            settings: settings,
+            resume: resume
         )
         proc.onEvent = { [weak self] event in
             Task { @MainActor in
@@ -124,6 +143,46 @@ final class ResearchThread: ObservableObject, Identifiable {
         engineProcess?.terminate()
     }
 
+    func requestPause(settings: AppSettings) {
+        guard status == .running else { return }
+        status = .pausing
+        pauseRequestedAt = ISO8601DateFormatter().string(from: Date())
+        let pythonPath = settings.pythonPath
+        let workspace = workspaceURL.path
+        Task {
+            do {
+                try await Self.runEngineCommand(
+                    pythonPath: pythonPath,
+                    arguments: [
+                        "-m", "auto_research.engine", "pause",
+                        "--workspace", workspace,
+                    ]
+                )
+                await MainActor.run {
+                    self.loadEventsFromDisk()
+                }
+            } catch {
+                await MainActor.run {
+                    self.status = .running
+                    self.error = "Failed to request pause: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func queueInput(message: String, attachments: [URL], settings: AppSettings) async throws {
+        var arguments = [
+            "-m", "auto_research.engine", "queue-input",
+            "--workspace", workspaceURL.path,
+            "--message", message,
+        ]
+        for attachment in attachments {
+            arguments.append(contentsOf: ["--attachment", attachment.path])
+        }
+        try await Self.runEngineCommand(pythonPath: settings.pythonPath, arguments: arguments)
+        loadEventsFromDisk()
+    }
+
     /// Open the workspace in the macOS Finder, with the workspace folder selected.
     func showInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([workspaceURL])
@@ -134,6 +193,20 @@ final class ResearchThread: ObservableObject, Identifiable {
         guard let rel = manuscriptPath else { return }
         let abs = workspaceURL.appendingPathComponent(rel)
         NSWorkspace.shared.open(abs)
+    }
+
+    func openArtifact(relativePath: String, revealInFinder: Bool) {
+        let url: URL
+        if relativePath.hasPrefix("/") {
+            url = URL(fileURLWithPath: relativePath)
+        } else {
+            url = workspaceURL.appendingPathComponent(relativePath)
+        }
+        if revealInFinder {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     // MARK: - Event handling
@@ -157,6 +230,7 @@ final class ResearchThread: ObservableObject, Identifiable {
             if let m = event.manuscriptPath { manuscriptPath = m }
         case "stage_start":
             currentStage = event.stage
+            status = .running
         case "stage_end":
             if let s = event.stage, !stagesCompleted.contains(s) {
                 stagesCompleted.append(s)
@@ -174,6 +248,14 @@ final class ResearchThread: ObservableObject, Identifiable {
                 status = .failed
                 error = event.message
             }
+        case "pause_requested":
+            status = .pausing
+        case "pause_acknowledged":
+            status = .paused
+            currentStage = nil
+            resumeMarkdownPath = event.data["resume_markdown_path"]?.asString
+        case "user_input_applied":
+            userContextRevision += 1
         default:
             break
         }
@@ -183,7 +265,7 @@ final class ResearchThread: ObservableObject, Identifiable {
         engineProcess = nil
         // Re-read state.json — the engine writes its final status before exiting.
         loadStateFromDisk()
-        if status == .running {
+        if status == .running || status == .pausing {
             status = exitCode == 0 ? .done : .failed
             if status == .failed, error == nil {
                 error = "Engine exited \(exitCode)"
@@ -196,5 +278,34 @@ final class ResearchThread: ObservableObject, Identifiable {
         // Note: deinit can't touch @Published or call MainActor methods, but it can
         // signal the child process to stop.
         engineProcess?.terminate()
+    }
+
+    nonisolated private static func runEngineCommand(
+        pythonPath: String,
+        arguments: [String]
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: pythonPath)
+            process.arguments = arguments
+            let stderr = Pipe()
+            process.standardError = stderr
+            process.standardOutput = Pipe()
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus != 0 {
+                let data = stderr.fileHandleForReading.readDataToEndOfFile()
+                let text = String(data: data, encoding: .utf8) ?? ""
+                throw NSError(
+                    domain: "AutoResearch",
+                    code: Int(process.terminationStatus),
+                    userInfo: [
+                        NSLocalizedDescriptionKey: text.isEmpty
+                            ? "engine command exited \(process.terminationStatus)"
+                            : text
+                    ]
+                )
+            }
+        }.value
     }
 }

@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.user_context import append_context_to_prompt
+
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
     from auto_research.claude_runner import ClaudeRunner
@@ -26,7 +28,8 @@ def run(
     paper_rel = state.manuscript_path
 
     before = {p: p.stat().st_mtime_ns for p in (workspace / "quality_reports").glob("*proofread*.md")}
-    pr = runner.run(f"/proofread {paper_rel}", workspace, emit=emit, stage="proofread")
+    pr_prompt = append_context_to_prompt(f"/proofread {paper_rel}", workspace)
+    pr = runner.run(pr_prompt, workspace, emit=emit, stage="proofread")
     if pr.exit_code != 0:
         emit.emit("info", message=f"proofread exited {pr.exit_code}; continuing")
     new_reports = sorted(
@@ -45,7 +48,8 @@ def run(
             output_files=[str(new_reports[-1].relative_to(workspace))],
         )
 
-    vb = runner.run("/validate-bib", workspace, emit=emit, stage="validate_bib")
+    vb_prompt = append_context_to_prompt("/validate-bib", workspace)
+    vb = runner.run(vb_prompt, workspace, emit=emit, stage="validate_bib")
     if vb.exit_code != 0:
         emit.emit("info", message=f"validate-bib exited {vb.exit_code}; continuing")
     return state

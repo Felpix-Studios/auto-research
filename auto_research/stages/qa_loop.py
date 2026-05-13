@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.user_context import append_context_to_prompt
+
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
     from auto_research.claude_runner import ClaudeRunner
@@ -35,7 +37,7 @@ def run(
 
     for round_idx in range(1, budget.qa_rounds + 1):
         # /quality-gate
-        qg_prompt = f"/quality-gate {paper_rel}"
+        qg_prompt = append_context_to_prompt(f"/quality-gate {paper_rel}", workspace)
         qg_before = _snapshot(workspace, "quality_reports/quality_gate_*.md")
         qg = runner.run(qg_prompt, workspace, emit=emit, stage=f"quality_gate_r{round_idx}")
         if qg.exit_code != 0:
@@ -46,7 +48,7 @@ def run(
             score = parsed_score
 
         # /review-paper
-        rv_prompt = f"/review-paper {paper_rel}"
+        rv_prompt = append_context_to_prompt(f"/review-paper {paper_rel}", workspace)
         rv_before = _snapshot(workspace, "quality_reports/paper_review_*.md")
         rv = runner.run(rv_prompt, workspace, emit=emit, stage=f"review_paper_r{round_idx}")
         if rv.exit_code != 0:
@@ -78,7 +80,7 @@ def run(
             emit.emit("info", message="no paper_review_*.md to feed /revise-paper; stopping loop")
             return state
         rel = review_path.relative_to(workspace)
-        rev_prompt = f"/revise-paper {rel}\n\n{REVISE_SUFFIX}"
+        rev_prompt = append_context_to_prompt(f"/revise-paper {rel}\n\n{REVISE_SUFFIX}", workspace)
         rev = runner.run(rev_prompt, workspace, emit=emit, stage=f"revise_paper_r{round_idx}")
         if rev.exit_code != 0:
             emit.emit("info", message=f"revise_paper exited {rev.exit_code}; continuing")

@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.user_context import append_context_to_prompt
+
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
     from auto_research.claude_runner import ClaudeRunner
@@ -26,6 +28,7 @@ def run(
         f"{budget.rigor_hint}. Save the report to "
         f"quality_reports/lit_review_<sanitized_topic>.md as usual."
     )
+    prompt = append_context_to_prompt(prompt, workspace)
     before = _snapshot(workspace, "quality_reports/lit_review_*.md")
     result = runner.run(prompt, workspace, emit=emit, stage="lit_review")
     if result.exit_code != 0:

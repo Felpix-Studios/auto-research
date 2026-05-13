@@ -13,6 +13,7 @@ from pathlib import Path
 
 from auto_research import __version__
 from auto_research.budget import BUDGETS
+from auto_research.control import queue_input, request_pause
 from auto_research.orchestrator import run as orchestrator_run
 from auto_research.workspace import create_workspace, write_state_initial
 
@@ -44,6 +45,20 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_pause(args: argparse.Namespace) -> int:
+    request_pause(Path(args.workspace).resolve())
+    return 0
+
+
+def cmd_queue_input(args: argparse.Namespace) -> int:
+    queue_input(
+        Path(args.workspace).resolve(),
+        message=args.message or "",
+        attachments=[Path(p) for p in (args.attachment or [])],
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="auto-research-engine")
     parser.add_argument("--version", action="version", version=f"auto-research {__version__}")
@@ -68,6 +83,16 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--reasoning-model", default=None)
     p_run.add_argument("--plugin-model", default=None)
     p_run.set_defaults(func=cmd_run)
+
+    p_pause = sub.add_parser("pause", help="request a cooperative pause at the next stage boundary")
+    p_pause.add_argument("--workspace", required=True)
+    p_pause.set_defaults(func=cmd_pause)
+
+    p_queue = sub.add_parser("queue-input", help="queue user steering text and attachments")
+    p_queue.add_argument("--workspace", required=True)
+    p_queue.add_argument("--message", default="")
+    p_queue.add_argument("--attachment", action="append", default=[])
+    p_queue.set_defaults(func=cmd_queue_input)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

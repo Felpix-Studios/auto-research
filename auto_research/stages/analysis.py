@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.user_context import append_context_to_prompt
+
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
     from auto_research.claude_runner import ClaudeRunner
@@ -33,6 +35,7 @@ def run(
         "Use the dataset referenced in quality_reports/data_exploration_*.md. "
         f"{budget.rigor_hint}. Produce output/tables/ and output/figures/ as usual."
     )
+    prompt = append_context_to_prompt(prompt, workspace)
     result = runner.run(prompt, workspace, emit=emit, stage="analysis")
     if result.exit_code != 0:
         emit.emit("info", message=f"warning: data-analysis exited {result.exit_code}; continuing")

@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.user_context import context_text
+
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
     from auto_research.claude_runner import ClaudeRunner
@@ -64,6 +66,8 @@ SPEC_TEMPLATE = """# Research Project: {title}
 
 - Whether a future revision should target an empirical follow-up once data is acquired.
 - Whether the chosen gap survives a more adversarial reading of the input literature.
+
+{user_steering_section}
 
 ---
 
@@ -132,6 +136,7 @@ def run(
             if is_theoretical
             else "Empirical paper using the data plan described in `quality_reports/data_exploration_*.md`."
         ),
+        user_steering_section=_user_steering_section(workspace),
         topic=topic,
     )
 
@@ -150,3 +155,10 @@ def _researcher_from_claude_md(workspace: Path) -> str:
         if line.lower().startswith("**author:**"):
             return line.split("**", 2)[-1].strip(": ").strip()
     return "unknown"
+
+
+def _user_steering_section(workspace: Path) -> str:
+    text = context_text(workspace)
+    if not text:
+        return ""
+    return "## User Steering\n\n" + text[:8_000].strip() + "\n"

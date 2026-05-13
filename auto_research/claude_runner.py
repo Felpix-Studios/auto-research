@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -52,6 +53,7 @@ class ClaudeResult:
     errors: list[str] = field(default_factory=list)
     slash_commands: list[str] | None = None
     plugins: list[dict] | None = None
+    session_id: str = ""
     all_events: list[dict] = field(default_factory=list)
     stderr: str = ""
 
@@ -79,6 +81,7 @@ class ClaudeRunner:
             min_interval_s = float(os.environ.get("AUTO_RESEARCH_CLAUDE_MIN_INTERVAL_S", "1.0"))
         self.min_interval_s = max(0.0, min_interval_s)
         self._last_started_at: float | None = None
+        self._trace_sequence = 0
 
     def profile(self, name: str | ClaudeInvocationProfile | None) -> ClaudeInvocationProfile:
         if isinstance(name, ClaudeInvocationProfile):
@@ -134,6 +137,21 @@ class ClaudeRunner:
         if json_schema is not None:
             cmd += ["--json-schema", json.dumps(json_schema, separators=(",", ":"))]
         return cmd, active_profile
+
+    def _next_trace_dir(
+        self,
+        workspace: Path,
+        emit: EventEmitter | None,
+        stage: str | None,
+    ) -> Path | None:
+        if emit is None:
+            return None
+        self._trace_sequence += 1
+        run_id = str(getattr(emit, "run_id", None) or "no-run")
+        safe_stage = _safe_name(stage or "claude")
+        trace_dir = workspace / "traces" / run_id / f"{self._trace_sequence:04d}_{safe_stage}"
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        return trace_dir
 
     def inspect_startup(
         self,
@@ -220,12 +238,21 @@ class ClaudeRunner:
     ) -> ClaudeResult:
         prompt = self._sanitize_prompt(prompt)
         cmd, active_profile = self._build_cmd(workspace, profile=profile, json_schema=json_schema)
+        trace_dir = self._next_trace_dir(workspace, emit, stage)
+        prompt_path = ""
+        trace_path = ""
+        if trace_dir is not None:
+            (trace_dir / "prompt.md").write_text(prompt)
+            prompt_path = (trace_dir / "prompt.md").relative_to(workspace).as_posix()
+            trace_path = trace_dir.relative_to(workspace).as_posix()
         if emit is not None:
             emit.emit(
                 "claude_invocation",
                 stage=stage,
                 profile=active_profile.name,
                 prompt_preview=prompt[:200] + ("…" if len(prompt) > 200 else ""),
+                prompt_path=prompt_path or None,
+                trace_path=trace_path or None,
             )
 
         self._wait_until_ready()
@@ -262,7 +289,9 @@ class ClaudeRunner:
         errors: list[str] = []
         slash_commands: list[str] | None = None
         plugins: list[dict] | None = None
+        session_id = ""
         timed_out = False
+        raw_stream_lines: list[str] = []
 
         def handle_event(ev: dict[str, Any]) -> None:
             nonlocal cost_usd
@@ -278,6 +307,7 @@ class ClaudeRunner:
             nonlocal errors
             nonlocal slash_commands
             nonlocal plugins
+            nonlocal session_id
 
             ev_type = ev.get("type")
             if ev_type == "result":
@@ -309,6 +339,7 @@ class ClaudeRunner:
                     result_text = final
             elif ev_type == "system" and ev.get("subtype") == "init":
                 claude_version = str(ev.get("claude_code_version", "") or "")
+                session_id = str(ev.get("session_id", "") or "")
                 if isinstance(ev.get("slash_commands"), list):
                     slash_commands = [str(x) for x in ev.get("slash_commands", [])]
                 if isinstance(ev.get("plugins"), list):
@@ -322,6 +353,7 @@ class ClaudeRunner:
                             assistant_chunks.append(t)
 
         def handle_line(line: str) -> None:
+            raw_stream_lines.append(line)
             line = line.rstrip("\n")
             if not line:
                 return
@@ -377,6 +409,16 @@ class ClaudeRunner:
 
         assistant_text = "\n".join(assistant_chunks).strip()
         final_text = result_text.strip() if result_text else assistant_text
+        assistant_text_path = ""
+        result_text_path = ""
+        stream_path = ""
+        if trace_dir is not None:
+            (trace_dir / "stream.jsonl").write_text("".join(raw_stream_lines))
+            (trace_dir / "assistant.md").write_text(assistant_text)
+            (trace_dir / "result.md").write_text(final_text)
+            stream_path = (trace_dir / "stream.jsonl").relative_to(workspace).as_posix()
+            assistant_text_path = (trace_dir / "assistant.md").relative_to(workspace).as_posix()
+            result_text_path = (trace_dir / "result.md").relative_to(workspace).as_posix()
         result = ClaudeResult(
             exit_code=proc.returncode if not timed_out else -1,
             cost_usd=cost_usd,
@@ -396,6 +438,7 @@ class ClaudeRunner:
             errors=errors,
             slash_commands=slash_commands,
             plugins=plugins,
+            session_id=session_id,
             all_events=all_events,
             stderr=stderr_text,
         )
@@ -416,6 +459,12 @@ class ClaudeRunner:
                 model_usage=result.model_usage,
                 structured_output_seen=result.structured_output is not None,
                 timed_out=timed_out,
+                session_id=result.session_id,
+                trace_path=trace_path or None,
+                prompt_path=prompt_path or None,
+                stream_path=stream_path or None,
+                assistant_text_path=assistant_text_path or None,
+                result_text_path=result_text_path or None,
             )
         return result
 
@@ -459,3 +508,8 @@ def _terminate_process_group(proc: subprocess.Popen, sig: int) -> None:
             proc.kill()
         else:
             proc.terminate()
+
+
+def _safe_name(value: str) -> str:
+    value = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-._")
+    return value[:80] or "claude"

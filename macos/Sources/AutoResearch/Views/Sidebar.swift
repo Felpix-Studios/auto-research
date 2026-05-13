@@ -21,7 +21,7 @@ struct Sidebar: View {
                     .tag(Optional(thread.id))
                     .contextMenu {
                         Button("Show in Finder") { thread.showInFinder() }
-                        if thread.status == .running {
+                        if thread.status == .running || thread.status == .pausing {
                             Button("Cancel") { thread.cancel() }
                         }
                         Divider()
@@ -63,7 +63,7 @@ fileprivate struct Row: View {
             StatusIndicator(status: thread.status)
             VStack(alignment: .leading) {
                 Text(thread.name).lineLimit(1)
-                if let stage = thread.currentStage, thread.status == .running {
+                if let stage = thread.currentStage, thread.status == .running || thread.status == .pausing {
                     Text(stage)
                         .font(.caption2)
                         .foregroundStyle(.secondary)

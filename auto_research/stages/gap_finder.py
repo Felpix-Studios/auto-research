@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from auto_research.json_utils import extract_first_json_object
 from auto_research.schemas import GAP_SCHEMA
+from auto_research.user_context import append_context_to_prompt
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -64,6 +65,7 @@ def run(
         summaries="\n\n".join(valid_summaries)[:60_000],
         rigor_hint=budget.rigor_hint,
     )
+    prompt = append_context_to_prompt(prompt, workspace)
     data = runner.run_json(
         prompt,
         workspace,

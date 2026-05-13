@@ -12,6 +12,8 @@ from pathlib import Path
 class ThreadStatus(StrEnum):
     IDLE = "idle"
     RUNNING = "running"
+    PAUSING = "pausing"
+    PAUSED = "paused"
     DONE = "done"
     FAILED = "failed"
 
@@ -37,6 +39,10 @@ class RunState:
     started_at: str | None = None
     finished_at: str | None = None
     error: str | None = None
+    pause_requested_at: str | None = None
+    paused_at: str | None = None
+    resume_markdown_path: str | None = None
+    user_context_revision: int = 0
     manuscript_path: str | None = None
     gap_topic: str | None = None
     gap_topic_slug: str | None = None
