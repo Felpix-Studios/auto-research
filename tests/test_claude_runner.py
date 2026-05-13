@@ -1,12 +1,15 @@
 import io
 import json
+import threading
 from pathlib import Path
 
 import pytest
 
 import auto_research.claude_runner as claude_runner_module
+from auto_research import runtime
 from auto_research.claude_runner import ClaudeRunner
 from auto_research.events import EventEmitter
+from auto_research.runtime import RunCancelled
 
 FAKE_CLAUDE = (Path(__file__).parent / "fixtures" / "fake_claude.py").resolve()
 
@@ -111,6 +114,30 @@ def test_run_timeout_applies_while_waiting_for_stdout(tmp_path: Path):
 
     assert result.exit_code == -1
     assert result.duration_s < 5
+
+
+def test_run_cancellation_kills_child_process_group(tmp_path: Path):
+    sleepy = tmp_path / "sleepy-claude"
+    sleepy.write_text("#!/bin/bash\nsleep 30\n")
+    sleepy.chmod(0o755)
+    cancel = threading.Event()
+    child_pids: list[int] = []
+    child_exited = threading.Event()
+
+    runner = ClaudeRunner(
+        claude_bin=str(sleepy),
+        min_interval_s=0,
+        cancellation_requested=cancel.is_set,
+        on_child_start=lambda pid, _stage: (child_pids.append(pid), cancel.set()),
+        on_child_exit=lambda: child_exited.set(),
+    )
+
+    with pytest.raises(RunCancelled):
+        runner.run("hello", workspace=tmp_path, timeout_s=30)
+
+    assert child_pids
+    assert child_exited.is_set()
+    assert runtime.wait_until_dead(child_pids[0], timeout_s=1)
 
 
 def test_run_emits_events(tmp_path: Path, fake_claude_bin: Path):

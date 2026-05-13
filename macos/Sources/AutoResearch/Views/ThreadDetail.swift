@@ -3,7 +3,7 @@ import SwiftUI
 struct ThreadDetail: View {
     @EnvironmentObject var settings: AppSettings
     @ObservedObject var thread: ResearchThread
-    @State private var showDetailedEvents: Bool = false
+    @AppStorage("auto_research.verboseEvents") private var verboseEvents: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -14,12 +14,12 @@ struct ThreadDetail: View {
                 Text(thread.status.label).foregroundStyle(.secondary)
             }
 
-            if let stage = thread.currentStage, thread.status == .running || thread.status == .pausing {
+            if let stage = thread.currentStage, thread.status == .starting || thread.status == .running || thread.status == .pausing {
                 Label("Stage: \(stage)", systemImage: "gearshape.2")
                     .foregroundStyle(.blue)
             }
 
-            if let err = thread.error, thread.status == .failed {
+            if let err = thread.error, thread.status == .failed || thread.status == .interrupted {
                 GroupBox("Error") {
                     Text(err)
                         .foregroundStyle(.red)
@@ -49,14 +49,14 @@ struct ThreadDetail: View {
 
             HStack(spacing: 12) {
                 switch thread.status {
-                case .idle, .failed:
+                case .idle:
                     Button {
                         thread.start(settings: settings)
                     } label: {
                         Label("Start", systemImage: "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
-                case .running:
+                case .starting, .running:
                     Button {
                         thread.requestPause(settings: settings)
                     } label: {
@@ -65,39 +65,53 @@ struct ThreadDetail: View {
                 case .pausing:
                     Button {
                     } label: {
-                        Label("Pausing...", systemImage: "pause.fill")
+                        Label("Pausing after current stage", systemImage: "pause.fill")
                     }
                     .disabled(true)
-                case .paused:
+                case .paused, .cancelled, .interrupted:
                     Button {
                         thread.resume(settings: settings)
                     } label: {
                         Label("Resume", systemImage: "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
-                case .done:
+                case .cancelling:
                     EmptyView()
+                case .failed:
+                    Button {
+                        thread.restart(settings: settings)
+                    } label: {
+                        Label("Restart", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderedProminent)
+                case .done:
+                    if thread.manuscriptPath != nil {
+                        Button {
+                            thread.openManuscript()
+                        } label: {
+                            Label("Open Manuscript", systemImage: "doc.text")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 }
 
                 Spacer()
 
                 switch thread.status {
-                case .running, .pausing:
+                case .starting, .running, .pausing:
                     Button(role: .destructive) {
-                        thread.cancel()
+                        thread.cancel(settings: settings)
                     } label: {
                         Label("Cancel", systemImage: "stop.fill")
                     }
+                case .cancelling:
+                    Button(role: .destructive) {
+                    } label: {
+                        Label("Cancelling", systemImage: "stop.fill")
+                    }
+                    .disabled(true)
                 default:
                     EmptyView()
-                }
-
-                if thread.status == .done, thread.manuscriptPath != nil {
-                    Button {
-                        thread.openManuscript()
-                    } label: {
-                        Label("Open Manuscript", systemImage: "doc.text")
-                    }
                 }
 
                 Button {
@@ -110,20 +124,13 @@ struct ThreadDetail: View {
             }
 
             GroupBox("Events") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Spacer()
-                        Toggle("Detailed", isOn: $showDetailedEvents)
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                    }
-                    EventListView(
-                        events: thread.events,
-                        workspaceURL: thread.workspaceURL,
-                        detailed: showDetailedEvents
-                    )
-                    .frame(minHeight: 220, maxHeight: .infinity)
-                }
+                EventListView(
+                    events: thread.events,
+                    workspaceURL: thread.workspaceURL,
+                    currentStage: thread.currentStage,
+                    verboseEvents: verboseEvents
+                )
+                .frame(minHeight: 220, maxHeight: .infinity)
             }
 
             ProjectInputBar(thread: thread)
@@ -131,11 +138,5 @@ struct ThreadDetail: View {
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .navigationTitle(thread.name)
-        .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Toggle("Detailed", isOn: $showDetailedEvents)
-                    .keyboardShortcut("o", modifiers: [.control])
-            }
-        }
     }
 }

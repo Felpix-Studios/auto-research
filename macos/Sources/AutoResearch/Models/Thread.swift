@@ -2,12 +2,11 @@ import AppKit
 import Foundation
 import SwiftUI
 
-/// One research project. Wraps a workspace folder and exposes observable state for the UI.
-/// The single source of truth is on disk: state.json + events.jsonl. The Thread mirrors them
-/// into @Published properties so SwiftUI can render.
+/// One research project. The durable source of truth is on disk:
+/// state.json + events.jsonl, with control/runtime.json as the live process binding.
 @MainActor
 final class ResearchThread: ObservableObject, Identifiable {
-    let id: UUID = UUID()
+    let id: String
     let workspaceURL: URL
 
     @Published var name: String
@@ -33,120 +32,201 @@ final class ResearchThread: ObservableObject, Identifiable {
     @Published var userContextRevision: Int = 0
 
     private var engineProcess: EngineProcess? = nil
-
-    /// Cap on retained events to keep memory bounded for long runs.
+    private var eventsByteOffset: UInt64 = 0
     private let maxRetainedEvents = 5_000
 
     init(workspaceURL: URL) {
-        self.workspaceURL = workspaceURL
-        self.name = workspaceURL.lastPathComponent
-        loadStateFromDisk()
-        loadEventsFromDisk()
+        let standardized = workspaceURL.standardizedFileURL
+        self.workspaceURL = standardized
+        self.id = standardized.path
+        self.name = standardized.lastPathComponent
+        refreshFromDisk(reloadEvents: true)
     }
 
-    // MARK: - Disk → memory
+    // MARK: - Disk -> memory
 
-    /// Read state.json and update @Published properties. Tolerant of missing or partial files.
+    func refreshFromDisk(reloadEvents: Bool = false) {
+        if reloadEvents {
+            events = []
+            eventsByteOffset = 0
+        }
+        let diskState = ThreadDiskState.load(from: workspaceURL)
+        let runtime = RuntimeRecord.load(from: workspaceURL)
+        apply(diskState: diskState, runtime: runtime)
+        tailEventsFromDisk()
+        applyEventAggregatesWhenStateTotalsAreMissing(diskState)
+    }
+
     func loadStateFromDisk() {
-        let path = workspaceURL.appendingPathComponent("state.json")
-        guard let data = try? Data(contentsOf: path),
-              let dict = try? JSONDecoder().decode([String: AnyCodable].self, from: data)
-        else { return }
+        refreshFromDisk(reloadEvents: false)
+    }
 
-        if let s = dict["status"]?.asString, let st = ThreadStatus(rawValue: s) {
-            self.status = st
+    func loadEventsFromDisk() {
+        refreshFromDisk(reloadEvents: true)
+    }
+
+    private func apply(diskState: ThreadDiskState?, runtime: RuntimeRecord?) {
+        guard let diskState else { return }
+
+        let diskStatus = diskState.status ?? .idle
+        let effective = RuntimeRecord.effectiveStatus(diskStatus: diskStatus, runtime: runtime)
+        status = effective
+
+        if let bm = diskState.budgetMode {
+            budgetMode = bm
         }
-        if let s = dict["budget_mode"]?.asString, let bm = BudgetMode(rawValue: s) {
-            self.budgetMode = bm
+        let fallbackStage = runtime?.isLive() == true ? runtime?.activeStage : nil
+        currentStage = effective == .interrupted ? nil : (diskState.currentStage ?? fallbackStage)
+        costUSD = diskState.costUSD ?? 0.0
+        tokensIn = diskState.tokensIn ?? 0
+        tokensOut = diskState.tokensOut ?? 0
+        manuscriptPath = diskState.manuscriptPath
+        error = diskState.error
+        qualityGateScore = diskState.qualityGateScore
+        fatalFlawsCount = diskState.fatalFlawsCount
+        qaRoundsRun = diskState.qaRoundsRun ?? 0
+        startedAt = diskState.startedAt
+        finishedAt = diskState.finishedAt
+        gapTopic = diskState.gapTopic
+        pauseRequestedAt = diskState.pauseRequestedAt
+        pausedAt = diskState.pausedAt
+        resumeMarkdownPath = diskState.resumeMarkdownPath
+        userContextRevision = diskState.userContextRevision ?? 0
+        stagesCompleted = diskState.stagesCompleted ?? []
+    }
+
+    private func tailEventsFromDisk() {
+        let url = workspaceURL.appendingPathComponent("events.jsonl")
+        guard let size = fileSize(url) else { return }
+        if eventsByteOffset > size {
+            events = []
+            eventsByteOffset = 0
         }
-        self.currentStage = dict["current_stage"]?.asString
-        self.costUSD = dict["cost_usd"]?.asDouble ?? 0.0
-        self.tokensIn = dict["tokens_in"]?.asInt ?? 0
-        self.tokensOut = dict["tokens_out"]?.asInt ?? 0
-        self.manuscriptPath = dict["manuscript_path"]?.asString
-        self.error = dict["error"]?.asString
-        self.qualityGateScore = dict["quality_gate_score"]?.asInt
-        self.fatalFlawsCount = dict["fatal_flaws_count"]?.asInt
-        self.qaRoundsRun = dict["qa_rounds_run"]?.asInt ?? 0
-        self.startedAt = dict["started_at"]?.asString
-        self.finishedAt = dict["finished_at"]?.asString
-        self.gapTopic = dict["gap_topic"]?.asString
-        self.pauseRequestedAt = dict["pause_requested_at"]?.asString
-        self.pausedAt = dict["paused_at"]?.asString
-        self.resumeMarkdownPath = dict["resume_markdown_path"]?.asString
-        self.userContextRevision = dict["user_context_revision"]?.asInt ?? 0
-        if let raw = dict["stages_completed"]?.value as? [Any] {
-            self.stagesCompleted = raw.compactMap { $0 as? String }
+        guard size > eventsByteOffset else { return }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: eventsByteOffset)
+            let data = handle.readDataToEndOfFile()
+            eventsByteOffset = size
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            let decoded = text
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .compactMap { EngineEvent.decode(from: String($0)) }
+            guard !decoded.isEmpty else { return }
+            events.append(contentsOf: decoded)
+            if events.count > maxRetainedEvents {
+                events = Array(events.suffix(maxRetainedEvents))
+            }
+        } catch {
+            return
         }
     }
 
-    /// Load events.jsonl entirely into memory. Called at cold start.
-    func loadEventsFromDisk() {
-        let path = workspaceURL.appendingPathComponent("events.jsonl")
-        guard let text = try? String(contentsOf: path, encoding: .utf8) else { return }
-        var loaded: [EngineEvent] = []
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            if let ev = EngineEvent.decode(from: String(line)) {
-                loaded.append(ev)
-            }
+    private func applyEventAggregatesWhenStateTotalsAreMissing(_ diskState: ThreadDiskState?) {
+        guard !events.isEmpty else { return }
+        let totals = events.reduce((cost: 0.0, tokensIn: 0, tokensOut: 0)) { partial, event in
+            guard event.type == "claude_done" else { return partial }
+            return (
+                partial.cost + (event.costUSD ?? 0),
+                partial.tokensIn + (event.tokensIn ?? 0),
+                partial.tokensOut + (event.tokensOut ?? 0)
+            )
         }
-        // Keep newest-first ordering for display.
-        self.events = Array(loaded.reversed().prefix(maxRetainedEvents))
+        if (diskState?.costUSD ?? 0) <= 0, totals.cost > 0 {
+            costUSD = totals.cost
+        }
+        if (diskState?.tokensIn ?? 0) == 0, totals.tokensIn > 0 {
+            tokensIn = totals.tokensIn
+        }
+        if (diskState?.tokensOut ?? 0) == 0, totals.tokensOut > 0 {
+            tokensOut = totals.tokensOut
+        }
+    }
+
+    private func fileSize(_ url: URL) -> UInt64? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber
+        else {
+            return nil
+        }
+        return size.uint64Value
     }
 
     // MARK: - Engine control
 
     func start(settings: AppSettings) {
-        startEngine(settings: settings, resume: false)
+        startEngine(settings: settings, resume: false, restart: false)
     }
 
     func resume(settings: AppSettings) {
-        startEngine(settings: settings, resume: true)
+        startEngine(settings: settings, resume: true, restart: false)
     }
 
-    private func startEngine(settings: AppSettings, resume: Bool) {
+    func restart(settings: AppSettings) {
+        startEngine(settings: settings, resume: false, restart: true)
+    }
+
+    private func startEngine(settings: AppSettings, resume: Bool, restart: Bool) {
         guard engineProcess == nil else { return }
-        // Reset relevant state for a fresh run.
-        self.error = nil
-        self.status = .running
+        error = nil
+        status = .starting
         if !resume {
-            self.startedAt = ISO8601DateFormatter().string(from: Date())
+            startedAt = ISO8601DateFormatter.autoResearch.string(from: Date())
         }
 
         let proc = EngineProcess(
             workspaceURL: workspaceURL,
             mode: budgetMode,
             settings: settings,
-            resume: resume
+            resume: resume,
+            restart: restart
         )
-        proc.onEvent = { [weak self] event in
+        proc.onTerminate = { [weak self] _exitCode in
             Task { @MainActor in
-                self?.handleEvent(event)
-            }
-        }
-        proc.onTerminate = { [weak self] exitCode in
-            Task { @MainActor in
-                self?.handleTermination(exitCode: exitCode)
+                self?.engineProcess = nil
+                self?.refreshFromDisk()
             }
         }
         engineProcess = proc
         do {
             try proc.start()
         } catch {
-            self.status = .failed
+            status = .failed
             self.error = "Failed to start engine: \(error.localizedDescription)"
             engineProcess = nil
         }
     }
 
-    func cancel() {
-        engineProcess?.terminate()
+    func cancel(settings: AppSettings) {
+        status = .cancelling
+        let pythonPath = settings.pythonPath
+        let workspace = workspaceURL.path
+        Task {
+            do {
+                try await Self.runEngineCommand(
+                    pythonPath: pythonPath,
+                    arguments: [
+                        "-m", "auto_research.engine", "cancel",
+                        "--workspace", workspace,
+                    ]
+                )
+                await MainActor.run {
+                    self.refreshFromDisk()
+                }
+            } catch {
+                await MainActor.run {
+                    self.refreshFromDisk()
+                    self.error = "Failed to request cancel: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     func requestPause(settings: AppSettings) {
-        guard status == .running else { return }
+        guard status == .starting || status == .running else { return }
         status = .pausing
-        pauseRequestedAt = ISO8601DateFormatter().string(from: Date())
+        pauseRequestedAt = ISO8601DateFormatter.autoResearch.string(from: Date())
         let pythonPath = settings.pythonPath
         let workspace = workspaceURL.path
         Task {
@@ -159,11 +239,11 @@ final class ResearchThread: ObservableObject, Identifiable {
                     ]
                 )
                 await MainActor.run {
-                    self.loadEventsFromDisk()
+                    self.refreshFromDisk()
                 }
             } catch {
                 await MainActor.run {
-                    self.status = .running
+                    self.refreshFromDisk()
                     self.error = "Failed to request pause: \(error.localizedDescription)"
                 }
             }
@@ -180,7 +260,7 @@ final class ResearchThread: ObservableObject, Identifiable {
             arguments.append(contentsOf: ["--attachment", attachment.path])
         }
         try await Self.runEngineCommand(pythonPath: settings.pythonPath, arguments: arguments)
-        loadEventsFromDisk()
+        refreshFromDisk()
     }
 
     /// Open the workspace in the macOS Finder, with the workspace folder selected.
@@ -212,10 +292,9 @@ final class ResearchThread: ObservableObject, Identifiable {
     // MARK: - Event handling
 
     private func handleEvent(_ event: EngineEvent) {
-        // Prepend newest-first
-        events.insert(event, at: 0)
+        events.append(event)
         if events.count > maxRetainedEvents {
-            events = Array(events.prefix(maxRetainedEvents))
+            events = Array(events.suffix(maxRetainedEvents))
         }
 
         switch event.type {
@@ -254,30 +333,13 @@ final class ResearchThread: ObservableObject, Identifiable {
             status = .paused
             currentStage = nil
             resumeMarkdownPath = event.data["resume_markdown_path"]?.asString
+        case "cancel_requested":
+            status = .cancelling
         case "user_input_applied":
             userContextRevision += 1
         default:
             break
         }
-    }
-
-    private func handleTermination(exitCode: Int32) {
-        engineProcess = nil
-        // Re-read state.json — the engine writes its final status before exiting.
-        loadStateFromDisk()
-        if status == .running || status == .pausing {
-            status = exitCode == 0 ? .done : .failed
-            if status == .failed, error == nil {
-                error = "Engine exited \(exitCode)"
-            }
-        }
-        finishedAt = ISO8601DateFormatter().string(from: Date())
-    }
-
-    deinit {
-        // Note: deinit can't touch @Published or call MainActor methods, but it can
-        // signal the child process to stop.
-        engineProcess?.terminate()
     }
 
     nonisolated private static func runEngineCommand(

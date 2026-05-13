@@ -17,6 +17,7 @@ import selectors
 import signal
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,6 +29,7 @@ from auto_research.claude_profiles import (
     structured_reasoning,
 )
 from auto_research.json_utils import extract_first_json_object
+from auto_research.runtime import RunCancelled
 
 if TYPE_CHECKING:
     from auto_research.events import EventEmitter
@@ -72,11 +74,17 @@ class ClaudeRunner:
         ingest_model: str | None = None,
         reasoning_model: str | None = None,
         plugin_model: str | None = None,
+        cancellation_requested: Callable[[], bool] | None = None,
+        on_child_start: Callable[[int, str | None], None] | None = None,
+        on_child_exit: Callable[[], None] | None = None,
     ) -> None:
         self.claude_bin = claude_bin
         self.ingest_model = ingest_model
         self.reasoning_model = reasoning_model
         self.plugin_model = plugin_model
+        self.cancellation_requested = cancellation_requested
+        self.on_child_start = on_child_start
+        self.on_child_exit = on_child_exit
         if min_interval_s is None:
             min_interval_s = float(os.environ.get("AUTO_RESEARCH_CLAUDE_MIN_INTERVAL_S", "1.0"))
         self.min_interval_s = max(0.0, min_interval_s)
@@ -170,6 +178,7 @@ class ClaudeRunner:
             cwd=str(workspace),
             start_new_session=True,
         )
+        self._notify_child_start(proc, None)
         if proc.stdin is not None:
             proc.stdin.write("Startup health check. No substantive response is needed.")
             proc.stdin.close()
@@ -183,6 +192,7 @@ class ClaudeRunner:
         deadline = time.time() + timeout_s
         try:
             while time.time() < deadline:
+                self._raise_if_cancelled(proc)
                 events = selector.select(timeout=max(0.0, deadline - time.time()))
                 if not events:
                     break
@@ -212,6 +222,7 @@ class ClaudeRunner:
                 except subprocess.TimeoutExpired:
                     _terminate_process_group(proc, signal.SIGKILL)
                     proc.wait(timeout=5)
+            self._notify_child_exit()
         stderr_text = ""
         if proc.stderr is not None:
             stderr_text = proc.stderr.read() or ""
@@ -267,6 +278,7 @@ class ClaudeRunner:
             cwd=str(workspace),
             start_new_session=True,
         )
+        self._notify_child_start(proc, stage)
         if proc.stdin is not None:
             try:
                 proc.stdin.write(prompt)
@@ -370,10 +382,12 @@ class ClaudeRunner:
             selector.register(proc.stdout, selectors.EVENT_READ)
             deadline = t0 + timeout_s
             while True:
+                self._raise_if_cancelled(proc)
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(cmd, timeout_s)
                 ready = selector.select(timeout=min(0.5, remaining))
+                self._raise_if_cancelled(proc)
                 if ready:
                     line = proc.stdout.readline()
                     if line:
@@ -398,6 +412,7 @@ class ClaudeRunner:
                 pass
         finally:
             selector.close()
+            self._notify_child_exit()
 
         duration = time.time() - t0
         stderr_text = ""
@@ -467,6 +482,42 @@ class ClaudeRunner:
                 result_text_path=result_text_path or None,
             )
         return result
+
+    def _notify_child_start(self, proc: subprocess.Popen, stage: str | None) -> None:
+        if self.on_child_start is None:
+            return
+        try:
+            self.on_child_start(proc.pid, stage)
+        except Exception:
+            pass
+
+    def _notify_child_exit(self) -> None:
+        if self.on_child_exit is None:
+            return
+        try:
+            self.on_child_exit()
+        except Exception:
+            pass
+
+    def _raise_if_cancelled(self, proc: subprocess.Popen) -> None:
+        if self.cancellation_requested is None:
+            return
+        try:
+            requested = self.cancellation_requested()
+        except Exception:
+            requested = False
+        if not requested:
+            return
+        _terminate_process_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise RunCancelled("run cancelled")
 
     def run_json(
         self,

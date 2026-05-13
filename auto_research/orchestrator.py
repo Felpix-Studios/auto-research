@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import json
+import signal
+import threading
 import time
 from collections.abc import Callable
 from os import environ
 from pathlib import Path
 from uuid import uuid4
 
-from auto_research import artifacts
+from auto_research import artifacts, runtime
 from auto_research.budget import BudgetConfig
 from auto_research.budget import get as get_budget
 from auto_research.claude_runner import ClaudeRunner
 from auto_research.control import (
+    cancel_requested,
+    clear_cancel_request,
     clear_pause_request,
     pause_requested,
     process_pending_inputs,
@@ -67,131 +71,192 @@ def run(
     ensure_plugin_settings(workspace)
 
     state = RunState.load_or_create(workspace, mode)
+    state, _ = runtime.reconcile_stale_state(workspace, state)
+    _, is_live, _ = runtime.effective_status(workspace, state)
+
     if restart or (state.status in {ThreadStatus.FAILED.value, ThreadStatus.DONE.value} and not resume):
+        runtime.clear_runtime(workspace)
+        clear_pause_request(workspace)
+        clear_cancel_request(workspace)
         state = RunState(workspace_path=str(workspace), budget_mode=mode, run_id=uuid4().hex)
-    elif state.status in {ThreadStatus.RUNNING.value, ThreadStatus.PAUSING.value} and not resume:
-        raise RuntimeError(f"workspace already has a running state; use --restart or --resume: {workspace}")
-    elif state.status == ThreadStatus.PAUSED.value and not resume:
-        raise RuntimeError(f"workspace is paused; use --resume: {workspace}")
+    elif state.status in runtime.ACTIVE_STATUSES and is_live:
+        raise RuntimeError(f"workspace already has a live run; use --restart: {workspace}")
+    elif state.status in runtime.ACTIVE_STATUSES and not resume:
+        raise RuntimeError(f"workspace has an interrupted active state; use --resume or --restart: {workspace}")
+    elif state.status in {
+        ThreadStatus.PAUSED.value,
+        ThreadStatus.CANCELLED.value,
+        ThreadStatus.INTERRUPTED.value,
+    } and not resume:
+        raise RuntimeError(f"workspace is {state.status}; use --resume or --restart: {workspace}")
     elif not state.run_id:
         state.run_id = uuid4().hex
     if resume:
         clear_pause_request(workspace)
+        clear_cancel_request(workspace)
     state.budget_mode = mode  # update in case the user re-ran with a different mode
     state_path = workspace / "state.json"
 
     budget: BudgetConfig = get_budget(mode)
     emit = EventEmitter(workspace / "events.jsonl", run_id=state.run_id)
-    runner = ClaudeRunner(
-        claude_bin,
-        ingest_model=ingest_model,
-        reasoning_model=reasoning_model,
-        plugin_model=plugin_model,
-    )
 
-    emit.emit(
-        "engine_start",
-        workspace=str(workspace),
-        mode=mode,
-        budget=budget.name,
-        restart=restart,
-        resume=resume,
-    )
-    state.status = ThreadStatus.RUNNING.value
+    state.status = ThreadStatus.STARTING.value
     if state.started_at is None or restart or not resume:
         state.started_at = utcnow_iso()
     state.finished_at = None
     state.error = None
     state.pause_requested_at = None
     state.paused_at = None
-    state.save(state_path)
-
-    if not environ.get("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH"):
-        try:
-            health = runner.inspect_startup(workspace, profile="plugin_skill")
-            if (
-                health.slash_commands is not None
-                and "social-science-research:lit-review" not in health.slash_commands
-            ):
-                raise RuntimeError("social-science-research plugin is not loaded in Claude Code")
-            if health.slash_commands is None:
-                raise RuntimeError(f"could not inspect Claude Code startup: {health.stderr.strip()}")
-            emit.emit(
-                "info",
-                stage="plugin_health",
-                message="social-science-research plugin loaded",
-                claude_version=health.claude_version,
-                profile=health.profile,
-            )
-        except Exception as e:
-            emit.emit("error", stage="plugin_health", message=str(e), fatal=True)
-            state.status = ThreadStatus.FAILED.value
-            state.error = f"plugin_health: {e}"
-            state.current_stage = None
-            state.finished_at = utcnow_iso()
-            state.save(state_path)
-            try:
-                final_report.run(state, runner, budget, emit)
-            except Exception as e2:
-                emit.emit("error", stage="report", message=f"final_report failed too: {e2}", fatal=False)
-            emit.emit("engine_done", status=state.status, manuscript_path=None, error=state.error)
-            return 1
-
-    aborted = False
-    for idx, (name, fn) in enumerate(STAGES):
-        if name in state.stages_completed:
-            emit.emit("info", message=f"skipping {name} (already completed)")
-            continue
-        if pause_requested(workspace):
-            return _pause_at_boundary(workspace, state, state_path, emit, next_stage=name)
-        before_context = artifacts.snapshot(workspace)
-        state = process_pending_inputs(workspace, runner, budget, emit, state)
-        artifacts.emit_changes(workspace, before_context, artifacts.snapshot(workspace), "user_context", emit)
-        state.save(state_path)
-        if pause_requested(workspace):
-            return _pause_at_boundary(workspace, state, state_path, emit, next_stage=name)
-        state.current_stage = name
-        state.save(state_path)
-        emit.emit("stage_start", stage=name)
-        t0 = time.time()
-        before_stage = artifacts.snapshot(workspace)
-        try:
-            state = fn(state, runner, budget, emit)
-        except Exception as e:
-            artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
-            emit.emit("error", stage=name, message=str(e), fatal=True)
-            state.status = ThreadStatus.FAILED.value
-            state.error = f"{name}: {e}"
-            state.save(state_path)
-            aborted = True
-            # Still try to emit a final report so the user has *something*.
-            try:
-                final_report.run(state, runner, budget, emit)
-            except Exception as e2:
-                emit.emit("error", stage="report", message=f"final_report failed too: {e2}", fatal=False)
-            break
-        state.stages_completed.append(name)
-        artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
-        # Accumulate cost from the most recent claude_done events
-        # (each stage's runner.run() call already emits claude_done; we can sum from events.jsonl later).
-        state.save(state_path)
-        emit.emit("stage_end", stage=name, duration_s=round(time.time() - t0, 2))
-        next_stage = _next_stage_after(idx, state.stages_completed)
-        if pause_requested(workspace):
-            return _pause_at_boundary(workspace, state, state_path, emit, next_stage=next_stage)
-
-    if not aborted:
-        state.status = ThreadStatus.DONE.value
     state.current_stage = None
-    state.finished_at = utcnow_iso()
     state.save(state_path)
-    emit.emit(
-        "engine_done",
-        status=state.status,
-        manuscript_path=state.manuscript_path,
-        error=state.error,
+    runtime.init_runtime(workspace, run_id=str(state.run_id), status=ThreadStatus.STARTING.value)
+
+    cancel_event = threading.Event()
+    restore_signal_handlers = _install_cancel_handlers(cancel_event)
+    heartbeat_stop = threading.Event()
+    runtime.start_heartbeat(workspace, heartbeat_stop)
+
+    runner = ClaudeRunner(
+        claude_bin,
+        ingest_model=ingest_model,
+        reasoning_model=reasoning_model,
+        plugin_model=plugin_model,
+        cancellation_requested=lambda: _cancellation_requested(workspace, cancel_event),
+        on_child_start=lambda pid, stage: runtime.mark_child_active(workspace, pid, stage),
+        on_child_exit=lambda: runtime.clear_child(workspace),
     )
-    return 0 if state.status == ThreadStatus.DONE.value else 1
+
+    try:
+        emit.emit(
+            "engine_start",
+            workspace=str(workspace),
+            mode=mode,
+            budget=budget.name,
+            restart=restart,
+            resume=resume,
+        )
+        state.status = ThreadStatus.RUNNING.value
+        state.save(state_path)
+        runtime.update_runtime(workspace, status=ThreadStatus.RUNNING.value)
+
+        if not environ.get("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH"):
+            try:
+                _raise_if_cancelled(workspace, cancel_event)
+                health = runner.inspect_startup(workspace, profile="plugin_skill")
+                if (
+                    health.slash_commands is not None
+                    and "social-science-research:lit-review" not in health.slash_commands
+                ):
+                    raise RuntimeError("social-science-research plugin is not loaded in Claude Code")
+                if health.slash_commands is None:
+                    raise RuntimeError(f"could not inspect Claude Code startup: {health.stderr.strip()}")
+                emit.emit(
+                    "info",
+                    stage="plugin_health",
+                    message="social-science-research plugin loaded",
+                    claude_version=health.claude_version,
+                    profile=health.profile,
+                )
+            except runtime.RunCancelled:
+                raise
+            except Exception as e:
+                emit.emit("error", stage="plugin_health", message=str(e), fatal=True)
+                state.status = ThreadStatus.FAILED.value
+                state.error = f"plugin_health: {e}"
+                state.current_stage = None
+                state.finished_at = utcnow_iso()
+                runtime.update_runtime(
+                    workspace,
+                    status=ThreadStatus.FAILED.value,
+                    active_stage=None,
+                    last_error=state.error,
+                )
+                state.save(state_path)
+                try:
+                    final_report.run(state, runner, budget, emit)
+                except Exception as e2:
+                    emit.emit("error", stage="report", message=f"final_report failed too: {e2}", fatal=False)
+                emit.emit("engine_done", status=state.status, manuscript_path=None, error=state.error)
+                return 1
+
+        aborted = False
+        for idx, (name, fn) in enumerate(STAGES):
+            _raise_if_cancelled(workspace, cancel_event)
+            if name in state.stages_completed:
+                emit.emit("info", message=f"skipping {name} (already completed)")
+                continue
+            if pause_requested(workspace):
+                return _pause_at_boundary(workspace, state, state_path, emit, next_stage=name)
+            before_context = artifacts.snapshot(workspace)
+            state = process_pending_inputs(workspace, runner, budget, emit, state)
+            artifacts.emit_changes(workspace, before_context, artifacts.snapshot(workspace), "user_context", emit)
+            state.save(state_path)
+            _raise_if_cancelled(workspace, cancel_event)
+            if pause_requested(workspace):
+                return _pause_at_boundary(workspace, state, state_path, emit, next_stage=name)
+            state.current_stage = name
+            state.status = ThreadStatus.RUNNING.value
+            state.save(state_path)
+            runtime.update_runtime(workspace, status=ThreadStatus.RUNNING.value, active_stage=name)
+            emit.emit("stage_start", stage=name)
+            t0 = time.time()
+            before_stage = artifacts.snapshot(workspace)
+            try:
+                state = fn(state, runner, budget, emit)
+                _raise_if_cancelled(workspace, cancel_event)
+            except runtime.RunCancelled:
+                artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
+                raise
+            except Exception as e:
+                artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
+                emit.emit("error", stage=name, message=str(e), fatal=True)
+                state.status = ThreadStatus.FAILED.value
+                state.error = f"{name}: {e}"
+                state.save(state_path)
+                runtime.update_runtime(
+                    workspace,
+                    status=ThreadStatus.FAILED.value,
+                    active_stage=None,
+                    last_error=state.error,
+                )
+                aborted = True
+                # Still try to emit a final report so the user has *something*.
+                try:
+                    final_report.run(state, runner, budget, emit)
+                except Exception as e2:
+                    emit.emit("error", stage="report", message=f"final_report failed too: {e2}", fatal=False)
+                break
+            state.stages_completed.append(name)
+            artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
+            # Accumulate cost from the most recent claude_done events
+            # (each stage's runner.run() call already emits claude_done; we can sum from events.jsonl later).
+            state.save(state_path)
+            runtime.update_runtime(workspace, active_stage=None)
+            emit.emit("stage_end", stage=name, duration_s=round(time.time() - t0, 2))
+            next_stage = _next_stage_after(idx, state.stages_completed)
+            if pause_requested(workspace):
+                return _pause_at_boundary(workspace, state, state_path, emit, next_stage=next_stage)
+
+        if not aborted:
+            state.status = ThreadStatus.DONE.value
+        state.current_stage = None
+        state.finished_at = utcnow_iso()
+        runtime.update_runtime(workspace, status=state.status, active_stage=None, exit_code=0 if not aborted else 1)
+        state.save(state_path)
+        emit.emit(
+            "engine_done",
+            status=state.status,
+            manuscript_path=state.manuscript_path,
+            error=state.error,
+        )
+        return 0 if state.status == ThreadStatus.DONE.value else 1
+    except runtime.RunCancelled:
+        return _cancel_run(workspace, state, state_path, emit)
+    finally:
+        heartbeat_stop.set()
+        restore_signal_handlers()
+        if state.status not in runtime.ACTIVE_STATUSES:
+            runtime.clear_runtime(workspace)
 
 
 def _next_stage_after(idx: int, completed: list[str]) -> str | None:
@@ -199,6 +264,67 @@ def _next_stage_after(idx: int, completed: list[str]) -> str | None:
         if name not in completed:
             return name
     return None
+
+
+def _install_cancel_handlers(cancel_event: threading.Event) -> Callable[[], None]:
+    previous: dict[int, signal.Handlers] = {}
+
+    def handler(signum: int, _frame: object) -> None:
+        cancel_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, handler)
+        except ValueError:
+            # Signals can only be installed from the main thread.
+            continue
+
+    def restore() -> None:
+        for sig, old_handler in previous.items():
+            try:
+                signal.signal(sig, old_handler)
+            except ValueError:
+                pass
+
+    return restore
+
+
+def _cancellation_requested(workspace: Path, cancel_event: threading.Event) -> bool:
+    return cancel_event.is_set() or cancel_requested(workspace)
+
+
+def _raise_if_cancelled(workspace: Path, cancel_event: threading.Event) -> None:
+    if _cancellation_requested(workspace, cancel_event):
+        raise runtime.RunCancelled("run cancelled")
+
+
+def _cancel_run(
+    workspace: Path,
+    state: RunState,
+    state_path: Path,
+    emit: EventEmitter,
+) -> int:
+    clear_cancel_request(workspace)
+    state.status = ThreadStatus.CANCELLED.value
+    state.current_stage = None
+    state.finished_at = utcnow_iso()
+    state.save(state_path)
+    runtime.update_runtime(
+        workspace,
+        status=ThreadStatus.CANCELLED.value,
+        active_stage=None,
+        active_child_pid=None,
+        active_child_pgid=None,
+        exit_code=0,
+    )
+    emit.emit(
+        "engine_done",
+        status=state.status,
+        manuscript_path=state.manuscript_path,
+        error=state.error,
+    )
+    return 0
 
 
 def _pause_at_boundary(
@@ -223,6 +349,14 @@ def _pause_at_boundary(
     state.paused_at = utcnow_iso()
     state.resume_markdown_path = write_resume_markdown(workspace, state, next_stage)
     state.save(state_path)
+    runtime.update_runtime(
+        workspace,
+        status=ThreadStatus.PAUSED.value,
+        active_stage=None,
+        active_child_pid=None,
+        active_child_pgid=None,
+        exit_code=0,
+    )
     emit.emit(
         "pause_acknowledged",
         next_stage=next_stage,

@@ -5,10 +5,18 @@ final class ThreadStore: ObservableObject {
     @Published var threads: [ResearchThread] = []
 
     private let settings: AppSettings
+    private var monitorTask: Task<Void, Never>?
+    private var selectedThreadID: ResearchThread.ID?
+    private var lastPollByThreadID: [ResearchThread.ID: Date] = [:]
 
     init(settings: AppSettings) {
         self.settings = settings
         reload()
+        startMonitoring()
+    }
+
+    deinit {
+        monitorTask?.cancel()
     }
 
     func reload() {
@@ -30,6 +38,13 @@ final class ThreadStore: ObservableObject {
         }
         loaded.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         self.threads = loaded
+    }
+
+    func updateSelection(_ id: ResearchThread.ID?) {
+        selectedThreadID = id
+        if let id, let thread = threads.first(where: { $0.id == id }) {
+            thread.refreshFromDisk()
+        }
     }
 
     func createThread(
@@ -139,7 +154,9 @@ final class ThreadStore: ObservableObject {
     }
 
     func deleteThread(_ thread: ResearchThread) {
-        thread.cancel()
+        if thread.status.isActive {
+            thread.cancel(settings: settings)
+        }
         try? FileManager.default.trashItem(at: thread.workspaceURL, resultingItemURL: nil)
         if let idx = threads.firstIndex(where: { $0.id == thread.id }) {
             threads.remove(at: idx)
@@ -167,5 +184,27 @@ final class ThreadStore: ObservableObject {
         while out.hasPrefix("-") { out.removeFirst() }
         while out.hasSuffix("-") { out.removeLast() }
         return out
+    }
+
+    private func startMonitoring() {
+        monitorTask?.cancel()
+        monitorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                self?.pollThreads()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    private func pollThreads() {
+        let now = Date()
+        for thread in threads {
+            let isSelected = thread.id == selectedThreadID
+            let interval: TimeInterval = (thread.status.isActive || isSelected) ? 1 : 10
+            let last = lastPollByThreadID[thread.id] ?? .distantPast
+            guard now.timeIntervalSince(last) >= interval else { continue }
+            thread.refreshFromDisk()
+            lastPollByThreadID[thread.id] = now
+        }
     }
 }

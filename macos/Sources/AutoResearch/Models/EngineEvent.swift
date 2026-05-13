@@ -29,6 +29,7 @@ struct EngineEvent: Identifiable, Hashable {
     var artifactPath: String? { data["path"]?.asString }
     var promptPath: String? { data["prompt_path"]?.asString }
     var tracePath: String? { data["trace_path"]?.asString }
+    var streamPath: String? { data["stream_path"]?.asString }
     var assistantTextPath: String? { data["assistant_text_path"]?.asString }
     var resultTextPath: String? { data["result_text_path"]?.asString }
     var absolutePath: String? { data["absolute_path"]?.asString }
@@ -64,6 +65,8 @@ struct EngineEvent: Identifiable, Hashable {
             return "pause requested"
         case "pause_acknowledged":
             return "paused at stage boundary"
+        case "cancel_requested":
+            return "cancel requested"
         case "stage_start":
             return "▶︎ \(stage ?? "?")"
         case "stage_end":
@@ -117,6 +120,38 @@ struct EngineEvent: Identifiable, Hashable {
         rest.removeValue(forKey: "type")
         rest.removeValue(forKey: "ts")
         return EngineEvent(type: type, ts: ts, data: rest)
+    }
+}
+
+enum EventDisplayKind: Equatable {
+    case stage
+    case error(fatal: Bool)
+    case control
+    case artifact
+    case userInput
+    case normal
+
+    static func classify(_ event: EngineEvent) -> EventDisplayKind {
+        switch event.type {
+        case "stage_start", "stage_end":
+            return .stage
+        case "error":
+            return .error(fatal: event.fatal ?? false)
+        case "pause_requested", "pause_acknowledged", "cancel_requested", "engine_done":
+            if event.status == ThreadStatus.cancelled.rawValue {
+                return .control
+            }
+            return event.type == "engine_done" ? .normal : .control
+        case "file_created", "file_modified", "attachment_queued", "attachment_summary_done":
+            return .artifact
+        case "input_queued", "user_input_applied":
+            return .userInput
+        default:
+            if !event.outputFiles.isEmpty || event.artifactPath != nil {
+                return .artifact
+            }
+            return .normal
+        }
     }
 }
 

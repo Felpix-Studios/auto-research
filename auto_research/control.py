@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import signal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from auto_research import runtime
 from auto_research.events import EventEmitter
 from auto_research.ingest.papers import PaperSummary, summarize_papers
 from auto_research.state import RunState, ThreadStatus, utcnow_iso
@@ -19,6 +22,7 @@ if TYPE_CHECKING:
 
 
 PAUSE_REQUEST = Path("control/pause_requested.json")
+CANCEL_REQUEST = Path("control/cancel_requested.json")
 PENDING_DIR = Path("control/inbox/pending")
 PROCESSED_DIR = Path("control/inbox/processed")
 ATTACHMENT_ROOT = Path("references/inbox")
@@ -42,9 +46,37 @@ def request_pause(workspace: Path) -> dict[str, Any]:
     state.status = ThreadStatus.PAUSING.value
     state.pause_requested_at = requested_at
     state.save(workspace / "state.json")
+    runtime.update_runtime(workspace, status=ThreadStatus.PAUSING.value)
 
     emit = EventEmitter(workspace / "events.jsonl", run_id=state.run_id)
     emit.emit("pause_requested", current_stage=state.current_stage)
+    return request
+
+
+def request_cancel(workspace: Path) -> dict[str, Any]:
+    workspace = Path(workspace)
+    state = RunState.load_or_create(workspace, mode=_state_mode(workspace))
+    requested_at = utcnow_iso()
+    request = {
+        "requested_at": requested_at,
+        "run_id": state.run_id,
+        "status_at_request": state.status,
+        "current_stage": state.current_stage,
+    }
+    _write_json(workspace / CANCEL_REQUEST, request)
+
+    if state.status not in {
+        ThreadStatus.CANCELLED.value,
+        ThreadStatus.DONE.value,
+        ThreadStatus.FAILED.value,
+    }:
+        state.status = ThreadStatus.CANCELLING.value
+        state.save(workspace / "state.json")
+
+    emit = EventEmitter(workspace / "events.jsonl", run_id=state.run_id)
+    emit.emit("cancel_requested", current_stage=state.current_stage)
+    runtime.update_runtime(workspace, status=ThreadStatus.CANCELLING.value)
+    _signal_runtime_processes(workspace)
     return request
 
 
@@ -52,9 +84,20 @@ def pause_requested(workspace: Path) -> bool:
     return (Path(workspace) / PAUSE_REQUEST).exists()
 
 
+def cancel_requested(workspace: Path) -> bool:
+    return (Path(workspace) / CANCEL_REQUEST).exists()
+
+
 def clear_pause_request(workspace: Path) -> None:
     try:
         (Path(workspace) / PAUSE_REQUEST).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def clear_cancel_request(workspace: Path) -> None:
+    try:
+        (Path(workspace) / CANCEL_REQUEST).unlink()
     except FileNotFoundError:
         pass
 
@@ -328,10 +371,55 @@ def _mark_processed(workspace: Path, record_id: str) -> None:
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(path)
+    runtime.atomic_write_json(path, data)
+
+
+def _signal_runtime_processes(workspace: Path) -> None:
+    record = runtime.load_runtime(workspace)
+    if record is None:
+        return
+    child_pgid = _as_int(record.get("active_child_pgid"))
+    child_pid = _as_int(record.get("active_child_pid"))
+    engine_pid = _as_int(record.get("engine_pid"))
+
+    if child_pgid:
+        _killpg(child_pgid, signal.SIGTERM)
+    elif child_pid:
+        _kill(child_pid, signal.SIGTERM)
+
+    if engine_pid and engine_pid != os.getpid():
+        _kill(engine_pid, signal.SIGTERM)
+
+
+def _kill(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        return
+
+
+def _killpg(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        return
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
 
 
 def _sanitize_filename(name: str) -> str:

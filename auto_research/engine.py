@@ -8,13 +8,15 @@ Two subcommands:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
-from auto_research import __version__
+from auto_research import __version__, runtime
 from auto_research.budget import BUDGETS
-from auto_research.control import queue_input, request_pause
+from auto_research.control import queue_input, request_cancel, request_pause
 from auto_research.orchestrator import run as orchestrator_run
+from auto_research.state import RunState
 from auto_research.workspace import create_workspace, write_state_initial
 
 
@@ -47,6 +49,31 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_pause(args: argparse.Namespace) -> int:
     request_pause(Path(args.workspace).resolve())
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    request_cancel(Path(args.workspace).resolve())
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    workspace = Path(args.workspace).resolve()
+    state = RunState.load_or_create(workspace, mode="caffeinated-post-doc")
+    effective_status, is_live, runtime_record = runtime.effective_status(workspace, state)
+    print(
+        json.dumps(
+            {
+                "state": state.to_dict(),
+                "runtime": runtime_record,
+                "effective_status": effective_status,
+                "is_live": is_live,
+            },
+            default=str,
+            indent=2,
+            sort_keys=True,
+        )
+    )
     return 0
 
 
@@ -87,6 +114,14 @@ def main(argv: list[str] | None = None) -> int:
     p_pause = sub.add_parser("pause", help="request a cooperative pause at the next stage boundary")
     p_pause.add_argument("--workspace", required=True)
     p_pause.set_defaults(func=cmd_pause)
+
+    p_cancel = sub.add_parser("cancel", help="cancel a running workspace immediately")
+    p_cancel.add_argument("--workspace", required=True)
+    p_cancel.set_defaults(func=cmd_cancel)
+
+    p_status = sub.add_parser("status", help="print durable workspace status as JSON")
+    p_status.add_argument("--workspace", required=True)
+    p_status.set_defaults(func=cmd_status)
 
     p_queue = sub.add_parser("queue-input", help="queue user steering text and attachments")
     p_queue.add_argument("--workspace", required=True)

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct Sidebar: View {
     @EnvironmentObject var store: ThreadStore
+    @EnvironmentObject var settings: AppSettings
     @Binding var selection: ResearchThread.ID?
     @Binding var showingNewThread: Bool
 
@@ -21,8 +22,8 @@ struct Sidebar: View {
                     .tag(Optional(thread.id))
                     .contextMenu {
                         Button("Show in Finder") { thread.showInFinder() }
-                        if thread.status == .running || thread.status == .pausing {
-                            Button("Cancel") { thread.cancel() }
+                        if thread.status == .starting || thread.status == .running || thread.status == .pausing {
+                            Button("Cancel") { thread.cancel(settings: settings) }
                         }
                         Divider()
                         Button("Delete...", role: .destructive) { confirmDelete = thread }
@@ -63,7 +64,7 @@ fileprivate struct Row: View {
             StatusIndicator(status: thread.status)
             VStack(alignment: .leading) {
                 Text(thread.name).lineLimit(1)
-                if let stage = thread.currentStage, thread.status == .running || thread.status == .pausing {
+                if let stage = thread.currentStage, thread.status == .starting || thread.status == .running || thread.status == .pausing {
                     Text(stage)
                         .font(.caption2)
                         .foregroundStyle(.secondary)

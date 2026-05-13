@@ -9,23 +9,24 @@ final class EngineProcess {
     private let reasoningModel: String
     private let pluginModel: String
     private let resume: Bool
+    private let restart: Bool
 
     private let process = Process()
-    private let stdoutPipe = Pipe()
-    private let stderrPipe = Pipe()
-
-    private let bufferQueue = DispatchQueue(label: "auto-research.engine-process.buffer")
-    private var stdoutBuffer = ""
-    private var stderrBuffer = ""
-
+    private var stdoutHandle: FileHandle?
+    private var stderrHandle: FileHandle?
     private var hasStarted = false
     private var hasTerminated = false
 
-    var onEvent: ((EngineEvent) -> Void)?
     var onTerminate: ((Int32) -> Void)?
 
     @MainActor
-    init(workspaceURL: URL, mode: BudgetMode, settings: AppSettings, resume: Bool = false) {
+    init(
+        workspaceURL: URL,
+        mode: BudgetMode,
+        settings: AppSettings,
+        resume: Bool = false,
+        restart: Bool = false
+    ) {
         self.workspaceURL = workspaceURL
         self.mode = mode
         self.pythonPath = settings.pythonPath
@@ -34,10 +35,7 @@ final class EngineProcess {
         self.reasoningModel = settings.reasoningModel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.pluginModel = settings.pluginModel.trimmingCharacters(in: .whitespacesAndNewlines)
         self.resume = resume
-    }
-
-    var stderrTail: String {
-        bufferQueue.sync { stderrBuffer }
+        self.restart = restart
     }
 
     func start() throws {
@@ -63,36 +61,26 @@ final class EngineProcess {
         if resume {
             arguments.append("--resume")
         }
+        if restart {
+            arguments.append("--restart")
+        }
         process.arguments = arguments
         process.currentDirectoryURL = workspaceURL
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self else { return }
-            let data = handle.availableData
-            if data.isEmpty { return }
-            self.handleStdoutChunk(data)
-        }
-
-        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self else { return }
-            let data = handle.availableData
-            if data.isEmpty { return }
-            guard let chunk = String(data: data, encoding: .utf8) else { return }
-            self.bufferQueue.async {
-                self.stderrBuffer.append(chunk)
-                if self.stderrBuffer.count > 64_000 {
-                    let overflow = self.stderrBuffer.count - 64_000
-                    self.stderrBuffer.removeFirst(overflow)
-                }
-            }
-        }
+        let controlURL = workspaceURL.appendingPathComponent("control", isDirectory: true)
+        try FileManager.default.createDirectory(at: controlURL, withIntermediateDirectories: true)
+        stdoutHandle = try Self.openAppendHandle(
+            controlURL.appendingPathComponent("engine.stdout.log")
+        )
+        stderrHandle = try Self.openAppendHandle(
+            controlURL.appendingPathComponent("engine.stderr.log")
+        )
+        process.standardOutput = stdoutHandle
+        process.standardError = stderrHandle
 
         process.terminationHandler = { [weak self] proc in
             guard let self else { return }
-            self.cleanupHandlers()
-            self.flushStdoutOnExit()
+            self.cleanupHandles()
             guard !self.hasTerminated else { return }
             self.hasTerminated = true
             self.onTerminate?(proc.terminationStatus)
@@ -106,41 +94,19 @@ final class EngineProcess {
         process.terminate()
     }
 
-    private func handleStdoutChunk(_ data: Data) {
-        guard let chunk = String(data: data, encoding: .utf8) else { return }
-        var completedLines: [String] = []
-        bufferQueue.sync {
-            stdoutBuffer.append(chunk)
-            while let newlineRange = stdoutBuffer.range(of: "\n") {
-                let line = String(stdoutBuffer[..<newlineRange.lowerBound])
-                stdoutBuffer.removeSubrange(..<newlineRange.upperBound)
-                completedLines.append(line)
-            }
-        }
-        for line in completedLines {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            if let event = EngineEvent.decode(from: trimmed) {
-                onEvent?(event)
-            }
-        }
+    private func cleanupHandles() {
+        try? stdoutHandle?.close()
+        try? stderrHandle?.close()
+        stdoutHandle = nil
+        stderrHandle = nil
     }
 
-    private func flushStdoutOnExit() {
-        var leftover = ""
-        bufferQueue.sync {
-            leftover = stdoutBuffer
-            stdoutBuffer = ""
+    private static func openAppendHandle(_ url: URL) throws -> FileHandle {
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
         }
-        let trimmed = leftover.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return }
-        if let event = EngineEvent.decode(from: trimmed) {
-            onEvent?(event)
-        }
-    }
-
-    private func cleanupHandlers() {
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil
-        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        return handle
     }
 }

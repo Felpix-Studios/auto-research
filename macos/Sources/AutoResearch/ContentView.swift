@@ -26,5 +26,11 @@ struct ContentView: View {
                 selection = thread.id
             })
         }
+        .onAppear {
+            store.updateSelection(selection)
+        }
+        .onChange(of: selection) { _, newValue in
+            store.updateSelection(newValue)
+        }
     }
 }

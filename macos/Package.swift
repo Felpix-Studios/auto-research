@@ -14,5 +14,10 @@ let package = Package(
             name: "AutoResearch",
             path: "Sources/AutoResearch"
         ),
+        .testTarget(
+            name: "AutoResearchTests",
+            dependencies: ["AutoResearch"],
+            path: "Tests/AutoResearchTests"
+        ),
     ]
 )

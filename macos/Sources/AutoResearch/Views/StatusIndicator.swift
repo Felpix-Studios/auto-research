@@ -5,7 +5,7 @@ struct StatusIndicator: View {
     var diameter: CGFloat = 10
 
     @State private var pulse: Bool = false
-    private var shouldPulse: Bool { status == .running || status == .pausing }
+    private var shouldPulse: Bool { status.isActive }
 
     var body: some View {
         Circle()
