@@ -19,13 +19,14 @@ struct ContentView: View {
             Sidebar(selection: $selection, showingNewThread: $showingNewThread)
                 .frame(width: CGFloat(clampedLiveSidebarWidth))
                 .frame(maxHeight: .infinity)
-
-            SidebarResizeDivider(
-                liveWidth: $liveSidebarWidth,
-                storedWidth: $sidebarWidth,
-                minWidth: minSidebarWidth,
-                maxWidth: maxSidebarWidth
-            )
+                .overlay(alignment: .trailing) {
+                    SidebarResizeDivider(
+                        liveWidth: $liveSidebarWidth,
+                        storedWidth: $sidebarWidth,
+                        minWidth: minSidebarWidth,
+                        maxWidth: maxSidebarWidth
+                    )
+                }
 
             detail
                 .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
@@ -85,7 +86,8 @@ private struct SidebarResizeDivider: View {
     @State private var isHovering = false
 
     var body: some View {
-        ZStack {
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
             Rectangle()
                 .fill(Color.secondary.opacity(0.18))
                 .frame(width: 1)
