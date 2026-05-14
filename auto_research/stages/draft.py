@@ -28,7 +28,8 @@ def run(
     emit: EventEmitter,
 ) -> RunState:
     workspace = Path(state.workspace_path)
-    prompt = f"/write-paper from spec\n\n{BYPASS_SUFFIX}\n\n{budget.rigor_hint}."
+    track_suffix = _track_suffix(state)
+    prompt = f"/write-paper from spec\n\n{BYPASS_SUFFIX}\n\n{track_suffix}\n\n{budget.rigor_hint}."
     prompt = append_context_to_prompt(prompt, workspace)
     before = _snapshot_manuscripts(workspace)
     result = runner.run(prompt, workspace, emit=emit, stage="draft")
@@ -47,6 +48,22 @@ def run(
         output_files=[state.manuscript_path],
     )
     return state
+
+
+def _track_suffix(state: RunState) -> str:
+    if state.used_theoretical_fallback or state.research_track == "theoretical":
+        return (
+            "This is a theoretical/literature-synthesis paper. Do not invent data, "
+            "estimates, tables, figures, p-values, model coefficients, datasets, or "
+            "empirical findings. Any tables or figures must be conceptual or explicitly "
+            "identified as literature summaries."
+        )
+    return (
+        "This is an empirical paper. Reference only real analysis artifacts that exist "
+        "under `output/`; include real table/figure paths from `output/tables/`, "
+        "`output/figures/`, `output/diagnostics/`, or `output/analysis/`. Do not invent "
+        "estimates or placeholder results."
+    )
 
 
 def _snapshot_manuscripts(workspace: Path) -> dict[Path, int]:

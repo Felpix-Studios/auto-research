@@ -56,6 +56,19 @@ class RunState:
     used_theoretical_fallback: bool = False
     paper_summaries_path: str | None = None
     project_spec_path: str | None = None
+    research_track: str | None = None
+    lit_review_report_path: str | None = None
+    data_finder_report_path: str | None = None
+    data_selection_path: str | None = None
+    data_available: bool | None = None
+    data_automatable: bool | None = None
+    data_source: str | None = None
+    analysis_language: str = "R"
+    analysis_rounds_run: int = 0
+    r_review_report_paths: list[str] = field(default_factory=list)
+    r_review_critical_count: int | None = None
+    r_review_high_count: int | None = None
+    data_backtracks_run: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)

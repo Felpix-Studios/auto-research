@@ -9,6 +9,9 @@ def test_runstate_defaults():
     assert s.stages_completed == []
     assert s.cost_usd == 0.0
     assert s.manuscript_path is None
+    assert s.analysis_language == "R"
+    assert s.analysis_rounds_run == 0
+    assert s.r_review_report_paths == []
 
 
 def test_runstate_roundtrip(tmp_path: Path):
@@ -53,3 +56,22 @@ def test_runstate_tolerates_extra_fields(tmp_path):
     (tmp_path / "state.json").write_text(json.dumps(data))
     s = RunState.load(tmp_path / "state.json")
     assert s.workspace_path == str(tmp_path)
+
+
+def test_runstate_loads_existing_files_without_new_fields(tmp_path):
+    import json
+
+    data = {
+        "workspace_path": str(tmp_path),
+        "budget_mode": "fast-and-dirty",
+        "status": "done",
+        "stages_completed": ["ingest", "gap_finder"],
+    }
+    (tmp_path / "state.json").write_text(json.dumps(data))
+
+    s = RunState.load(tmp_path / "state.json")
+
+    assert s.research_track is None
+    assert s.data_available is None
+    assert s.analysis_language == "R"
+    assert s.r_review_report_paths == []

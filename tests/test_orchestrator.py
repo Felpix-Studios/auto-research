@@ -62,8 +62,11 @@ def test_full_orchestrator_skipping_ingest(tmp_path: Path, fake_claude_bin: Path
     final_state = RunState.load(ws / "state.json")
     assert final_state.status == "done"
     assert "draft" in final_state.stages_completed
-    assert "qa_loop" in final_state.stages_completed
+    assert "manuscript_review_loop" in final_state.stages_completed
     assert final_state.manuscript_path is not None
+    assert final_state.research_track == "empirical"
+    assert final_state.data_finder_report_path is not None
+    assert final_state.analysis_rounds_run == 1
 
     # Artifacts
     assert (ws / "manuscripts").iterdir(), "no manuscripts produced"
@@ -77,10 +80,18 @@ def test_full_orchestrator_skipping_ingest(tmp_path: Path, fake_claude_bin: Path
     assert "engine_start" in types
     assert "engine_done" in types
     assert "stage_start" in types
+    stage_starts = [json.loads(e)["stage"] for e in events if json.loads(e)["type"] == "stage_start"]
+    assert stage_starts[:5] == [
+        "topic_seed",
+        "spec_seed",
+        "lit_review",
+        "research_design",
+        "data_finder",
+    ]
 
 
 def test_qa_loop_converges_on_pass(tmp_path: Path, fake_claude_bin: Path):
-    """The fake responds with Score 95 and zero fatal flaws — qa_loop should converge in 1 round."""
+    """The fake responds with Score 95 and zero fatal flaws — review loop should converge in 1 round."""
     ws = tmp_path / "ws"
     create_workspace(ws, field="econ", author="A", project_name="P")
     _prime_workspace_post_ingest(ws)
@@ -94,6 +105,121 @@ def test_qa_loop_converges_on_pass(tmp_path: Path, fake_claude_bin: Path):
     assert final.qa_rounds_run == 1
     assert final.quality_gate_score == 95
     assert final.fatal_flaws_count == 0
+
+
+def test_question_only_project_still_runs_lit_review(tmp_path: Path, fake_claude_bin: Path):
+    ws = tmp_path / "ws"
+    create_workspace(
+        ws,
+        field="econ",
+        author="A",
+        project_name="P",
+        research_idea="Do zoning reforms affect rent growth?",
+    )
+    state = RunState(
+        workspace_path=str(ws),
+        budget_mode="fast-and-dirty",
+        research_idea="Do zoning reforms affect rent growth?",
+    )
+    state.save(ws / "state.json")
+
+    rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
+
+    final = RunState.load(ws / "state.json")
+    assert rc == 0
+    assert "lit_review" in final.stages_completed
+    assert final.lit_review_report_path is not None
+
+
+def test_restricted_data_selection_triggers_fallback(tmp_path: Path, fake_claude_bin: Path, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_DATA_SELECTION", "restricted")
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    _prime_workspace_post_ingest(ws)
+    state = RunState(workspace_path=str(ws), budget_mode="fast-and-dirty", stages_completed=["ingest"])
+    state.save(ws / "state.json")
+
+    rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
+
+    final = RunState.load(ws / "state.json")
+    assert rc == 0
+    assert final.used_theoretical_fallback is True
+    assert final.data_available is True
+    assert final.data_automatable is False
+    assert not list((ws / "scripts" / "R").glob("*.R"))
+    assert list((ws / "quality_reports").glob("data_fallback_*.md"))
+
+
+def test_review_r_critical_high_triggers_bounded_analysis_fix_loop(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_CLAUDE_R_REVIEW", "critical_once")
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    _prime_workspace_post_ingest(ws)
+    state = RunState(workspace_path=str(ws), budget_mode="caffeinated-post-doc", stages_completed=["ingest"])
+    state.save(ws / "state.json")
+
+    rc = orchestrator_run(ws, "caffeinated-post-doc", claude_bin=str(fake_claude_bin))
+
+    final = RunState.load(ws / "state.json")
+    assert rc == 0
+    assert final.analysis_rounds_run == 2
+    assert len(final.r_review_report_paths) == 2
+    assert final.r_review_critical_count == 0
+
+
+def test_proofread_runs_before_first_review_paper(tmp_path: Path, fake_claude_bin: Path):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    _prime_workspace_post_ingest(ws)
+    state = RunState(workspace_path=str(ws), budget_mode="fast-and-dirty", stages_completed=["ingest"])
+    state.save(ws / "state.json")
+
+    rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
+
+    assert rc == 0
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    stages = [e["stage"] for e in events if e["type"] == "claude_invocation"]
+    assert stages.index("proofread_initial") < stages.index("review_paper_r1")
+
+
+def test_review_requiring_new_data_backtracks_when_budget_allows(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_CLAUDE_REVIEW_NEEDS_DATA", "1")
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    _prime_workspace_post_ingest(ws)
+    state = RunState(workspace_path=str(ws), budget_mode="caffeinated-post-doc", stages_completed=["ingest"])
+    state.save(ws / "state.json")
+
+    rc = orchestrator_run(ws, "caffeinated-post-doc", claude_bin=str(fake_claude_bin))
+
+    final = RunState.load(ws / "state.json")
+    assert rc == 0
+    assert final.data_backtracks_run == 1
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    invocations = [e["stage"] for e in events if e["type"] == "claude_invocation"]
+    assert "data_finder_backtrack" in invocations
+
+
+def test_plugin_health_requires_data_workflow_commands(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_CLAUDE_MISSING_COMMANDS", "social-science-research:data-finder")
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    _prime_workspace_post_ingest(ws)
+    state = RunState(workspace_path=str(ws), budget_mode="fast-and-dirty", stages_completed=["ingest"])
+    state.save(ws / "state.json")
+
+    rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
+
+    final = RunState.load(ws / "state.json")
+    assert rc == 1
+    assert final.status == ThreadStatus.FAILED.value
+    assert "data-finder" in (final.error or "")
 
 
 def test_failed_state_restarts_by_default_and_filters_old_events(

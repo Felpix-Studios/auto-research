@@ -9,6 +9,8 @@ def test_all_budgets_have_required_fields():
         assert cfg.name
         assert cfg.lit_review_fanout >= 1
         assert cfg.qa_rounds >= 1
+        assert cfg.analysis_rounds >= 1
+        assert cfg.data_backtracks >= 0
         assert cfg.rigor_hint
         assert cfg.description
 
@@ -17,6 +19,8 @@ def test_get_known_mode():
     cfg = get("fast-and-dirty")
     assert cfg.lit_review_fanout == 2
     assert cfg.qa_rounds == 1
+    assert cfg.analysis_rounds == 1
+    assert cfg.data_backtracks == 0
 
 
 def test_get_unknown_mode():

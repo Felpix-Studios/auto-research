@@ -149,6 +149,24 @@ def _write_run_report(
         f"- tokens (in/out): {total_tokens_in:,} / {total_tokens_out:,}",
         f"- cache tokens (read/created): {total_cache_read:,} / {total_cache_creation:,}",
         "",
+        "## Research Design / Data",
+        f"- research_track: {state.research_track}",
+        f"- theoretical_fallback: {state.used_theoretical_fallback}",
+        f"- lit_review_report: `{state.lit_review_report_path}`",
+        f"- data_finder_report: `{state.data_finder_report_path}`",
+        f"- data_selection: `{state.data_selection_path}`",
+        f"- data_available: {state.data_available}",
+        f"- data_automatable: {state.data_automatable}",
+        f"- data_source: `{state.data_source}`",
+        f"- data_backtracks_run: {state.data_backtracks_run}",
+        "",
+        "## Analysis Loop",
+        f"- language: {state.analysis_language}",
+        f"- rounds run: {state.analysis_rounds_run}",
+        f"- R review reports: {_join_paths(state.r_review_report_paths)}",
+        f"- R review Critical count: {state.r_review_critical_count}",
+        f"- R review High count: {state.r_review_high_count}",
+        "",
         "## QA loop",
         f"- rounds run: {state.qa_rounds_run}",
         f"- quality_gate_score: {state.quality_gate_score}",
@@ -207,14 +225,25 @@ def _write_run_report(
 
 _STAGE_ORDER = [
     "ingest",
-    "gap_finder",
-    "data_acquirer",
-    "spec_writer",
+    "topic_seed",
+    "spec_seed",
     "lit_review",
-    "analysis",
+    "research_design",
+    "data_finder",
+    "data_selection",
+    "analysis_loop",
+    "analysis_r1",
+    "review_r_r1",
+    "analysis_r2",
+    "review_r_r2",
+    "analysis_r3",
+    "review_r_r3",
     "draft",
+    "proofread_initial",
+    "revise_proofread",
     "quality_gate_r1",
     "review_paper_r1",
+    "review_triage",
     "revise_paper_r1",
     "quality_gate_r2",
     "review_paper_r2",
@@ -222,7 +251,7 @@ _STAGE_ORDER = [
     "quality_gate_r3",
     "review_paper_r3",
     "revise_paper_r3",
-    "proofread",
+    "proofread_final",
     "validate_bib",
     "report",
 ]
@@ -239,15 +268,31 @@ def _artifact_paths(workspace: Path) -> list[str]:
     return out
 
 
+def _join_paths(paths: list[str]) -> str:
+    return ", ".join(f"`{p}`" for p in paths) if paths else "None"
+
+
 def _write_caveats(workspace: Path, state: RunState) -> None:
     target = workspace / "CAVEATS.md"
     lines = ["# Caveats", ""]
 
     if state.used_theoretical_fallback:
+        lines.append("- " + _fallback_caveat(state))
+    elif state.research_track == "empirical" and state.analysis_rounds_run == 0:
         lines.append(
-            "- This is a theoretical / synthesis paper. The v0 engine does not actually fetch "
-            "data, so any empirical-sounding claims should be read with that in mind."
+            "- The project was classified as empirical, but no completed R analysis round is "
+            "recorded. Treat empirical claims as unsupported unless output artifacts show otherwise."
         )
+
+    data_fallback = _latest(workspace, "quality_reports/data_fallback_*.md")
+    if data_fallback:
+        lines.append(f"\n## Data Fallback: `{data_fallback.name}`")
+        lines.append(_truncate(data_fallback.read_text(), 2000))
+
+    r_review = _latest(workspace, "quality_reports/*_r_review.md")
+    if r_review:
+        lines.append(f"\n## R Review: `{r_review.name}`")
+        lines.append(_truncate(r_review.read_text(), 2000))
 
     # Pull adversarial-reviewer fatal_flaws + over_claims from latest paper_review
     paper_review = _latest(workspace, "quality_reports/paper_review_*.md")
@@ -273,6 +318,29 @@ def _write_caveats(workspace: Path, state: RunState) -> None:
     if len(lines) == 2:
         lines.append("_No caveats recorded._")
     target.write_text("\n".join(lines))
+
+
+def _fallback_caveat(state: RunState) -> str:
+    if state.research_track == "theoretical" and state.data_finder_report_path is None:
+        return (
+            "The research-design stage classified the project as theoretical/literature-synthesis. "
+            "The manuscript should not claim original empirical estimates."
+        )
+    if state.data_available is False or state.data_automatable is False:
+        return (
+            "No public, automatable dataset was selected for this run. The manuscript was "
+            "rewritten as a theoretical/literature-synthesis paper and should not claim "
+            "original estimates, tables, or figures."
+        )
+    if state.error and "analysis" in state.error.lower():
+        return (
+            "The empirical analysis did not complete successfully after the configured retries. "
+            "Any empirical claims should be removed or treated as unsupported."
+        )
+    return (
+        "The run used the theoretical/literature-synthesis fallback. Empirical claims should "
+        "be limited to cited literature, not newly generated estimates."
+    )
 
 
 def _latest(workspace: Path, glob: str) -> Path | None:

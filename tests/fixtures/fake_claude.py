@@ -76,20 +76,31 @@ def main() -> int:
     if response is None:
         response = _synth_response(workspace, prompt)
 
+    slash_commands = [
+        "social-science-research:lit-review",
+        "social-science-research:data-finder",
+        "social-science-research:data-analysis",
+        "social-science-research:review-r",
+        "social-science-research:write-paper",
+        "social-science-research:quality-gate",
+        "social-science-research:review-paper",
+        "social-science-research:revise-paper",
+        "social-science-research:proofread",
+        "social-science-research:validate-bib",
+    ]
+    missing = {
+        item.strip()
+        for item in os.environ.get("FAKE_CLAUDE_MISSING_COMMANDS", "").split(",")
+        if item.strip()
+    }
+    slash_commands = [cmd for cmd in slash_commands if cmd not in missing]
+
     emit({
         "type": "system",
         "subtype": "init",
         "session_id": "fake",
         "claude_code_version": "fake",
-        "slash_commands": [
-            "social-science-research:lit-review",
-            "social-science-research:write-paper",
-            "social-science-research:quality-gate",
-            "social-science-research:review-paper",
-            "social-science-research:revise-paper",
-            "social-science-research:proofread",
-            "social-science-research:validate-bib",
-        ],
+        "slash_commands": slash_commands,
         "plugins": [{"name": "social-science-research", "source": "fake"}],
     })
     emit({
@@ -177,14 +188,163 @@ def _synth_response(workspace: Path, prompt: str) -> str:
             "fetch_plan": "Synthesis.",
         })
 
+    # research_design prompt
+    if "refining an automatic social-science research project" in lower:
+        track = os.environ.get("FAKE_CLAUDE_RESEARCH_TRACK", "empirical")
+        if track == "theoretical":
+            return json.dumps({
+                "final_research_question": "Test theoretical question.",
+                "research_track": "theoretical",
+                "proposed_empirical_strategy": "",
+                "treatment": "Not applicable.",
+                "outcome": "Not applicable.",
+                "controls": "Not applicable.",
+                "geography": "Not specified.",
+                "time_period": "Not specified.",
+                "unit_of_analysis": "Conceptual.",
+                "data_requirements": "No original data.",
+                "theoretical_contribution": "A fake theoretical contribution.",
+                "reasoning": "Fake theoretical design.",
+            })
+        return json.dumps({
+            "final_research_question": "Test empirical question.",
+            "research_track": "empirical",
+            "proposed_empirical_strategy": "Estimate a descriptive relationship using public test data.",
+            "treatment": "Test exposure.",
+            "outcome": "Test outcome.",
+            "controls": "Test controls.",
+            "geography": "United States.",
+            "time_period": "2020-2024.",
+            "unit_of_analysis": "County-year.",
+            "data_requirements": "Public county-year data with exposure and outcome.",
+            "theoretical_contribution": "Clarifies mechanisms in the test literature.",
+            "reasoning": "Fake empirical design.",
+        })
+
+    # data_selection prompt
+    if "extract the data-selection decision" in lower:
+        selection = os.environ.get("FAKE_CLAUDE_DATA_SELECTION", "public")
+        if selection == "restricted":
+            return json.dumps({
+                "data_available": True,
+                "automatable": False,
+                "best_dataset": "Restricted Test Dataset",
+                "access_type": "restricted",
+                "source_url_or_path": "https://example.com/restricted",
+                "analysis_goal": "Would analyze restricted test data if accessible.",
+                "reasoning": "The data require manual approval.",
+            })
+        return json.dumps({
+            "data_available": True,
+            "automatable": True,
+            "best_dataset": "Public Test Dataset",
+            "access_type": "public_download",
+            "source_url_or_path": "https://example.com/public.csv",
+            "analysis_goal": "Estimate a descriptive relationship in public test data.",
+            "reasoning": "The data are public and scriptable.",
+        })
+
+    # R review summary prompt
+    if "summarize this r review report" in lower:
+        report_text = p.split("R REVIEW REPORT", 1)[-1]
+        critical = len(re.findall(r"\bCritical\b", report_text, flags=re.IGNORECASE))
+        high = len(re.findall(r"\bHigh\b", report_text, flags=re.IGNORECASE))
+        return json.dumps({
+            "critical_count": critical,
+            "high_count": high,
+            "medium_count": len(re.findall(r"\bMedium\b", report_text, flags=re.IGNORECASE)),
+            "low_count": len(re.findall(r"\bLow\b", report_text, flags=re.IGNORECASE)),
+            "requires_rerun": critical > 0 or high > 0,
+            "issues": [],
+            "reasoning": "Fake R review summary.",
+        })
+
+    # Manuscript review triage prompt
+    if "triage this manuscript review round" in lower:
+        needs_data = "new data" in lower or os.environ.get("FAKE_CLAUDE_REVIEW_NEEDS_DATA") == "1"
+        needs_analysis = "new analysis" in lower or os.environ.get("FAKE_CLAUDE_REVIEW_NEEDS_ANALYSIS") == "1"
+        return json.dumps({
+            "quality_score": 80 if (needs_data or needs_analysis) else 95,
+            "fatal_flaws_count": 0,
+            "requires_new_data": needs_data,
+            "requires_new_analysis": needs_analysis,
+            "revision_needed": False,
+            "caveats": [],
+            "reasoning": "Fake review triage.",
+        })
+
     # Slash commands — write expected outputs into workspace
     if p.startswith("/lit-review"):
         write_file(
             workspace,
             "quality_reports/lit_review_test.md",
-            "# Lit Review (fake)\n\nFake report.",
+            "# Lit Review (fake)\n\nFake report.\n\n```bibtex\n@article{fake2024,\n  title={Fake Article},\n  author={Doe, Jane},\n  year={2024},\n  journal={Fake Journal}\n}\n```\n",
         )
         return "Lit review written."
+
+    if p.startswith("/data-finder"):
+        restricted = os.environ.get("FAKE_CLAUDE_DATA_SELECTION") == "restricted"
+        write_file(
+            workspace,
+            "quality_reports/data_exploration_test.md",
+            (
+                "# Data Exploration\n\n"
+                "## Recommended Dataset\n\n"
+                "Restricted Test Dataset. Access requires manual approval.\n"
+                "R ingest recipe: unavailable until approval.\n"
+            )
+            if restricted
+            else (
+                "# Data Exploration\n\n"
+                "## Recommended Dataset\n\n"
+                "Public Test Dataset. Public download: https://example.com/public.csv\n\n"
+                "R ingest recipe: readr::read_csv('https://example.com/public.csv')\n"
+            ),
+        )
+        return "Data exploration written."
+
+    if p.startswith("/data-analysis"):
+        if os.environ.get("FAKE_CLAUDE_MISSING_ANALYSIS_OUTPUTS") == "1":
+            return "Analysis failed to write artifacts."
+        existing = list((workspace / "scripts" / "R").glob("analysis_*.R"))
+        idx = len(existing) + 1
+        write_file(
+            workspace,
+            f"scripts/R/analysis_{idx}.R",
+            "library(readr)\n# fake analysis\n",
+        )
+        write_file(
+            workspace,
+            f"output/tables/table_{idx}.tex",
+            "\\begin{tabular}{lr}A & 1\\\\\\end{tabular}\n",
+        )
+        write_file(
+            workspace,
+            f"output/figures/figure_{idx}.png",
+            "fakepng",
+        )
+        write_file(
+            workspace,
+            f"output/diagnostics/diagnostics_{idx}.txt",
+            "diagnostics ok\n",
+        )
+        write_file(
+            workspace,
+            f"output/analysis/model_{idx}.rds",
+            "fakerds",
+        )
+        return "Analysis written."
+
+    if p.startswith("/review-r"):
+        existing = list((workspace / "quality_reports").glob("*_r_review.md"))
+        idx = len(existing) + 1
+        mode = os.environ.get("FAKE_CLAUDE_R_REVIEW", "clean")
+        if mode == "critical" or (mode == "critical_once" and idx == 1):
+            body = "# R Review\n\n## Critical\n\n- Critical: fake issue.\n"
+        else:
+            body = "# R Review\n\nNo severe issues.\n"
+        write_file(workspace, f"quality_reports/test_{idx}_r_review.md", body)
+        return "R review written."
 
     if p.startswith("/write-paper"):
         write_file(
@@ -203,10 +363,17 @@ def _synth_response(workspace: Path, prompt: str) -> str:
         return "Quality gate report written."
 
     if p.startswith("/review-paper"):
+        needs_data = os.environ.get("FAKE_CLAUDE_REVIEW_NEEDS_DATA") == "1"
         write_file(
             workspace,
             "quality_reports/paper_review_test.md",
-            "# Paper Review\n\n## Fatal Flaws\n\nNone identified.\n\n## Over-Claims\n\nN/A\n",
+            (
+                "# Paper Review\n\n## Fatal Flaws\n\nNone identified.\n\n"
+                "## Major Requests\n\n- Needs new data to address reviewer concerns.\n\n"
+                "## Over-Claims\n\nN/A\n"
+            )
+            if needs_data
+            else "# Paper Review\n\n## Fatal Flaws\n\nNone identified.\n\n## Over-Claims\n\nN/A\n",
         )
         return "Review written."
 

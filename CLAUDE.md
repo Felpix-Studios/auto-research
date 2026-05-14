@@ -7,7 +7,7 @@
 
 ## What this project is
 
-A SwiftUI macOS app (`AutoResearch.app`) that wraps a Python orchestration engine. Each "thread" in the app is one research project. The user names it, drops in 3–10 PDF papers, picks a budget mode, and hits Start. The engine identifies a literature gap, runs `/lit-review`, drafts a paper via `/write-paper`, runs the QA loop, and emits a `.tex` + `CAVEATS.md` + `run-report.md`.
+A SwiftUI macOS app (`AutoResearch.app`) that wraps a Python orchestration engine. Each "thread" in the app is one research project. The user names it, supplies PDFs, a research idea, or both, picks a budget mode, and hits Start. The engine identifies or seeds a topic, runs `/lit-review`, designs an empirical or theoretical track, runs `/data-finder` and R `/data-analysis` when public automatable data exist, drafts via `/write-paper`, runs proofread/review loops, and emits a `.tex` + `CAVEATS.md` + `run-report.md`.
 
 The app spawns one Python subprocess per running thread. Multiple threads can run concurrently. Python shells out to the `claude` CLI (no Anthropic API access; auth is handled by the user's existing claude installation).
 
@@ -25,10 +25,10 @@ The app spawns one Python subprocess per running thread. Multiple threads can ru
 
 1. **Workspace-per-thread.** Each thread = one folder under `~/Documents/auto-research/`. Self-contained, reproducible, deletable.
 2. **State on disk.** Every `claude -p` is a fresh session. The orchestrator owns state in `state.json` + `events.jsonl` inside the workspace.
-3. **Bypass interactive skills.** `/research-setup`, `/new-project`, `/data-finder` are wizards — the engine writes their artifacts directly (`references/domain-profile.md`, `quality_reports/project_spec_*.md`, `quality_reports/data_exploration_*.md`).
+3. **Bypass only truly interactive setup skills.** `/research-setup` and `/new-project` are wizards, so the engine writes their artifacts directly (`references/domain-profile.md`, `quality_reports/project_spec_*.md`). The current plugin supports `/data-finder from spec`, and the engine invokes it non-interactively.
 4. **Prose-track bypass via prompting.** `/write-paper` and `/revise-paper` are designed to wait for human approval. The engine adds a prompt suffix instructing them to apply changes without asking. (Validated empirically in Phase 0 dry-run.)
 5. **Fire-and-forget per thread.** Once a thread starts, it runs to completion, failure, or budget cap with no checkpoints.
-6. **Honest fallbacks.** If a clean causal claim isn't supported (no public data, no replication archive), degrade to a theoretical paper. Never produce a confidently-wrong empirical claim.
+6. **Honest fallbacks.** If a clean empirical claim isn't supported by public, automatable data, degrade to a theoretical/literature-synthesis paper. Never produce a confidently-wrong empirical claim.
 7. **`claude` CLI only.** No direct Anthropic API. The user's claude install handles auth.
 8. **macOS 14+ only.** No cross-platform support in v0.
 
@@ -37,8 +37,8 @@ The app spawns one Python subprocess per running thread. Multiple threads can ru
 ## Stopping rule
 
 A thread exits when any of:
-- `/quality-gate` score ≥ 90 **AND** `/review-paper` adversarial-reviewer reports zero fatal flaws (success path) — break out of QA loop, proceed to polish
-- QA loop hits `budget.qa_rounds` without converging (graceful degrade — proceed to polish with CAVEATS)
+- `/quality-gate` score ≥ 90 **AND** `/review-paper` adversarial-reviewer reports zero fatal flaws (success path) — break out of the manuscript review loop, proceed to final polish
+- The manuscript review loop hits `budget.qa_rounds` without converging (graceful degrade — proceed to final polish with CAVEATS)
 - A non-recoverable stage error occurs (status = failed)
 
 No budget-exhausted exit. Cost is informational only.
@@ -114,8 +114,8 @@ claude --print "<prompt or /slash-command>" \
 
 No `--model`, no `--max-budget-usd`, no `--effort`. The user's own claude configuration controls model selection and cost. Budget modes shape **prompt content** (lit-review fanout, QA loop iterations, rigor hints) — not CLI flags.
 
-**Skills the engine invokes (non-interactive):** `/lit-review`, `/data-analysis`, `/write-paper`, `/quality-gate`, `/review-paper`, `/revise-paper`, `/proofread`, `/validate-bib`.
+**Skills the engine invokes (non-interactive):** `/lit-review`, `/data-finder from spec`, `/data-analysis`, `/review-r all`, `/write-paper`, `/quality-gate`, `/review-paper`, `/revise-paper`, `/proofread`, `/validate-bib`.
 
-**Skills the engine does NOT invoke** (it writes their artifacts directly): `/research-setup`, `/new-project`, `/data-finder`.
+**Skills the engine does NOT invoke** (it writes their artifacts directly): `/research-setup`, `/new-project`.
 
 For details on each skill's I/O contract, hooks, and gotchas, see `plugin-contract.md`.

@@ -13,5 +13,6 @@ from auto_research.stages import (  # noqa: F401
     lit_review,
     polish,
     qa_loop,
+    research_design,
     spec_writer,
 )

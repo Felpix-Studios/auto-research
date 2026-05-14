@@ -28,8 +28,7 @@ The orchestrator should write a workspace `.claude/settings.json` defensively so
 | Skill | What it would write | Orchestrator's substitute |
 |-------|--------------------|--------------------------|
 | `/research-setup` | `references/domain-profile.md`, project `CLAUDE.md` | `workspace.py` writes both from `templates/domain-profile-{econ,polisci}.md` and a hardcoded project `CLAUDE.md` template |
-| `/new-project` | `quality_reports/project_spec_<topic>.md` | `stages/spec_writer.py` writes it directly from gap-finder (Mode A) or RQ-generator (Mode B) output |
-| `/data-finder` | `quality_reports/data_exploration_<topic>.md` | `stages/data_acquirer.py` runs the public-API → replication-archive chain in Python |
+| `/new-project` | `quality_reports/project_spec_<topic>.md` | `stages/spec_writer.py` writes seed/refined/fallback specs directly from topic seed, lit review, research-design, and data-selection outputs |
 
 ---
 
@@ -44,11 +43,25 @@ For each: input precondition (files that must exist), output postcondition (file
 - **Postcondition:** new `lit_review_*.md` file exists, contains BibTeX entries
 - **Gotcha:** Wants to add bib entries. The protect-files hook blocks claude from editing `Bibliography_base.bib` directly — see Hooks section. Orchestrator must extract bib entries from the report and append them in Python.
 
+### `/data-finder from spec`
+- **Reads:** latest `quality_reports/specs/project_spec_*.md` or top-level `quality_reports/project_spec_*.md`, `references/domain-profile.md`, optional user context
+- **Writes:** `quality_reports/data_exploration_<topic>.md`
+- **Launches agents:** `explorer`, `explorer-critic`
+- **Postcondition:** new `data_exploration_*.md` file exists with ranked candidates, recommended path forward, access path, and R ingest recipe
+- **Gotcha:** Auto-research only proceeds empirically when the selected data are public and automatable. Restricted/manual-access data trigger an autonomous theoretical/literature-synthesis fallback.
+
 ### `/data-analysis <description>`
-- **Reads:** `rules/r-code-conventions.md` (auto-loaded via path matcher), dataset path provided in prompt
-- **Writes:** `scripts/R/<name>.R` or `scripts/python/<name>.py`, `output/analysis/`, `output/diagnostics/`, `output/figures/`, `output/tables/`
-- **Postcondition:** at least one file in `output/tables/` or `output/figures/`, exit code 0 from analysis script
-- **Gotcha:** R requires `Rscript` on PATH; Python track requires standard scientific stack. Orchestrator should detect which and pass the language hint in the prompt.
+- **Reads:** `rules/r-code-conventions.md` (auto-loaded via path matcher), dataset path/access recipe from `/data-finder`
+- **Writes:** `scripts/R/<name>.R`, `output/analysis/`, `output/diagnostics/`, `output/figures/`, `output/tables/`
+- **Postcondition:** at least one R script and at least one output artifact exist
+- **Gotcha:** Auto-research forces R by default and verifies artifacts before drafting.
+
+### `/review-r all`
+- **Reads:** `scripts/R/*.R`, `output/**`
+- **Writes:** `quality_reports/*_r_review.md`
+- **Launches agent:** `r-reviewer`
+- **Postcondition:** new R review report exists
+- **Gotcha:** Critical or High findings trigger a bounded `/data-analysis` fix loop: Low 1 attempt, Medium 2, High 3.
 
 ### `/write-paper`
 - **Reads:** `CLAUDE.md`, `quality_reports/specs/`, `quality_reports/lit_review_*.md`, `output/tables/**`, `output/figures/**`, `output/**/*.rds|*.pkl|*.parquet`
@@ -182,7 +195,7 @@ When skills reference templates or seed files, they use `${CLAUDE_PLUGIN_ROOT}` 
 
 ## What auto-research must NOT do
 
-1. Don't try to invoke the interactive skills (`/research-setup`, `/new-project`, `/data-finder`) — they wait for stdin and will hang
+1. Don't try to invoke the interactive setup skills (`/research-setup`, `/new-project`) — they wait for stdin and will hang
 2. Don't have claude write to `Bibliography_base.bib` — `protect-files.sh` will block it
 3. Don't assume cross-stage memory in the claude session — every `claude -p` is fresh
 4. Don't invoke agents directly via `Task` — they're launched by skills, not by the user

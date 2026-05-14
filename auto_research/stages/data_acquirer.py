@@ -1,16 +1,14 @@
-"""Stage 3 — data_acquirer: decide whether to do empirical work or fall back to a theoretical paper.
-
-For v0 the engine doesn't actually fetch data. This stage produces a written data plan
-(saved as a data_exploration report). The downstream stages read it and act accordingly.
-"""
+"""Stage 6 — data_finder: invoke /data-finder and decide if analysis is automatable."""
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from auto_research.json_utils import extract_first_json_object
-from auto_research.schemas import DATA_DECISION_SCHEMA
+from auto_research.schemas import DATA_SELECTION_SCHEMA
+from auto_research.stages import spec_writer
 from auto_research.user_context import append_context_to_prompt
 
 if TYPE_CHECKING:
@@ -20,23 +18,48 @@ if TYPE_CHECKING:
     from auto_research.state import RunState
 
 
-PROMPT = """You are deciding how to address this research gap:
+DATA_FINDER_SUFFIX = """Use the latest project spec, preferring `quality_reports/specs/project_spec_*.md`.
+Do not ask the user any questions.
+Choose conservative defaults when variables are underspecified.
+Include:
+- a ranked candidate dataset list,
+- the recommended path forward,
+- access path with URL or local path,
+- and an R ingest recipe.
+Only recommend an empirical path if the data are public and automatable in this workspace.
+Save the report to `quality_reports/data_exploration_<sanitized_topic>.md`.
+"""
 
-GAP: {gap}
 
-Field: {field}
+SELECTION_PROMPT = """Extract the data-selection decision from this `/data-finder` report.
 
-Return a JSON object with these keys:
-  decision: one of "public_api", "replication_archive", "theoretical_fallback"
-  reasoning: 2-3 sentences explaining the choice
-  dataset_candidates: array of objects, each with:
-    name (string), provider (string), access (string: "public" | "restricted"),
-    url (string, optional), why_relevant (1 sentence)
-    — at most 5 entries. Empty array OK if "theoretical_fallback".
-  fetch_plan: short paragraph describing what data you'd retrieve / how the analysis would
-    proceed if data were available. For "theoretical_fallback", describe the synthesis approach.
+Use the structured output schema. A dataset is usable only if it is both public and
+automatable from the current workspace. Restricted, manual-application, email-only,
+login-gated, or non-downloadable sources are not automatable for this run.
 
-Use the structured output schema. {rigor_hint}.
+Return:
+- data_available: true if a plausible dataset exists
+- automatable: true only if the engine can fetch or read it without manual access
+- best_dataset
+- access_type
+- source_url_or_path
+- analysis_goal
+- reasoning
+
+PROJECT SPEC
+---
+{spec}
+---
+
+DATA-FINDER REPORT
+---
+{report}
+---
+
+EXTRA CONTEXT
+---
+{extra_context}
+---
 """
 
 
@@ -45,115 +68,224 @@ def run(
     runner: ClaudeRunner,
     budget: BudgetConfig,
     emit: EventEmitter,
+    *,
+    extra_context: str | None = None,
+    backtrack: bool = False,
 ) -> RunState:
     workspace = Path(state.workspace_path)
-    field = _detect_field(workspace)
-    prompt = PROMPT.format(
-        gap=state.gap_topic or "(no gap recorded)",
-        field=field,
-        rigor_hint=budget.rigor_hint,
+    if state.used_theoretical_fallback or state.research_track == "theoretical":
+        emit.emit("info", stage="data_finder", message="skipping /data-finder: theoretical track")
+        return state
+    if state.research_track and state.research_track != "empirical":
+        emit.emit("info", stage="data_finder", message=f"skipping /data-finder: track={state.research_track}")
+        return state
+
+    prompt = "/data-finder from spec\n\n" + DATA_FINDER_SUFFIX
+    if extra_context:
+        prompt += "\nReviewer/backtrack context:\n---\n" + extra_context[:30_000] + "\n---\n"
+    prompt += "\n" + budget.rigor_hint + "."
+    prompt = append_context_to_prompt(prompt, workspace)
+
+    before = _snapshot(workspace, "quality_reports/data_exploration_*.md")
+    result = runner.run(
+        prompt,
+        workspace,
+        emit=emit,
+        stage="data_finder_backtrack" if backtrack else "data_finder",
     )
+    if result.exit_code != 0:
+        raise RuntimeError(f"data_finder claude exited {result.exit_code}")
+    if (
+        result.slash_commands is not None
+        and "social-science-research:data-finder" not in result.slash_commands
+    ):
+        raise RuntimeError("social-science-research plugin not loaded for /data-finder")
+
+    report = _newest_after(workspace, "quality_reports/data_exploration_*.md", before)
+    if report is None:
+        raise RuntimeError("data_finder produced no new data_exploration_*.md report")
+    state.data_finder_report_path = str(report.relative_to(workspace))
+
+    selection = _select_data(state, runner, budget, emit, workspace, report, extra_context)
+    selection_path = _write_selection(workspace, state.gap_topic_slug or "topic", selection)
+    state.data_selection_path = str(selection_path.relative_to(workspace))
+    state.data_available = bool(selection.get("data_available"))
+    state.data_automatable = bool(selection.get("automatable"))
+    state.data_source = str(selection.get("source_url_or_path") or selection.get("best_dataset") or "").strip() or None
+
+    if not _is_public_automatable(selection):
+        reason = str(selection.get("reasoning") or "No public, automatable dataset was selected.")
+        fallback = workspace / "quality_reports" / f"data_fallback_{state.gap_topic_slug or 'topic'}.md"
+        fallback.write_text(_render_fallback(selection, reason))
+        state = spec_writer.write_fallback_spec(state, workspace, reason, emit)
+        emit.emit(
+            "info",
+            stage="data_finder",
+            message="no public automatable dataset; switching to theoretical fallback",
+            output_files=[str(fallback.relative_to(workspace)), str(selection_path.relative_to(workspace))],
+        )
+        return state
+
+    state.research_track = "empirical"
+    state.used_theoretical_fallback = False
+    emit.emit(
+        "info",
+        stage="data_finder",
+        message=f"selected dataset: {selection.get('best_dataset')}",
+        output_files=[str(report.relative_to(workspace)), str(selection_path.relative_to(workspace))],
+    )
+    return state
+
+
+def _select_data(
+    state: RunState,
+    runner: ClaudeRunner,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+    workspace: Path,
+    report: Path,
+    extra_context: str | None,
+) -> dict:
+    spec_path = _latest(workspace, "quality_reports/specs/project_spec_*.md") or _latest(
+        workspace, "quality_reports/project_spec_*.md"
+    )
+    prompt = SELECTION_PROMPT.format(
+        spec=_read(spec_path, 30_000) if spec_path else "",
+        report=_read(report, 60_000),
+        extra_context=(extra_context or "")[:20_000],
+    )
+    prompt += "\n" + budget.rigor_hint + "."
     prompt = append_context_to_prompt(prompt, workspace)
     try:
         data = runner.run_json(
             prompt,
             workspace,
-            schema=DATA_DECISION_SCHEMA,
+            schema=DATA_SELECTION_SCHEMA,
             emit=emit,
-            stage="data_acquirer",
+            stage="data_selection",
             profile="structured_reasoning",
         )
     except Exception as e:
-        emit.emit("info", stage="data_acquirer", message=f"structured data decision failed: {e}")
-        data = {
-            "decision": "theoretical_fallback",
-            "reasoning": (
-                "The automated data-decision step did not return valid structured output. "
-                "The engine is proceeding conservatively with a theoretical synthesis."
-            ),
-            "dataset_candidates": [],
-            "fetch_plan": "Synthesize the input literature and defer empirical data acquisition.",
-        }
-    decision = data.get("decision", "theoretical_fallback")
-    if decision not in ("public_api", "replication_archive", "theoretical_fallback"):
-        decision = "theoretical_fallback"
-    if not str(data.get("reasoning", "")).strip():
-        data["reasoning"] = (
-            "No reliable public data plan was returned, so the engine is proceeding "
-            "with the v0 theoretical fallback."
-        )
-    if not str(data.get("fetch_plan", "")).strip():
-        data["fetch_plan"] = "Synthesize the input papers and state data needs for a future revision."
-
-    # v0: even if the model claims a public API, we don't actually fetch it.
-    # Treat anything other than the model explicitly choosing theoretical_fallback as a planned
-    # empirical approach, but we still skip /data-analysis in v0 because nothing has been
-    # downloaded. Setting `used_theoretical_fallback = True` regardless makes the rest of the
-    # pipeline behave correctly. The decision is preserved in the report for honesty.
-    state.used_theoretical_fallback = True
-
-    slug = state.gap_topic_slug or "topic"
-    target = workspace / "quality_reports" / f"data_exploration_{slug}.md"
-    target.write_text(_render(data, decision))
-    emit.emit("info", message=f"data decision: {decision} (v0: pipeline proceeds as theoretical)")
-    return state
+        emit.emit("info", stage="data_selection", message=f"structured selection failed: {e}")
+        data = _heuristic_selection(report.read_text(errors="replace"))
+    return _normalize_selection(data, state)
 
 
-def _detect_field(workspace: Path) -> str:
-    profile = workspace / "references" / "domain-profile.md"
-    if not profile.exists():
-        return "unknown"
-    raw_text = profile.read_text()
-    lines = raw_text.splitlines()
-    for idx, line in enumerate(lines):
-        if line.strip().lower() == "## field":
-            for value in lines[idx + 1 :]:
-                value = value.strip()
-                if value:
-                    return value
-    text = raw_text.lower()
-    if "political science" in text:
-        return "political science"
-    if "economics" in text:
-        return "economics"
-    if "sociology" in text:
-        return "sociology"
-    return "unknown"
+def _normalize_selection(data: dict, state: RunState) -> dict:
+    access = str(data.get("access_type") or "unknown").strip().lower()
+    allowed = {
+        "public_api",
+        "public_download",
+        "replication_archive",
+        "local_file",
+        "restricted",
+        "manual",
+        "none",
+        "unknown",
+    }
+    if access not in allowed:
+        access = "unknown"
+    best = str(data.get("best_dataset") or "").strip()
+    source = str(data.get("source_url_or_path") or "").strip()
+    analysis_goal = str(data.get("analysis_goal") or "").strip()
+    return {
+        "data_available": bool(data.get("data_available")),
+        "automatable": bool(data.get("automatable")),
+        "best_dataset": best or "No usable public dataset selected",
+        "access_type": access,
+        "source_url_or_path": source,
+        "analysis_goal": analysis_goal or state.gap_topic or "Analyze the selected research question.",
+        "reasoning": str(data.get("reasoning") or "").strip()
+        or "No structured reasoning was returned.",
+    }
 
 
-def _parse_json(text: str) -> dict:
-    try:
-        return extract_first_json_object(text)
-    except ValueError:
-        return {"decision": "theoretical_fallback"}
-
-
-def _render(data: dict, decision: str) -> str:
-    lines = ["# Data Exploration\n"]
-    lines.append(f"**Decision.** `{decision}`\n")
-    lines.append(f"**Reasoning.** {data.get('reasoning', '')}\n")
-    candidates = data.get("dataset_candidates", []) or []
-    if candidates:
-        lines.append("## Candidate Datasets\n")
-        for c in candidates:
-            name = c.get("name", "")
-            provider = c.get("provider", "")
-            access = c.get("access", "")
-            url = c.get("url", "")
-            why = c.get("why_relevant", "")
-            line = f"- **{name}** ({provider}, {access})"
-            if url:
-                line += f" — {url}"
-            if why:
-                line += f"\n  - {why}"
-            lines.append(line)
-    plan = data.get("fetch_plan", "")
-    if plan:
-        lines.append("\n## Fetch Plan / Synthesis Approach\n")
-        lines.append(plan)
-    lines.append(
-        "\n---\n"
-        "_Note (v0 engine): data acquisition is not yet automated. The pipeline proceeds as a "
-        "theoretical / synthesis paper regardless of `decision` above. The decision is recorded for honesty._"
+def _heuristic_selection(text: str) -> dict:
+    lower = text.lower()
+    restricted = any(
+        term in lower
+        for term in ("restricted", "manual", "application required", "email", "login", "not public")
     )
-    return "\n".join(lines)
+    public = any(term in lower for term in ("public", "api", "download", "replication archive"))
+    url_match = re.search(r"https?://\S+", text)
+    has_recipe = "r ingest" in lower or "read_" in lower or "download.file" in lower
+    automatable = public and not restricted and (has_recipe or bool(url_match))
+    return {
+        "data_available": public or bool(url_match),
+        "automatable": automatable,
+        "best_dataset": _first_heading_or_dataset(text),
+        "access_type": "public_download" if automatable else ("restricted" if restricted else "unknown"),
+        "source_url_or_path": url_match.group(0).rstrip(").,") if url_match else "",
+        "analysis_goal": "Run the empirical analysis recommended by `/data-finder`.",
+        "reasoning": (
+            "Heuristic extraction found a public automatable access path."
+            if automatable
+            else "Heuristic extraction did not find a public, automatable access path."
+        ),
+    }
+
+
+def _is_public_automatable(selection: dict) -> bool:
+    if not bool(selection.get("data_available")) or not bool(selection.get("automatable")):
+        return False
+    return str(selection.get("access_type") or "").lower() in {
+        "public_api",
+        "public_download",
+        "replication_archive",
+        "local_file",
+    }
+
+
+def _write_selection(workspace: Path, slug: str, selection: dict) -> Path:
+    target = workspace / "quality_reports" / f"data_selection_{slug}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(selection, indent=2) + "\n")
+    return target
+
+
+def _render_fallback(selection: dict, reason: str) -> str:
+    return "\n".join(
+        [
+            "# Data Fallback",
+            "",
+            "The run is continuing autonomously as a theoretical/literature-synthesis paper.",
+            "",
+            f"- **Best dataset considered:** {selection.get('best_dataset')}",
+            f"- **Access type:** {selection.get('access_type')}",
+            f"- **Source:** {selection.get('source_url_or_path') or 'N/A'}",
+            f"- **Reason:** {reason}",
+            "",
+            "Unsupported empirical claims should be removed from the project spec and manuscript.",
+        ]
+    )
+
+
+def _first_heading_or_dataset(text: str) -> str:
+    for line in text.splitlines():
+        stripped = line.strip(" #*-")
+        if stripped and any(word in stripped.lower() for word in ("dataset", "data", "archive")):
+            return stripped[:160]
+    return "No usable public dataset selected"
+
+
+def _snapshot(workspace: Path, glob: str) -> dict[Path, int]:
+    return {p: p.stat().st_mtime_ns for p in workspace.glob(glob)}
+
+
+def _newest_after(workspace: Path, glob: str, before: dict[Path, int]) -> Path | None:
+    files = sorted(
+        [p for p in workspace.glob(glob) if p not in before or p.stat().st_mtime_ns > before[p]],
+        key=lambda p: p.stat().st_mtime_ns,
+    )
+    return files[-1] if files else None
+
+
+def _latest(workspace: Path, glob: str) -> Path | None:
+    files = sorted(workspace.glob(glob), key=lambda p: p.stat().st_mtime_ns)
+    return files[-1] if files else None
+
+
+def _read(path: Path | None, limit: int) -> str:
+    if path is None or not path.exists():
+        return ""
+    return path.read_text(errors="replace")[:limit]

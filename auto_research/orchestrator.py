@@ -34,6 +34,7 @@ from auto_research.stages import (
     lit_review,
     polish,
     qa_loop,
+    research_design,
     spec_writer,
 )
 from auto_research.state import RunState, ThreadStatus, utcnow_iso
@@ -42,17 +43,41 @@ from auto_research.workspace import ensure_plugin_settings
 StageFn = Callable[[RunState, ClaudeRunner, BudgetConfig, EventEmitter], RunState]
 
 STAGES: list[tuple[str, StageFn]] = [
-    ("ingest",         ingest.run),
-    ("gap_finder",     gap_finder.run),
-    ("data_acquirer",  data_acquirer.run),
-    ("spec_writer",    spec_writer.run),
-    ("lit_review",     lit_review.run),
-    ("analysis",       analysis.run),
-    ("draft",          draft.run),
-    ("qa_loop",        qa_loop.run),
-    ("polish",         polish.run),
-    ("report",         final_report.run),
+    ("ingest",                   ingest.run),
+    ("topic_seed",               gap_finder.run),
+    ("spec_seed",                spec_writer.run),
+    ("lit_review",               lit_review.run),
+    ("research_design",          research_design.run),
+    ("data_finder",              data_acquirer.run),
+    ("analysis_loop",            analysis.run),
+    ("draft",                    draft.run),
+    ("proofread_revise",         polish.proofread_revise),
+    ("manuscript_review_loop",   qa_loop.run),
+    ("final_polish",             polish.final_polish),
+    ("report",                   final_report.run),
 ]
+
+STAGE_ALIASES: dict[str, set[str]] = {
+    "topic_seed": {"gap_finder"},
+    "spec_seed": {"spec_writer"},
+    "data_finder": {"data_acquirer"},
+    "analysis_loop": {"analysis"},
+    "manuscript_review_loop": {"qa_loop"},
+    "final_polish": {"polish"},
+}
+
+REQUIRED_SLASH_COMMANDS = {
+    "social-science-research:lit-review",
+    "social-science-research:data-finder",
+    "social-science-research:data-analysis",
+    "social-science-research:review-r",
+    "social-science-research:write-paper",
+    "social-science-research:quality-gate",
+    "social-science-research:review-paper",
+    "social-science-research:revise-paper",
+    "social-science-research:proofread",
+    "social-science-research:validate-bib",
+}
 
 
 def run(
@@ -143,17 +168,18 @@ def run(
             try:
                 _raise_if_cancelled(workspace, cancel_event)
                 health = runner.inspect_startup(workspace, profile="plugin_skill")
-                if (
-                    health.slash_commands is not None
-                    and "social-science-research:lit-review" not in health.slash_commands
-                ):
-                    raise RuntimeError("social-science-research plugin is not loaded in Claude Code")
                 if health.slash_commands is None:
                     raise RuntimeError(f"could not inspect Claude Code startup: {health.stderr.strip()}")
+                missing = sorted(REQUIRED_SLASH_COMMANDS - set(health.slash_commands))
+                if missing:
+                    raise RuntimeError(
+                        "social-science-research plugin missing slash commands: "
+                        + ", ".join(missing)
+                    )
                 emit.emit(
                     "info",
                     stage="plugin_health",
-                    message="social-science-research plugin loaded",
+                    message="social-science-research plugin loaded with required workflow commands",
                     claude_version=health.claude_version,
                     profile=health.profile,
                 )
@@ -182,7 +208,7 @@ def run(
         aborted = False
         for idx, (name, fn) in enumerate(STAGES):
             _raise_if_cancelled(workspace, cancel_event)
-            if name in state.stages_completed:
+            if _stage_already_completed(name, state.stages_completed):
                 emit.emit("info", message=f"skipping {name} (already completed)")
                 continue
             if pause_requested(workspace):
@@ -261,9 +287,14 @@ def run(
 
 def _next_stage_after(idx: int, completed: list[str]) -> str | None:
     for name, _ in STAGES[idx + 1 :]:
-        if name not in completed:
+        if not _stage_already_completed(name, completed):
             return name
     return None
+
+
+def _stage_already_completed(name: str, completed: list[str]) -> bool:
+    completed_set = set(completed)
+    return name in completed_set or bool(STAGE_ALIASES.get(name, set()) & completed_set)
 
 
 def _install_cancel_handlers(cancel_event: threading.Event) -> Callable[[], None]:

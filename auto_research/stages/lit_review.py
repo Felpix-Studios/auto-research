@@ -1,7 +1,8 @@
-"""Stage 5 — lit_review: invoke /lit-review via the plugin."""
+"""Stage 4 — lit_review: invoke /lit-review and merge BibTeX entries."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -39,7 +40,14 @@ def run(
     matches = _new_files(workspace, "quality_reports/lit_review_*.md", before)
     if not matches:
         raise RuntimeError("lit_review produced no new lit_review_*.md report")
-    emit.emit("info", message=f"lit_review wrote {matches[-1].name}", output_files=[str(matches[-1].relative_to(workspace))])
+    report = matches[-1]
+    state.lit_review_report_path = str(report.relative_to(workspace))
+    appended = _merge_bibtex_entries(workspace, report)
+    emit.emit(
+        "info",
+        message=f"lit_review wrote {report.name}; merged {appended} bib entries",
+        output_files=[str(report.relative_to(workspace)), "Bibliography_base.bib"],
+    )
     return state
 
 
@@ -54,3 +62,86 @@ def _new_files(workspace: Path, glob: str, before: dict[Path, int]) -> list[Path
         if p not in before or p.stat().st_mtime_ns > before[p]
     ]
     return sorted(files, key=lambda p: p.stat().st_mtime_ns)
+
+
+_BIB_ENTRY_START_RE = re.compile(r"@([A-Za-z]+)\s*\{\s*([^,\s]+)\s*,", re.MULTILINE)
+_BIB_KEY_RE = re.compile(r"@\w+\s*\{\s*([^,\s]+)\s*,")
+
+
+def _merge_bibtex_entries(workspace: Path, report: Path) -> int:
+    bib_path = workspace / "Bibliography_base.bib"
+    bib_path.touch()
+    existing = bib_path.read_text(errors="replace")
+    existing_keys = {
+        m.group(1).strip()
+        for m in _BIB_KEY_RE.finditer(existing)
+        if m.group(1).strip()
+    }
+    entries = _extract_bibtex_entries(report.read_text(errors="replace"))
+    new_entries: list[str] = []
+    for entry in entries:
+        key_match = _BIB_KEY_RE.search(entry)
+        if not key_match:
+            continue
+        key = key_match.group(1).strip()
+        if not key or key in existing_keys:
+            continue
+        existing_keys.add(key)
+        new_entries.append(entry.strip())
+
+    if not new_entries:
+        return 0
+    prefix = "" if not existing.strip() else "\n\n"
+    bib_path.write_text(existing.rstrip() + prefix + "\n\n".join(new_entries) + "\n")
+    return len(new_entries)
+
+
+def _extract_bibtex_entries(text: str) -> list[str]:
+    entries: list[str] = []
+    for match in _BIB_ENTRY_START_RE.finditer(text):
+        entry_type = match.group(1).lower()
+        if entry_type in {"comment", "preamble", "string"}:
+            continue
+        start = match.start()
+        open_brace = text.find("{", match.start(), match.end())
+        if open_brace < 0:
+            continue
+        end = _balanced_entry_end(text, open_brace)
+        if end is None:
+            continue
+        entry = text[start:end].strip()
+        if _valid_bibtex_entry(entry):
+            entries.append(entry)
+    return entries
+
+
+def _balanced_entry_end(text: str, open_brace_idx: int) -> int | None:
+    depth = 0
+    in_quote = False
+    escaped = False
+    for idx in range(open_brace_idx, len(text)):
+        ch = text[idx]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            in_quote = not in_quote
+            continue
+        if in_quote:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+    return None
+
+
+def _valid_bibtex_entry(entry: str) -> bool:
+    if not _BIB_KEY_RE.search(entry):
+        return False
+    return entry.count("{") == entry.count("}")

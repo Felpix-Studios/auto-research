@@ -53,6 +53,8 @@ def create_workspace(
         "quality_reports",
         "manuscripts",
         "scripts",
+        "scripts/R",
+        "scripts/python",
         "output/tables",
         "output/figures",
         "output/analysis",
