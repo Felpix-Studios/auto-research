@@ -1,15 +1,91 @@
 import AppKit
 import SwiftUI
 
+/// User-selectable density for the event stream. Persisted in @AppStorage as a String.
+enum EventDetailLevel: String, CaseIterable, Identifiable {
+    case compact
+    case detailed
+    case raw
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .compact: return "Compact"
+        case .detailed: return "Detailed"
+        case .raw: return "Raw"
+        }
+    }
+
+    /// Cycle order for the keyboard shortcut: compact → detailed → raw → compact …
+    func next() -> EventDetailLevel {
+        switch self {
+        case .compact: return .detailed
+        case .detailed: return .raw
+        case .raw: return .compact
+        }
+    }
+}
+
 struct EventListView: View {
     let events: [EngineEvent]
     let workspaceURL: URL
     let currentStage: String?
-    let verboseEvents: Bool
+    @Binding var detailLevel: EventDetailLevel
+
+    @State private var expandedRawIDs: Set<UUID> = []
+    @State private var hudText: String? = nil
+    @State private var hudHideTask: DispatchWorkItem? = nil
 
     var body: some View {
+        ZStack(alignment: .topTrailing) {
+            VStack(alignment: .leading, spacing: 0) {
+                topChrome
+                Divider().opacity(0.5)
+                scrollContent
+            }
+
+            if let hud = hudText {
+                hudPill(hud)
+                    .padding(10)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .onChange(of: detailLevel) { _, newValue in
+            showHUD("\(newValue.label) events")
+        }
+    }
+
+    // MARK: - Top chrome
+
+    private var topChrome: some View {
+        HStack(spacing: 12) {
+            Picker("Detail", selection: $detailLevel) {
+                ForEach(EventDetailLevel.allCases) { level in
+                    Text(level.label).tag(level)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 280, alignment: .leading)
+
+            Spacer()
+
+            if !events.isEmpty {
+                Text("\(events.count) events")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+    }
+
+    // MARK: - Scroll content
+
+    private var scrollContent: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 2) {
                 if events.isEmpty {
                     Text("No events yet")
                         .font(.callout)
@@ -22,81 +98,115 @@ struct EventListView: View {
                 }
             }
             .padding(8)
+            .animation(.easeInOut(duration: 0.15), value: detailLevel)
         }
     }
 
     @ViewBuilder
     private func row(_ event: EngineEvent) -> some View {
-        if verboseEvents {
-            verboseRow(event)
-        } else {
+        switch detailLevel {
+        case .compact:
             compactRow(event)
+        case .detailed:
+            detailedRow(event)
+        case .raw:
+            rawRow(event)
         }
     }
+
+    // MARK: - Compact
 
     private func compactRow(_ event: EngineEvent) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             rowLabel(event)
             if event.fatal == true {
                 allLinks(for: event)
-                    .padding(.leading, 78)
+                    .padding(.leading, EventRowMetrics.summaryLeadingInset)
             } else {
                 artifactLinkRow(for: event)
-                    .padding(.leading, 78)
+                    .padding(.leading, EventRowMetrics.summaryLeadingInset)
             }
         }
         .padding(.vertical, 5)
         .padding(.horizontal, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(rowBackground(event))
-        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .overlay(rowOverlay(event))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    private func verboseRow(_ event: EngineEvent) -> some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 8) {
-                allLinks(for: event)
-                Text(event.rawPrettyJSON)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-            .padding(.leading, 78)
-            .padding(.bottom, 6)
-        } label: {
-            rowLabel(event)
-        }
-        .padding(.vertical, 5)
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(rowBackground(event))
-        .clipShape(RoundedRectangle(cornerRadius: 5))
-    }
+    // MARK: - Detailed
 
-    private func rowLabel(_ event: EngineEvent) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            timeView(event)
-            Circle()
+    private func detailedRow(_ event: EngineEvent) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            Rectangle()
                 .fill(eventColor(event))
-                .frame(width: 7, height: 7)
-                .padding(.top, 3)
-            Text(event.oneLineSummary)
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(eventColor(event))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+                .frame(width: 2)
+                .opacity(0.85)
+
+            VStack(alignment: .leading, spacing: 6) {
+                rowLabel(event)
+                allLinks(for: event)
+                    .padding(.leading, EventRowMetrics.summaryLeadingInset)
+            }
+            .padding(.leading, 8)
+            .padding(.vertical, 5)
+            .padding(.trailing, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .background(rowBackground(event))
+        .overlay(rowOverlay(event))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    private func timeView(_ event: EngineEvent) -> some View {
-        Text(shortTime(event.ts))
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .monospaced()
-            .frame(width: 58, alignment: .leading)
+    // MARK: - Raw (collapsible)
+
+    private func rawRow(_ event: EngineEvent) -> some View {
+        let isExpanded = expandedRawIDs.contains(event.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            rowLabel(event, chevronSystemName: isExpanded ? "chevron.down" : "chevron.right")
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    if isExpanded {
+                        expandedRawIDs.remove(event.id)
+                    } else {
+                        expandedRawIDs.insert(event.id)
+                    }
+                }
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    allLinks(for: event)
+                    Text(event.rawPrettyJSON)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .padding(.leading, EventRowMetrics.summaryLeadingInset)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .padding(.vertical, 5)
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(rowBackground(event))
+        .overlay(rowOverlay(event))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Shared row pieces
+
+    private func rowLabel(_ event: EngineEvent, chevronSystemName: String? = nil) -> some View {
+        EventRowLabel(
+            event: event,
+            color: eventColor(event),
+            chevronSystemName: chevronSystemName
+        )
     }
 
     @ViewBuilder
@@ -186,27 +296,123 @@ struct EventListView: View {
     }
 
     private func rowBackground(_ event: EngineEvent) -> Color {
-        if event.type == "stage_start", event.stage == currentStage {
-            return Color.blue.opacity(0.12)
-        }
         if case .error(let fatal) = EventDisplayKind.classify(event), fatal {
             return Color.red.opacity(0.08)
         }
         return Color.clear
     }
 
-    private func shortTime(_ ts: String) -> String {
-        guard let tRange = ts.range(of: "T") else {
-            return ts
+    @ViewBuilder
+    private func rowOverlay(_ event: EngineEvent) -> some View {
+        if event.type == "stage_start", event.stage == currentStage {
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.accentColor.opacity(0.5), lineWidth: 1)
         }
-        let afterT = ts[tRange.upperBound...]
-        if let dotRange = afterT.range(of: ".") {
-            return String(afterT[..<dotRange.lowerBound])
+    }
+
+    // MARK: - HUD
+
+    private func showHUD(_ text: String) {
+        hudHideTask?.cancel()
+        withAnimation(.easeOut(duration: 0.2)) {
+            hudText = text
         }
-        if let zRange = afterT.range(of: "Z") {
-            return String(afterT[..<zRange.lowerBound])
+        let task = DispatchWorkItem {
+            withAnimation(.easeIn(duration: 0.25)) {
+                hudText = nil
+            }
         }
-        return String(ts.suffix(8))
+        hudHideTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: task)
+    }
+
+    private func hudPill(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(Color.black.opacity(0.65)))
+            .shadow(color: Color.black.opacity(0.18), radius: 6, x: 0, y: 2)
+    }
+}
+
+private enum EventRowMetrics {
+    static let chevronWidth: CGFloat = 14
+    static let timeWidth: CGFloat = 64
+    static let markerWidth: CGFloat = 14
+    static let columnSpacing: CGFloat = 8
+    static let firstLineHeight: CGFloat = 17
+
+    static var summaryLeadingInset: CGFloat {
+        chevronWidth + columnSpacing + timeWidth + columnSpacing + markerWidth + columnSpacing
+    }
+}
+
+private struct EventRowLabel: View {
+    let event: EngineEvent
+    let color: Color
+    let chevronSystemName: String?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: EventRowMetrics.columnSpacing) {
+            chevronColumn
+            timeColumn
+            markerColumn
+            summaryColumn
+            Spacer(minLength: 0)
+        }
+    }
+
+    @ViewBuilder
+    private var chevronColumn: some View {
+        if let chevronSystemName {
+            Image(systemName: chevronSystemName)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(
+                    width: EventRowMetrics.chevronWidth,
+                    height: EventRowMetrics.firstLineHeight,
+                    alignment: .center
+                )
+        } else {
+            Color.clear
+                .frame(
+                    width: EventRowMetrics.chevronWidth,
+                    height: EventRowMetrics.firstLineHeight
+                )
+        }
+    }
+
+    private var timeColumn: some View {
+        Text(event.localTimeString())
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            .monospaced()
+            .frame(
+                width: EventRowMetrics.timeWidth,
+                height: EventRowMetrics.firstLineHeight,
+                alignment: .trailing
+            )
+    }
+
+    private var markerColumn: some View {
+        Circle()
+            .fill(color)
+            .frame(width: 8, height: 8)
+            .frame(
+                width: EventRowMetrics.markerWidth,
+                height: EventRowMetrics.firstLineHeight,
+                alignment: .center
+            )
+    }
+
+    private var summaryColumn: some View {
+        Text(event.oneLineSummary)
+            .font(.system(.callout, design: .monospaced))
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

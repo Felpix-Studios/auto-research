@@ -28,8 +28,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         author=args.author,
         project_name=args.project_name,
         institution=args.institution,
+        field_label=args.field_label,
+        research_idea=args.research_idea,
     )
-    write_state_initial(workspace, args.mode)
+    write_state_initial(workspace, args.mode, research_idea=args.research_idea)
     print(f"initialized workspace at {workspace}", file=sys.stderr)
     return 0
 
@@ -93,9 +95,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_init = sub.add_parser("init", help="set up a workspace folder")
     p_init.add_argument("--workspace", required=True)
-    p_init.add_argument("--field", choices=["econ", "polisci"], required=True)
+    p_init.add_argument("--field", choices=["econ", "polisci", "sociology", "other"], required=True)
+    p_init.add_argument("--field-label", default="")
     p_init.add_argument("--author", required=True)
     p_init.add_argument("--project-name", required=True)
+    p_init.add_argument("--research-idea", default="")
     p_init.add_argument("--institution", default="")
     p_init.add_argument("--mode", choices=sorted(BUDGETS), default="caffeinated-post-doc")
     p_init.set_defaults(func=cmd_init)

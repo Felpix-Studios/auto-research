@@ -50,7 +50,9 @@ final class ThreadStore: ObservableObject {
     func createThread(
         name: String,
         field: ResearchField,
+        fieldLabel: String?,
         budget: BudgetMode,
+        researchIdea: String,
         pdfURLs: [URL]
     ) throws -> ResearchThread {
         let slug = Self.slugify(name)
@@ -59,6 +61,22 @@ final class ThreadStore: ObservableObject {
                 domain: "AutoResearch",
                 code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "Name produced an empty slug; pick a name with at least one alphanumeric character."]
+            )
+        }
+        let trimmedFieldLabel = fieldLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedResearchIdea = researchIdea.trimmingCharacters(in: .whitespacesAndNewlines)
+        if field == .other && trimmedFieldLabel.isEmpty {
+            throw NSError(
+                domain: "AutoResearch",
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "Enter a field of study for Other."]
+            )
+        }
+        if trimmedResearchIdea.isEmpty && pdfURLs.isEmpty {
+            throw NSError(
+                domain: "AutoResearch",
+                code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "Add a research idea, upload PDF papers, or both."]
             )
         }
 
@@ -110,7 +128,7 @@ final class ThreadStore: ObservableObject {
         let author = settings.defaultAuthor.isEmpty ? "Unknown Author" : settings.defaultAuthor
         let initProcess = Process()
         initProcess.executableURL = URL(fileURLWithPath: settings.pythonPath)
-        initProcess.arguments = [
+        var arguments = [
             "-m", "auto_research.engine", "init",
             "--workspace", workspaceURL.path,
             "--field", field.rawValue,
@@ -119,6 +137,13 @@ final class ThreadStore: ObservableObject {
             "--institution", settings.defaultInstitution,
             "--mode", budget.rawValue,
         ]
+        if field == .other {
+            arguments.append(contentsOf: ["--field-label", trimmedFieldLabel])
+        }
+        if !trimmedResearchIdea.isEmpty {
+            arguments.append(contentsOf: ["--research-idea", trimmedResearchIdea])
+        }
+        initProcess.arguments = arguments
         let stderrPipe = Pipe()
         initProcess.standardError = stderrPipe
         initProcess.standardOutput = Pipe()

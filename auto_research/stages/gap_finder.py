@@ -28,6 +28,7 @@ not adequately answered yet. For each gap, return:
 Also include a top-level "chosen_index" (integer, 0-indexed) flagging which gap
 is the most tractable to address in a single paper. Use the structured output schema.
 {rigor_hint}.
+{research_idea_seed}
 
 PAPER SUMMARIES BEGIN
 ---
@@ -52,11 +53,15 @@ def run(
     workspace = Path(state.workspace_path)
     summaries_path = workspace / "quality_reports" / "paper_summaries.md"
     if not summaries_path.exists():
+        if state.research_idea:
+            return _use_research_idea_as_topic(state, workspace, emit)
         raise RuntimeError("paper_summaries.md missing; ingest stage did not complete")
     summaries_text = summaries_path.read_text()
     valid_summaries = _valid_summary_sections(summaries_text)
     n_papers = len(valid_summaries)
     if n_papers == 0:
+        if state.research_idea:
+            return _use_research_idea_as_topic(state, workspace, emit)
         raise RuntimeError("no usable paper summaries; refusing to produce empty gap report")
 
     prompt = PROMPT.format(
@@ -64,6 +69,7 @@ def run(
         n_gaps=3,
         summaries="\n\n".join(valid_summaries)[:60_000],
         rigor_hint=budget.rigor_hint,
+        research_idea_seed=_research_idea_seed(state.research_idea),
     )
     prompt = append_context_to_prompt(prompt, workspace)
     data = runner.run_json(
@@ -92,6 +98,56 @@ def run(
     target = workspace / "quality_reports" / "identified_gaps.md"
     target.write_text(_render(data, chosen_index))
     emit.emit("info", message=f"chose gap #{chosen_index}: {topic[:80]}")
+    return state
+
+
+def _research_idea_seed(research_idea: str | None) -> str:
+    idea = (research_idea or "").strip()
+    if not idea:
+        return ""
+    return f"""USER RESEARCH IDEA BEGIN
+The user supplied this initial research idea at project creation:
+{idea}
+USER RESEARCH IDEA END
+
+Treat the user research idea as a strong seed. Use the paper summaries to refine,
+validate, or narrowly reframe a topic aligned with the idea unless the summaries
+strongly indicate that a nearby framing would be more credible and tractable.
+"""
+
+
+def _use_research_idea_as_topic(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+) -> RunState:
+    idea = (state.research_idea or "").strip()
+    if not idea:
+        raise RuntimeError("paper_summaries.md missing and no research idea was supplied")
+
+    state.gap_topic = idea
+    state.gap_topic_slug = _slugify(idea) or "research-idea"
+    target = workspace / "quality_reports" / "identified_gaps.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "\n".join(
+            [
+                "# Identified Gaps",
+                "",
+                "## Initial Research Idea \u2190 chosen",
+                f"**Description.** {idea}",
+                "",
+                "**Source.** User supplied this research idea at project creation.",
+                "",
+                (
+                    "**Suggested method.** Proceed directly to data acquisition and project "
+                    "specification using this idea as the seed topic."
+                ),
+                "",
+            ]
+        )
+    )
+    emit.emit("info", message=f"using initial research idea: {idea[:80]}")
     return state
 
 

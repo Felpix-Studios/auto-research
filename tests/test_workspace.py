@@ -47,6 +47,33 @@ def test_create_workspace_polisci(tmp_path: Path):
     assert "Political Science" in (tmp_path / "ws" / "references" / "domain-profile.md").read_text()
 
 
+def test_create_workspace_sociology(tmp_path: Path):
+    create_workspace(tmp_path / "ws", field="sociology", author="A", project_name="P")
+    assert "Sociology" in (tmp_path / "ws" / "references" / "domain-profile.md").read_text()
+
+
+def test_create_workspace_other_field_uses_generic_profile(tmp_path: Path):
+    create_workspace(
+        tmp_path / "ws",
+        field="other",
+        field_label="Urban Studies",
+        author="A",
+        project_name="P",
+    )
+    profile = (tmp_path / "ws" / "references" / "domain-profile.md").read_text()
+    assert "Urban Studies" in profile
+    assert "social-science research" in profile
+
+
+def test_create_workspace_research_idea_seeds_context(tmp_path: Path):
+    idea = "Do transit expansions change neighborhood business churn?"
+    create_workspace(tmp_path / "ws", field="econ", author="A", project_name="P", research_idea=idea)
+    ws = tmp_path / "ws"
+    assert idea in (ws / "quality_reports" / "research_idea.md").read_text()
+    assert "## Initial Research Idea" in (ws / "quality_reports" / "user_context.md").read_text()
+    assert idea in (ws / "CLAUDE.md").read_text()
+
+
 def test_create_workspace_rejects_unknown_field(tmp_path: Path):
     with pytest.raises(ValueError):
         create_workspace(tmp_path / "ws", field="biology", author="A", project_name="P")

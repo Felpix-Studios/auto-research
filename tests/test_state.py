@@ -20,6 +20,7 @@ def test_runstate_roundtrip(tmp_path: Path):
         cost_usd=1.23,
         gap_topic="something interesting",
         gap_topic_slug="something-interesting",
+        research_idea="Does zoning reform affect rents?",
     )
     sp = tmp_path / "state.json"
     s.save(sp)

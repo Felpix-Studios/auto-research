@@ -33,9 +33,21 @@ struct EngineEvent: Identifiable, Hashable {
     var assistantTextPath: String? { data["assistant_text_path"]?.asString }
     var resultTextPath: String? { data["result_text_path"]?.asString }
     var absolutePath: String? { data["absolute_path"]?.asString }
+    var date: Date? { ISO8601DateFormatter.autoResearch.date(fromAutoResearch: ts) }
     var outputFiles: [String] {
         guard let raw = data["output_files"]?.value as? [Any] else { return [] }
         return raw.compactMap { $0 as? String }
+    }
+
+    func localTimeString(timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        guard let date else {
+            return Self.shortTimeFallback(ts)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
     }
 
     var rawPrettyJSON: String {
@@ -120,6 +132,20 @@ struct EngineEvent: Identifiable, Hashable {
         rest.removeValue(forKey: "type")
         rest.removeValue(forKey: "ts")
         return EngineEvent(type: type, ts: ts, data: rest)
+    }
+
+    private static func shortTimeFallback(_ ts: String) -> String {
+        guard let tRange = ts.range(of: "T") else {
+            return ts
+        }
+        let afterT = ts[tRange.upperBound...]
+        if let dotRange = afterT.range(of: ".") {
+            return String(afterT[..<dotRange.lowerBound])
+        }
+        if let zRange = afterT.range(of: "Z") {
+            return String(afterT[..<zRange.lowerBound])
+        }
+        return String(ts.suffix(8))
     }
 }
 

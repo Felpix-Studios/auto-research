@@ -13,6 +13,25 @@ class UnusedRunner:
         raise AssertionError("gap_finder should not call Claude when summaries are all errors")
 
 
+class CapturingRunner:
+    def __init__(self):
+        self.prompt = ""
+
+    def run_json(self, prompt, *args, **kwargs):
+        self.prompt = prompt
+        return {
+            "chosen_index": 0,
+            "gaps": [
+                {
+                    "gap_description": "Minimum wage spillovers in adjacent counties",
+                    "why_unaddressed": "Prior work does not emphasize border counties.",
+                    "why_important": "Spillovers affect policy interpretation.",
+                    "suggested_method": "Use an adjacent-county difference-in-differences design.",
+                }
+            ],
+        }
+
+
 def test_gap_finder_refuses_all_ingest_errors(tmp_path: Path):
     (tmp_path / "quality_reports").mkdir()
     (tmp_path / "quality_reports" / "paper_summaries.md").write_text(
@@ -23,3 +42,42 @@ def test_gap_finder_refuses_all_ingest_errors(tmp_path: Path):
     with pytest.raises(RuntimeError, match="no usable paper summaries"):
         gap_finder.run(state, UnusedRunner(), get_budget("fast-and-dirty"), EventEmitter())
 
+
+def test_gap_finder_uses_research_idea_without_summaries(tmp_path: Path):
+    idea = "Did minimum wage increases reduce restaurant employment in adjacent counties?"
+    state = RunState(
+        workspace_path=str(tmp_path),
+        budget_mode="fast-and-dirty",
+        research_idea=idea,
+    )
+
+    out = gap_finder.run(state, UnusedRunner(), get_budget("fast-and-dirty"), EventEmitter())
+
+    assert out.gap_topic == idea
+    assert out.gap_topic_slug == "did-minimum-wage-increases-reduce-restau"
+    report = (tmp_path / "quality_reports" / "identified_gaps.md").read_text()
+    assert "Initial Research Idea" in report
+    assert idea in report
+
+
+def test_gap_finder_includes_research_idea_with_summaries(tmp_path: Path):
+    idea = "Did minimum wage increases reduce restaurant employment in adjacent counties?"
+    (tmp_path / "quality_reports").mkdir()
+    (tmp_path / "quality_reports" / "paper_summaries.md").write_text(
+        "# Paper Summaries\n\n"
+        "## Paper A\n"
+        "- **File:** `a.pdf`\n\n"
+        "**Key findings.** Restaurants near county borders respond to wage shocks.\n"
+    )
+    state = RunState(
+        workspace_path=str(tmp_path),
+        budget_mode="fast-and-dirty",
+        research_idea=idea,
+    )
+    runner = CapturingRunner()
+
+    out = gap_finder.run(state, runner, get_budget("fast-and-dirty"), EventEmitter())
+
+    assert idea in runner.prompt
+    assert "strong seed" in runner.prompt
+    assert out.gap_topic == "Minimum wage spillovers in adjacent counties"

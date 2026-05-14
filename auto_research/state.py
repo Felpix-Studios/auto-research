@@ -52,6 +52,7 @@ class RunState:
     manuscript_path: str | None = None
     gap_topic: str | None = None
     gap_topic_slug: str | None = None
+    research_idea: str | None = None
     used_theoretical_fallback: bool = False
     paper_summaries_path: str | None = None
     project_spec_path: str | None = None

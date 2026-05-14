@@ -7,6 +7,8 @@ let _modelTests: Void = {
         try threadStableIDAndEventAggregation()
         try threadMapsStaleActiveStateToInterrupted()
         eventDisplayClassification()
+        eventLocalTimeFormatting()
+        researchFieldCases()
     } catch {
         fatalError("AutoResearch model tests failed: \(error)")
     }
@@ -122,6 +124,23 @@ private func eventDisplayClassification() {
     check(EventDisplayKind.classify(fatal) == .error(fatal: true), "fatal error classified")
     check(EventDisplayKind.classify(artifact) == .artifact, "artifact classified")
     check(EventDisplayKind.classify(input) == .userInput, "user input classified")
+}
+
+private func eventLocalTimeFormatting() {
+    let event = EngineEvent(
+        type: "info",
+        ts: "2026-01-01T12:00:00+00:00",
+        data: [:]
+    )
+    let eastern = TimeZone(secondsFromGMT: -5 * 60 * 60)!
+    check(event.localTimeString(timeZone: eastern) == "07:00:00", "event timestamp formats in supplied timezone")
+}
+
+private func researchFieldCases() {
+    check(ResearchField.sociology.rawValue == "sociology", "sociology raw value matches engine")
+    check(ResearchField.other.rawValue == "other", "other raw value matches engine")
+    check(ResearchField.defaultCases == [.econ, .polisci, .sociology], "settings default fields exclude other")
+    check(ResearchField.creationCases == [.econ, .polisci, .sociology, .other], "creation fields include other")
 }
 
 private func makeWorkspace() throws -> URL {

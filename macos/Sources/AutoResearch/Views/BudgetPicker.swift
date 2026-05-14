@@ -4,36 +4,55 @@ struct BudgetPicker: View {
     @Binding var selection: BudgetMode
 
     var body: some View {
-        HStack(spacing: 12) {
+        VStack(spacing: 8) {
             ForEach(BudgetMode.allCases) { mode in
-                card(mode)
+                row(mode)
             }
         }
+        .animation(.easeInOut(duration: 0.15), value: selection)
     }
 
-    private func card(_ mode: BudgetMode) -> some View {
-        Button(action: { selection = mode }) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(mode.displayName).bold()
-                Text(mode.description)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(mode.costHint)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+    private func row(_ mode: BudgetMode) -> some View {
+        let isSelected = selection == mode
+        return Button(action: { selection = mode }) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .frame(width: 20, height: 20)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(mode.displayName)
+                            .font(.headline)
+                        Text(mode.tagline)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("\(mode.summary.librarians) · \(mode.summary.qaRounds) · \(mode.summary.wallTime) · \(mode.summary.cost)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(mode.summary.rigor)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(12)
-            .frame(minWidth: 180, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
             .background(
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(selection == mode ? Color.accentColor.opacity(0.15) : Color.clear)
+                    .fill(isSelected ? Color.accentColor.opacity(0.10) : Color.clear)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(
-                        selection == mode ? Color.accentColor : Color.secondary.opacity(0.3),
-                        lineWidth: selection == mode ? 2 : 1
+                        isSelected ? Color.accentColor : Color.secondary.opacity(0.3),
+                        lineWidth: isSelected ? 2 : 1
                     )
             )
         }

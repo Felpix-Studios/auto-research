@@ -15,30 +15,31 @@ class BudgetConfig:
     description: str
 
 
+# Display names ("Low" / "Medium" / "High") must stay in sync with Swift BudgetMode.displayName.
 BUDGETS: dict[str, BudgetConfig] = {
     "fast-and-dirty": BudgetConfig(
         key="fast-and-dirty",
-        name="Fast and Dirty",
+        name="Low",
         lit_review_fanout=2,
         qa_rounds=1,
         rigor_hint="be quick; prefer breadth over depth; skip optional fan-outs",
-        description="Cheapest, fastest pass. One QA round, two librarians.",
+        description="Quick exploratory pass — 2 librarians, 1 review-revise round, breadth over depth. ~5–10 min, $0.50–$2.",
     ),
     "caffeinated-post-doc": BudgetConfig(
         key="caffeinated-post-doc",
-        name="Caffeinated Post-Doc",
+        name="Medium",
         lit_review_fanout=3,
         qa_rounds=2,
         rigor_hint="be thorough but practical; pursue the obvious threads",
-        description="Standard run. Three librarians, two review-revise rounds.",
+        description="Balanced rigor — 3 librarians, 2 review-revise rounds, pursue the obvious threads. ~15–30 min, $5–$15.",
     ),
     "tenure-track-professor": BudgetConfig(
         key="tenure-track-professor",
-        name="Tenure-Track Professor",
+        name="High",
         lit_review_fanout=5,
         qa_rounds=3,
         rigor_hint="be exhaustive; pursue every citation chain and adversarial angle; leave no stone unturned",
-        description="Maximum effort. Five librarians including citation chains, three review-revise rounds.",
+        description="Exhaustive, publication-grade — 5 librarians plus citation chains, 3 review-revise rounds, every adversarial angle. ~45–90 min, $30+.",
     ),
 }
 

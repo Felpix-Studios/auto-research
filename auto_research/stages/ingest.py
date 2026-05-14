@@ -28,6 +28,13 @@ def run(
     papers_dir = workspace / "references" / "papers"
     pdf_paths = sorted(papers_dir.glob("*.pdf"))
     if not pdf_paths:
+        if state.research_idea:
+            emit.emit(
+                "info",
+                stage="ingest",
+                message="skipping PDF ingest; initial research idea supplied",
+            )
+            return state
         raise RuntimeError(f"no PDFs in {papers_dir}")
 
     emit.emit("info", message=f"ingesting {len(pdf_paths)} PDFs")

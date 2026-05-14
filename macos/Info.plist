@@ -10,6 +10,8 @@
     <string>AutoResearch</string>
     <key>CFBundleIdentifier</key>
     <string>com.kevinli.auto-research</string>
+    <key>CFBundleIconFile</key>
+    <string>AutoResearch</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

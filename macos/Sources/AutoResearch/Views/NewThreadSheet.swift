@@ -8,7 +8,9 @@ struct NewThreadSheet: View {
 
     @State private var name: String = ""
     @State private var field: ResearchField = .econ
+    @State private var otherFieldText: String = ""
     @State private var budget: BudgetMode = .caffeinatedPostDoc
+    @State private var researchIdea: String = ""
     @State private var pdfURLs: [URL] = []
     @State private var errorMessage: String? = nil
     @State private var isCreating: Bool = false
@@ -31,13 +33,7 @@ struct NewThreadSheet: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("Field of study").bold()
-                Picker("Field of study", selection: $field) {
-                    ForEach(ResearchField.allCases) { f in
-                        Text(f.displayName).tag(f)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
+                FieldPicker(selection: $field, otherFieldText: $otherFieldText)
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -45,7 +41,22 @@ struct NewThreadSheet: View {
                 BudgetPicker(selection: $budget)
             }
 
-            FileDropZone(urls: $pdfURLs, title: "Drop PDF papers (3-10 recommended)")
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Kickstart").bold()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Research Idea")
+                        .font(.callout.weight(.medium))
+                    TextField(
+                        "Did 2014–2019 minimum wage increases reduce restaurant employment in adjacent counties?",
+                        text: $researchIdea,
+                        axis: .vertical
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(3...6)
+                }
+
+                FileDropZone(urls: $pdfURLs, title: "Drop PDF papers")
+            }
 
             Toggle("Start immediately after creating", isOn: $startAfterCreate)
 
@@ -63,14 +74,10 @@ struct NewThreadSheet: View {
                 Button(isCreating ? "Creating..." : "Create") { create() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(
-                        name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || pdfURLs.isEmpty
-                        || isCreating
-                    )
+                    .disabled(!canCreate)
             }
         }
-        .frame(minWidth: 640, minHeight: 540)
+        .frame(minWidth: 680, minHeight: 680)
         .padding(20)
         .onAppear {
             field = settings.defaultField
@@ -79,14 +86,29 @@ struct NewThreadSheet: View {
     }
 
     private func create() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            errorMessage = "Enter a project name."
+            return
+        }
+        guard fieldIsValid else {
+            errorMessage = "Enter a field of study for Other."
+            return
+        }
+        guard hasKickstart else {
+            errorMessage = "Add a research idea, upload PDF papers, or both."
+            return
+        }
         isCreating = true
         errorMessage = nil
         Task {
             do {
                 let thread = try store.createThread(
-                    name: name,
+                    name: trimmedName,
                     field: field,
+                    fieldLabel: field == .other ? trimmedOtherField : nil,
                     budget: budget,
+                    researchIdea: trimmedResearchIdea,
                     pdfURLs: pdfURLs
                 )
                 if startAfterCreate {
@@ -99,5 +121,28 @@ struct NewThreadSheet: View {
             }
             isCreating = false
         }
+    }
+
+    private var trimmedResearchIdea: String {
+        researchIdea.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedOtherField: String {
+        otherFieldText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var fieldIsValid: Bool {
+        field != .other || !trimmedOtherField.isEmpty
+    }
+
+    private var hasKickstart: Bool {
+        !trimmedResearchIdea.isEmpty || !pdfURLs.isEmpty
+    }
+
+    private var canCreate: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && fieldIsValid
+            && hasKickstart
+            && !isCreating
     }
 }

@@ -10,7 +10,7 @@ struct SettingsView: View {
             pathsTab
             defaultsTab
         }
-        .frame(width: 560, height: 420)
+        .frame(width: 560, height: 540)
         .padding(20)
     }
 
@@ -57,16 +57,15 @@ struct SettingsView: View {
         Form {
             Section("Defaults for new threads") {
                 Picker("Field", selection: $settings.defaultField) {
-                    ForEach(ResearchField.allCases) { f in
+                    ForEach(ResearchField.defaultCases) { f in
                         Text(f.displayName).tag(f)
                     }
                 }
                 .pickerStyle(.segmented)
 
-                Picker("Budget mode", selection: $settings.defaultBudgetMode) {
-                    ForEach(BudgetMode.allCases) { m in
-                        Text(m.displayName).tag(m)
-                    }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Default budget mode").bold()
+                    BudgetPicker(selection: $settings.defaultBudgetMode)
                 }
             }
 

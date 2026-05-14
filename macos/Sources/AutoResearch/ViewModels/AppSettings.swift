@@ -47,7 +47,9 @@ final class AppSettings: ObservableObject {
         } else {
             self.defaultBudgetMode = .caffeinatedPostDoc
         }
-        if let raw = defaults.string(forKey: Keys.defaultField), let f = ResearchField(rawValue: raw) {
+        if let raw = defaults.string(forKey: Keys.defaultField),
+           let f = ResearchField(rawValue: raw),
+           ResearchField.defaultCases.contains(f) {
             self.defaultField = f
         } else {
             self.defaultField = .econ

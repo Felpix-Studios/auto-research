@@ -20,8 +20,8 @@ def context_suffix(workspace: Path) -> str:
         return ""
     return (
         "\n\nUSER STEERING CONTEXT BEGIN\n"
-        "The following notes and attachment summaries were supplied by the user after "
-        "project creation. Treat them as project-specific guidance and cite uploaded "
+        "The following notes, initial ideas, and attachment summaries were supplied by the user "
+        "during or after project creation. Treat them as project-specific guidance and cite uploaded "
         "attachments only when substantively relevant.\n\n"
         f"{text}\n"
         "USER STEERING CONTEXT END\n"

@@ -31,6 +31,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$BIN" "$APP/Contents/MacOS/AutoResearch"
 cp "$ROOT_DIR/Info.plist" "$APP/Contents/Info.plist"
+if [ -f "$ROOT_DIR/Resources/AutoResearch.icns" ]; then
+    cp "$ROOT_DIR/Resources/AutoResearch.icns" "$APP/Contents/Resources/AutoResearch.icns"
+fi
 
 # Ad-hoc sign so launching from Finder/`open` works without Gatekeeper friction
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true

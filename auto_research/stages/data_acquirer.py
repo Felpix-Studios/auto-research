@@ -103,11 +103,21 @@ def _detect_field(workspace: Path) -> str:
     profile = workspace / "references" / "domain-profile.md"
     if not profile.exists():
         return "unknown"
-    text = profile.read_text().lower()
+    raw_text = profile.read_text()
+    lines = raw_text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.strip().lower() == "## field":
+            for value in lines[idx + 1 :]:
+                value = value.strip()
+                if value:
+                    return value
+    text = raw_text.lower()
     if "political science" in text:
         return "political science"
     if "economics" in text:
         return "economics"
+    if "sociology" in text:
+        return "sociology"
     return "unknown"
 
 
