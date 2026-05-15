@@ -126,6 +126,7 @@ def _write_run_report(
     by_model = _aggregate_model_usage(events)
 
     artifacts = sorted(_artifact_paths(workspace))
+    backtrack_reports = _backtrack_report_paths(workspace)
 
     lines = [
         "# Run Report",
@@ -171,6 +172,7 @@ def _write_run_report(
         f"- rounds run: {state.qa_rounds_run}",
         f"- quality_gate_score: {state.quality_gate_score}",
         f"- fatal_flaws_count: {state.fatal_flaws_count}",
+        f"- backtrack_reports: {_join_paths(backtrack_reports)}",
         "",
         "## Per-stage",
         "",
@@ -268,6 +270,16 @@ def _artifact_paths(workspace: Path) -> list[str]:
     return out
 
 
+def _backtrack_report_paths(workspace: Path) -> list[str]:
+    out: list[str] = []
+    for pattern in (
+        "quality_reports/backtrack_failed_round_*.md",
+        "quality_reports/backtrack_deferred_round_*.md",
+    ):
+        out.extend(str(p.relative_to(workspace)) for p in workspace.glob(pattern))
+    return sorted(out)
+
+
 def _join_paths(paths: list[str]) -> str:
     return ", ".join(f"`{p}`" for p in paths) if paths else "None"
 
@@ -288,6 +300,14 @@ def _write_caveats(workspace: Path, state: RunState) -> None:
     if data_fallback:
         lines.append(f"\n## Data Fallback: `{data_fallback.name}`")
         lines.append(_truncate(data_fallback.read_text(), 2000))
+
+    for pattern, label in (
+        ("backtrack_failed_round_*.md", "Backtrack Failure"),
+        ("backtrack_deferred_round_*.md", "Deferred Backtrack"),
+    ):
+        for report in sorted((workspace / "quality_reports").glob(pattern)):
+            lines.append(f"\n## {label}: `{report.name}`")
+            lines.append(_truncate(report.read_text(), 2000))
 
     r_review = _latest(workspace, "quality_reports/*_r_review.md")
     if r_review:

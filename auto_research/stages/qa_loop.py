@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.claude_runner import TransientStageError
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
 from auto_research.schemas import REVIEW_TRIAGE_SCHEMA
 from auto_research.stages import analysis, data_acquirer
@@ -278,23 +279,35 @@ def _maybe_backtrack(
         message=f"running data/analysis backtrack {state.data_backtracks_run}/{allowed}",
     )
 
-    if requires_new_data:
-        state = data_acquirer.run(
-            state,
-            runner,
-            budget,
-            emit,
-            extra_context=review_text,
-            backtrack=True,
-        )
-    if not state.used_theoretical_fallback and (requires_new_data or requires_new_analysis):
-        state = analysis.run(
-            state,
-            runner,
-            budget,
-            emit,
-            extra_context=review_text,
-            backtrack=True,
+    try:
+        if requires_new_data:
+            state = data_acquirer.run(
+                state,
+                runner,
+                budget,
+                emit,
+                extra_context=review_text,
+                backtrack=True,
+            )
+        if not state.used_theoretical_fallback and (requires_new_data or requires_new_analysis):
+            state = analysis.run(
+                state,
+                runner,
+                budget,
+                emit,
+                extra_context=review_text,
+                backtrack=True,
+            )
+    except TransientStageError as e:
+        artifact = _write_failed_backtrack(workspace, round_idx, review_text, allowed, e)
+        emit.emit(
+            "info",
+            stage="manuscript_review_loop",
+            message=(
+                "review requested data/analysis backtracking, but the backtrack failed "
+                f"transiently ({e.transient_class}); proceeding with caveats"
+            ),
+            output_files=[str(artifact.relative_to(workspace))],
         )
     return state
 
@@ -315,6 +328,38 @@ def _write_deferred_backtrack(workspace: Path, round_idx: int, review_text: str,
             ]
         )
     )
+
+
+def _write_failed_backtrack(
+    workspace: Path,
+    round_idx: int,
+    review_text: str,
+    allowed: int,
+    error: TransientStageError,
+) -> Path:
+    target = workspace / "quality_reports" / f"backtrack_failed_round_{round_idx}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "\n".join(
+            [
+                "# Failed Data/Analysis Backtrack",
+                "",
+                f"Allowed backtracks for this budget: {allowed}.",
+                f"Backtrack stage: {error.stage}.",
+                f"Transient class: {error.transient_class}.",
+                f"Claude exit code: {error.result.exit_code}.",
+                "",
+                "The review requested additional data or analysis, but the backtrack failed "
+                "with a transient Claude error. The manuscript review loop continued with "
+                "the existing review report and this caveat.",
+                "",
+                "## Review Context",
+                "",
+                review_text[:4_000],
+            ]
+        )
+    )
+    return target
 
 
 def _max_data_backtracks(budget: BudgetConfig) -> int:
