@@ -273,6 +273,60 @@ Schema for events emitted on stdout (one line, JSON object):
 Every event has at minimum `type` and `ts` (ISO 8601 UTC). Other fields are
 event-type-specific. The Swift side uses `type` to dispatch.
 
+### Retry and live-progress events
+
+The runner emits additional events around transient failures and during long-running claude invocations. These give the UI both retry visibility and a heartbeat of what the assistant is doing inside a single `claude_invocation` → `claude_done` window.
+
+```json
+{"type": "claude_retry", "ts": "...", "stage": "lit_review", "attempt": 1, "transient_class": "overloaded", "prev_trace_path": "traces/lit_review-attempt-1", "backoff_s": 12.5}
+{"type": "claude_text", "ts": "...", "stage": "lit_review", "excerpt": "Dispatching 3 librarian agents to survey AER, QJE, JPE...", "attempt": 2}
+{"type": "claude_tool_call", "ts": "...", "stage": "lit_review", "tool_name": "WebSearch", "input_preview": "query=minimum wage employment 2020-2024", "attempt": 1}
+{"type": "claude_tool_result", "ts": "...", "stage": "lit_review", "tool_name": "WebSearch", "ok": true, "attempt": 1}
+{"type": "claude_subagent", "ts": "...", "stage": "lit_review", "subagent_label": "librarian", "prompt_preview": "Search AER 2018-2024 for papers on...", "attempt": 1}
+{"type": "claude_progress", "ts": "...", "stage": "lit_review", "elapsed_s": 45.2, "tool_calls": 7, "text_chars": 3200, "attempt": 1}
+```
+
+Field semantics:
+
+- **`claude_retry`** — emitted between retry attempts of a failing claude invocation.
+  - `stage`: stage name.
+  - `attempt`: 1-based attempt number that just failed.
+  - `transient_class`: one of `idle_timeout`, `idle_timeout_local`, `overloaded`, `rate_limit`, `network`, `server_error`.
+  - `prev_trace_path`: relative path to the previous attempt's trace dir.
+  - `backoff_s`: seconds before the next attempt starts.
+
+- **`claude_text`** — throttled (≥10s) excerpt of recent assistant text.
+  - `stage`, `excerpt` (≤160 chars), `attempt`.
+
+- **`claude_tool_call`** — assistant invoked a tool.
+  - `stage`, `tool_name`, `input_preview` (compact `key=value` or JSON tail, ≤120 chars), `attempt`.
+
+- **`claude_tool_result`** — tool returned a result.
+  - `stage`, `tool_name` (best-effort from id correlation), `ok` (bool), `attempt`.
+
+- **`claude_subagent`** — plugin spawned a Task subagent.
+  - `stage`, `subagent_label` (subagent_type or description), `prompt_preview` (≤200 chars), `attempt`.
+
+- **`claude_progress`** — throttled (≥15s) heartbeat.
+  - `stage`, `elapsed_s`, `tool_calls`, `text_chars`, `attempt`.
+
+### Additions to existing events
+
+Existing event types carry extra fields when they relate to a retried or classified failure:
+
+- **`error`** also carries:
+  - `error_class`: `transient` | `auth` | `semantic` | `unknown`.
+  - `transient_class`: present when `error_class` is `transient`; one of the values listed above.
+  - `last_completed_stage`: most-recently completed stage at time of error.
+  - `suggested_action`: `resume` | `restart` | `fix_permissions` — UI guidance.
+
+- **`claude_done`** also carries:
+  - `transient_class`: present iff the attempt failed transiently.
+  - `attempt`: present iff > 1 (i.e. this was a retry).
+
+- **`engine_done`** also carries:
+  - `last_completed_stage`.
+
 ---
 
 ## 7. Python engine — file by file

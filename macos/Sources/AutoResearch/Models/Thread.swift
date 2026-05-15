@@ -30,6 +30,8 @@ final class ResearchThread: ObservableObject, Identifiable {
     @Published var pausedAt: String? = nil
     @Published var resumeMarkdownPath: String? = nil
     @Published var userContextRevision: Int = 0
+    @Published var lastSuggestedAction: String? = nil
+    @Published var lastErrorClass: String? = nil
 
     private var engineProcess: EngineProcess? = nil
     private var eventsByteOffset: UInt64 = 0
@@ -170,6 +172,8 @@ final class ResearchThread: ObservableObject, Identifiable {
     private func startEngine(settings: AppSettings, resume: Bool, restart: Bool) {
         guard engineProcess == nil else { return }
         error = nil
+        lastErrorClass = nil
+        lastSuggestedAction = nil
         status = .starting
         if !resume {
             startedAt = ISO8601DateFormatter.autoResearch.string(from: Date())
@@ -326,6 +330,8 @@ final class ResearchThread: ObservableObject, Identifiable {
             if event.fatal == true {
                 status = .failed
                 error = event.message
+                lastErrorClass = event.errorClass
+                lastSuggestedAction = event.suggestedAction
             }
         case "pause_requested":
             status = .pausing

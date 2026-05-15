@@ -23,6 +23,20 @@ struct EngineEvent: Identifiable, Hashable {
     var score: Int? { data["score"]?.asInt }
     var fatalFlaws: Int? { data["fatal_flaws"]?.asInt }
     var fatal: Bool? { data["fatal"]?.asBool }
+    var errorClass: String? { data["error_class"]?.asString }
+    var transientClass: String? { data["transient_class"]?.asString }
+    var lastCompletedStage: String? { data["last_completed_stage"]?.asString }
+    var suggestedAction: String? { data["suggested_action"]?.asString }
+    var retryAttempt: Int? { data["attempt"]?.asInt }
+    var backoffSeconds: Double? { data["backoff_s"]?.asDouble }
+    var toolName: String? { data["tool_name"]?.asString }
+    var toolInputPreview: String? { data["input_preview"]?.asString }
+    var toolOk: Bool? { data["ok"]?.asBool }
+    var subagentLabel: String? { data["subagent_label"]?.asString }
+    var elapsedSeconds: Double? { data["elapsed_s"]?.asDouble }
+    var toolCallsCount: Int? { data["tool_calls"]?.asInt }
+    var textCharsCount: Int? { data["text_chars"]?.asInt }
+    var excerpt: String? { data["excerpt"]?.asString }
     var manuscriptPath: String? { data["manuscript_path"]?.asString }
     var promptPreview: String? { data["prompt_preview"]?.asString }
     var exitCode: Int? { data["exit_code"]?.asInt }
@@ -107,6 +121,27 @@ struct EngineEvent: Identifiable, Hashable {
             let cost = costUSD.map { String(format: "$%.4f", $0) } ?? "?"
             let dur = durationSeconds.map { String(format: "%.1fs", $0) } ?? "?"
             return "← claude \(stage ?? "?") (\(dur), \(cost))"
+        case "claude_retry":
+            let kind = transientClass ?? "transient"
+            let backoff = backoffSeconds.map { String(format: "%.0fs", $0) } ?? "?"
+            return "↻ retrying \(stage ?? "?") (\(kind), backoff \(backoff))"
+        case "claude_tool_call":
+            let tool = toolName ?? "?"
+            let preview = toolInputPreview.map { $0.isEmpty ? "" : " \($0)" } ?? ""
+            return "  · \(tool)\(preview)"
+        case "claude_tool_result":
+            let tool = toolName ?? "?"
+            return "  · \(tool) \(toolOk == false ? "✗" : "✓")"
+        case "claude_subagent":
+            let label = subagentLabel ?? "subagent"
+            let preview = promptPreview ?? ""
+            return "  ◌ \(label): \(preview.prefix(80))"
+        case "claude_progress":
+            let el = elapsedSeconds.map { String(format: "%.0fs", $0) } ?? "?"
+            let tc = toolCallsCount ?? 0
+            return "  … \(stage ?? "?") (\(el), \(tc) tools)"
+        case "claude_text":
+            return "  ✎ \(excerpt ?? "")"
         case "qa_iteration":
             let r = round ?? 0
             let sc = score.map(String.init) ?? "?"
@@ -155,6 +190,7 @@ enum EventDisplayKind: Equatable {
     case control
     case artifact
     case userInput
+    case midCall
     case normal
 
     static func classify(_ event: EngineEvent) -> EventDisplayKind {
@@ -172,6 +208,9 @@ enum EventDisplayKind: Equatable {
             return .artifact
         case "input_queued", "user_input_applied":
             return .userInput
+        case "claude_tool_call", "claude_tool_result", "claude_subagent",
+             "claude_progress", "claude_text":
+            return .midCall
         default:
             if !event.outputFiles.isEmpty || event.artifactPath != nil {
                 return .artifact

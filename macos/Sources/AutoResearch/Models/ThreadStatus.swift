@@ -29,9 +29,9 @@ enum ThreadStatus: String, Codable, CaseIterable {
 
     var isResumeable: Bool {
         switch self {
-        case .paused, .cancelled, .interrupted:
+        case .paused, .cancelled, .interrupted, .failed:
             return true
-        case .idle, .starting, .running, .pausing, .cancelling, .done, .failed:
+        case .idle, .starting, .running, .pausing, .cancelling, .done:
             return false
         }
     }

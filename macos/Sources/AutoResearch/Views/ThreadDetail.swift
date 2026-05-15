@@ -27,6 +27,13 @@ struct ThreadDetail: View {
 
             runCard
 
+            LiveActivityCard(
+                events: thread.events,
+                currentStage: thread.currentStage,
+                status: thread.status,
+                workspaceURL: thread.workspaceURL
+            )
+
             controlBar
 
             eventsCard
@@ -56,7 +63,8 @@ struct ThreadDetail: View {
             RunHeaderView(
                 status: thread.status,
                 currentStage: thread.currentStage,
-                stagesCompleted: thread.stagesCompleted
+                stagesCompleted: thread.stagesCompleted,
+                events: thread.events
             )
 
             metricsGrid
@@ -189,11 +197,21 @@ struct ThreadDetail: View {
             EmptyView()
         case .failed:
             Button {
-                thread.restart(settings: settings)
+                thread.resume(settings: settings)
             } label: {
-                Label("Restart", systemImage: "arrow.clockwise")
+                if let stage = thread.stagesCompleted.last {
+                    Label("Resume from \(stage)", systemImage: "play.fill")
+                } else {
+                    Label("Resume", systemImage: "play.fill")
+                }
             }
             .buttonStyle(.borderedProminent)
+            .disabled(thread.lastSuggestedAction == "fix_permissions")
+            .help(
+                thread.lastSuggestedAction == "fix_permissions"
+                    ? "Workspace permissions need to be fixed before resuming"
+                    : "Re-run from the most recent completed stage"
+            )
         case .done:
             if thread.manuscriptPath != nil {
                 Button {
@@ -221,6 +239,12 @@ struct ThreadDetail: View {
                 Label("Cancelling", systemImage: "stop.fill")
             }
             .disabled(true)
+        case .failed:
+            Button {
+                thread.restart(settings: settings)
+            } label: {
+                Label("Restart from scratch", systemImage: "arrow.clockwise")
+            }
         default:
             EmptyView()
         }

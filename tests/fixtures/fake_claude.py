@@ -315,6 +315,30 @@ def _synth_response(workspace: Path, prompt: str) -> str:
         )
         write_file(
             workspace,
+            "scripts/R/run_all.R",
+            "\n".join([
+                "dir.create('output/tables', recursive = TRUE, showWarnings = FALSE)",
+                "dir.create('output/figures', recursive = TRUE, showWarnings = FALSE)",
+                "dir.create('output/diagnostics', recursive = TRUE, showWarnings = FALSE)",
+                "dir.create('output/analysis', recursive = TRUE, showWarnings = FALSE)",
+                "writeLines('table', 'output/tables/table_from_run_all.tex')",
+                "writeLines('figure', 'output/figures/figure_from_run_all.png')",
+                "writeLines('diagnostics ok', 'output/diagnostics/diagnostics_from_run_all.txt')",
+                "writeLines('model', 'output/analysis/model_from_run_all.rds')",
+                "",
+            ]),
+        )
+        if os.environ.get("FAKE_CLAUDE_ANALYSIS_SCRIPTS_ONLY") == "1":
+            return "Analysis scripts written but not executed."
+        if os.environ.get("FAKE_CLAUDE_ANALYSIS_RUN_STATUS_ONLY") == "1":
+            write_file(
+                workspace,
+                "output/diagnostics/run_status.txt",
+                "Run status: scripts/R/run_all.R -- BLOCKED at execution\n",
+            )
+            return "Analysis scripts written; execution blocked."
+        write_file(
+            workspace,
             f"output/tables/table_{idx}.tex",
             "\\begin{tabular}{lr}A & 1\\\\\\end{tabular}\n",
         )

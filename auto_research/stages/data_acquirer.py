@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.claude_runner import require_clean_exit
 from auto_research.schemas import DATA_SELECTION_SCHEMA
 from auto_research.stages import spec_writer
 from auto_research.user_context import append_context_to_prompt
@@ -93,8 +94,7 @@ def run(
         emit=emit,
         stage="data_finder_backtrack" if backtrack else "data_finder",
     )
-    if result.exit_code != 0:
-        raise RuntimeError(f"data_finder claude exited {result.exit_code}")
+    require_clean_exit(result, "data_finder")
     if (
         result.slash_commands is not None
         and "social-science-research:data-finder" not in result.slash_commands

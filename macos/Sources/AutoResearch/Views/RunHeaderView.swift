@@ -4,41 +4,7 @@ struct RunHeaderView: View {
     let status: ThreadStatus
     let currentStage: String?
     let stagesCompleted: [String]
-
-    /// Source of truth: auto_research/orchestrator.py STAGES.
-    /// Keep in sync if stage list changes.
-    static let canonicalStages: [String] = [
-        "ingest",
-        "gap_finder",
-        "data_acquirer",
-        "spec_writer",
-        "lit_review",
-        "analysis",
-        "draft",
-        "qa_loop",
-        "polish",
-        "report",
-    ]
-
-    static func displayName(for stage: String) -> String {
-        switch stage {
-        case "ingest": return "Ingest"
-        case "gap_finder": return "Find Gap"
-        case "data_acquirer": return "Data"
-        case "spec_writer": return "Spec"
-        case "lit_review": return "Lit Review"
-        case "analysis": return "Analysis"
-        case "draft": return "Draft"
-        case "qa_loop": return "QA Loop"
-        case "polish": return "Polish"
-        case "report": return "Report"
-        default:
-            return stage
-                .split(separator: "_")
-                .map { $0.prefix(1).uppercased() + $0.dropFirst() }
-                .joined(separator: " ")
-        }
-    }
+    let events: [EngineEvent]
 
     @State private var spin: Double = 0
 
@@ -46,7 +12,12 @@ struct RunHeaderView: View {
         VStack(alignment: .leading, spacing: 12) {
             heroLine
             progressBar
-            stageBreadcrumb
+            StageTimelineView(
+                status: status,
+                currentStage: currentStage,
+                stagesCompleted: stagesCompleted,
+                events: events
+            )
         }
     }
 
@@ -116,15 +87,18 @@ struct RunHeaderView: View {
     }
 
     private var headlineTitle: String {
-        if let stage = currentStage, let idx = Self.canonicalStages.firstIndex(of: stage) {
-            return "Stage \(idx + 1) / \(Self.canonicalStages.count) · \(Self.displayName(for: stage))"
+        if let stage = currentStage,
+           let info = StageCatalog.info(for: stage),
+           let idx = StageCatalog.all.firstIndex(where: { $0.key == info.key })
+        {
+            return "Stage \(idx + 1) / \(StageCatalog.all.count) · \(info.displayName)"
         }
         return status.label
     }
 
     private var subtitle: String {
         let done = stagesCompleted.count
-        let total = Self.canonicalStages.count
+        let total = StageCatalog.all.count
         return "\(done) of \(total) stages complete"
     }
 
@@ -146,62 +120,9 @@ struct RunHeaderView: View {
     }
 
     private var clampedProgress: Double {
-        let total = Double(Self.canonicalStages.count)
+        let total = Double(StageCatalog.all.count)
         guard total > 0 else { return 0 }
         let raw = Double(stagesCompleted.count) / total
         return min(1.0, max(0.0, raw))
-    }
-
-    // MARK: - Stage breadcrumb
-
-    private var stageBreadcrumb: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(Self.canonicalStages, id: \.self) { stage in
-                    chip(for: stage)
-                }
-            }
-            .padding(.vertical, 2)
-        }
-    }
-
-    private func chip(for stage: String) -> some View {
-        let kind = chipKind(for: stage)
-        return Text(Self.displayName(for: stage))
-            .font(.caption2)
-            .foregroundStyle(kind.foreground)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(
-                Capsule().fill(kind.background)
-            )
-            .scaleEffect(kind == .current ? 1.05 : 1.0)
-            .animation(.easeInOut(duration: 0.2), value: kind)
-    }
-
-    private enum ChipKind {
-        case completed, current, upcoming
-
-        var background: Color {
-            switch self {
-            case .completed: return Color.accentColor.opacity(0.18)
-            case .current: return Color.accentColor
-            case .upcoming: return Color.secondary.opacity(0.10)
-            }
-        }
-
-        var foreground: Color {
-            switch self {
-            case .completed: return .accentColor
-            case .current: return .white
-            case .upcoming: return .secondary
-            }
-        }
-    }
-
-    private func chipKind(for stage: String) -> ChipKind {
-        if stage == currentStage { return .current }
-        if stagesCompleted.contains(stage) { return .completed }
-        return .upcoming
     }
 }

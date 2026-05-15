@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.claude_runner import require_clean_exit
 from auto_research.user_context import append_context_to_prompt
 
 if TYPE_CHECKING:
@@ -32,8 +33,7 @@ def run(
     prompt = append_context_to_prompt(prompt, workspace)
     before = _snapshot(workspace, "quality_reports/lit_review_*.md")
     result = runner.run(prompt, workspace, emit=emit, stage="lit_review")
-    if result.exit_code != 0:
-        raise RuntimeError(f"lit_review claude exited {result.exit_code}")
+    require_clean_exit(result, "lit_review")
     if result.slash_commands is not None and "social-science-research:lit-review" not in result.slash_commands:
         raise RuntimeError("social-science-research plugin not loaded for /lit-review")
 

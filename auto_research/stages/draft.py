@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.claude_runner import require_clean_exit
 from auto_research.user_context import append_context_to_prompt
 
 if TYPE_CHECKING:
@@ -33,8 +34,7 @@ def run(
     prompt = append_context_to_prompt(prompt, workspace)
     before = _snapshot_manuscripts(workspace)
     result = runner.run(prompt, workspace, emit=emit, stage="draft")
-    if result.exit_code != 0:
-        raise RuntimeError(f"draft claude exited {result.exit_code}")
+    require_clean_exit(result, "draft")
 
     manuscripts = _new_or_modified_manuscripts(workspace, before)
     if not manuscripts:

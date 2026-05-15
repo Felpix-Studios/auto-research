@@ -18,6 +18,11 @@ PLUGIN_SETTINGS = {
     }
 }
 
+# Tools the engine's claude subprocesses need granted at the workspace level. plugin_skill
+# invocations use --setting-sources project,local, which excludes the user's global file —
+# so without these, plugin subagents (Explorer/Librarian/etc.) cannot reach WebSearch.
+REQUIRED_PERMISSIONS_ALLOW = ["WebSearch", "WebFetch"]
+
 FIELD_LABELS = {
     "econ": "Economics",
     "polisci": "Political Science",
@@ -106,7 +111,7 @@ def create_workspace(
 
 
 def ensure_plugin_settings(path: Path) -> None:
-    """Merge required plugin enablement into a workspace settings.json."""
+    """Merge required plugin enablement and tool permissions into a workspace settings.json."""
     settings_path = Path(path) / ".claude" / "settings.json"
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     data: dict = {}
@@ -121,6 +126,22 @@ def ensure_plugin_settings(path: Path) -> None:
     for plugin_id, value in PLUGIN_SETTINGS["enabledPlugins"].items():
         enabled[plugin_id] = value
     data["enabledPlugins"] = enabled
+
+    permissions = data.get("permissions")
+    if not isinstance(permissions, dict):
+        permissions = {}
+    allow = permissions.get("allow")
+    if not isinstance(allow, list):
+        allow = []
+    existing_allow = [str(x) for x in allow]
+    seen = set(existing_allow)
+    for entry in REQUIRED_PERMISSIONS_ALLOW:
+        if entry not in seen:
+            existing_allow.append(entry)
+            seen.add(entry)
+    permissions["allow"] = existing_allow
+    data["permissions"] = permissions
+
     settings_path.write_text(json.dumps(data, indent=2))
 
 

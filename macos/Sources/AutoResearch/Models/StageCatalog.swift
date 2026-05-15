@@ -1,0 +1,155 @@
+import Foundation
+
+/// Metadata about a single canonical engine stage.
+///
+/// The Python orchestrator (`auto_research/orchestrator.py`) is the source of
+/// truth for stage keys and ordering. Some stages were renamed during the
+/// project's lifetime, and persisted state on disk (state.json /
+/// events.jsonl) may still carry the legacy names. `aliases` lets the UI
+/// recognize either name for the same logical stage.
+struct StageInfo: Hashable, Identifiable {
+    /// Canonical engine key (e.g. "data_finder").
+    let key: String
+    /// User-visible label (e.g. "Data Finder").
+    let displayName: String
+    /// Legacy names that should match this stage.
+    let aliases: Set<String>
+    /// True for analysis_loop and manuscript_review_loop — stages that run
+    /// multiple bounded sub-rounds and emit per-round `claude_invocation`
+    /// events.
+    let isLoop: Bool
+    /// Prefixes for sub-round `claude_invocation` stage names. Sub-rounds match
+    /// `^<prefix>(_r\d+|_backtrack.*)?$`. Empty for non-loop stages.
+    let loopInvocationPrefixes: [String]
+
+    var id: String { key }
+
+    /// True when `name` is either the canonical key or any known alias.
+    func matches(_ name: String) -> Bool {
+        name == key || aliases.contains(name)
+    }
+}
+
+enum StageStatus: Equatable {
+    case pending
+    case running
+    case completed
+    case skipped
+    case failed
+}
+
+/// Authoritative list of engine stages, in execution order.
+///
+/// Keep in lockstep with `STAGES` and `STAGE_ALIASES` in
+/// `auto_research/orchestrator.py`.
+enum StageCatalog {
+    static let all: [StageInfo] = [
+        StageInfo(
+            key: "ingest",
+            displayName: "Ingest",
+            aliases: [],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+        StageInfo(
+            key: "topic_seed",
+            displayName: "Find Topic",
+            aliases: ["gap_finder"],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+        StageInfo(
+            key: "spec_seed",
+            displayName: "Seed Spec",
+            aliases: ["spec_writer"],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+        StageInfo(
+            key: "lit_review",
+            displayName: "Lit Review",
+            aliases: [],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+        StageInfo(
+            key: "research_design",
+            displayName: "Research Design",
+            aliases: [],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+        StageInfo(
+            key: "data_finder",
+            displayName: "Data Finder",
+            aliases: ["data_acquirer"],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+        StageInfo(
+            key: "analysis_loop",
+            displayName: "Analysis Loop",
+            aliases: ["analysis"],
+            isLoop: true,
+            loopInvocationPrefixes: ["analysis", "review_r"]
+        ),
+        StageInfo(
+            key: "draft",
+            displayName: "Draft",
+            aliases: [],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+        StageInfo(
+            key: "proofread_revise",
+            displayName: "Proofread + Revise",
+            aliases: [],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+        StageInfo(
+            key: "manuscript_review_loop",
+            displayName: "Manuscript Review Loop",
+            aliases: ["qa_loop"],
+            isLoop: true,
+            loopInvocationPrefixes: ["review_paper", "revise_paper", "quality_gate"]
+        ),
+        StageInfo(
+            key: "final_polish",
+            displayName: "Final Polish",
+            aliases: ["polish"],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+        StageInfo(
+            key: "report",
+            displayName: "Report",
+            aliases: [],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+    ]
+
+    /// Resolve the status of `stage` given the thread's current state.
+    /// `currentStage` and entries of `stagesCompleted` may be either canonical
+    /// keys or legacy alias names.
+    static func status(
+        for stage: StageInfo,
+        currentStage: String?,
+        stagesCompleted: [String]
+    ) -> StageStatus {
+        if let current = currentStage, stage.matches(current) {
+            return .running
+        }
+        if stagesCompleted.contains(where: { stage.matches($0) }) {
+            return .completed
+        }
+        return .pending
+    }
+
+    /// Find canonical info for any stage name (canonical or alias). nil if
+    /// the name is not a known stage.
+    static func info(for name: String) -> StageInfo? {
+        all.first { $0.matches(name) }
+    }
+}

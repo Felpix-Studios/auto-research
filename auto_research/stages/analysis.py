@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import os
 import re
+import selectors
+import shlex
+import shutil
+import subprocess
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from auto_research.schemas import R_REVIEW_SUMMARY_SCHEMA
 from auto_research.user_context import append_context_to_prompt
+
+_INTERNAL_OUTPUT_FILES = {
+    "output/diagnostics/analysis_exec.log",
+    "output/diagnostics/run_status.txt",
+}
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -50,8 +61,20 @@ def run(
                 break
             continue
 
+        require_regenerated = round_idx > 1 or backtrack
         try:
-            _verify_analysis_outputs(workspace, before_scripts, before_outputs, require_regenerated=round_idx > 1 or backtrack)
+            if _needs_host_execution(
+                workspace,
+                before_outputs,
+                require_regenerated=require_regenerated,
+            ):
+                _run_generated_analysis(workspace, emit)
+            _verify_analysis_outputs(
+                workspace,
+                before_scripts,
+                before_outputs,
+                require_regenerated=require_regenerated,
+            )
         except RuntimeError as e:
             last_error = str(e)
             emit.emit("info", stage="analysis_loop", message=last_error)
@@ -99,11 +122,14 @@ Use R. Do not ask language-selection questions.
 Use the `/data-finder` recommended dataset and R ingest recipe.
 Run non-tabular, API, compressed, or remote ingestion when needed.
 Write scripts under `scripts/R/`.
+Write an idempotent run-all script at `scripts/R/99_run_all.R` or `scripts/R/run_all.R`.
 Produce outputs under all relevant directories:
 - `output/tables/`
 - `output/figures/`
 - `output/diagnostics/`
 - `output/analysis/`
+Do not stop after writing scripts. The run-all script must execute from the workspace root
+and create at least one real artifact under the expected `output/` directories.
 
 The analysis goal is: {analysis_goal}
 
@@ -123,6 +149,180 @@ DATA-FINDER REPORT
     if extra_context:
         prompt += "\nREVIEW / FIX CONTEXT\n---\n" + extra_context[:40_000] + "\n---\n"
     return append_context_to_prompt(prompt, workspace)
+
+
+def _needs_host_execution(
+    workspace: Path,
+    before_outputs: dict[Path, int],
+    *,
+    require_regenerated: bool,
+) -> bool:
+    outputs = _output_files(workspace)
+    if not outputs:
+        return True
+    if require_regenerated and not _changed_after(outputs, before_outputs):
+        return True
+    return False
+
+
+def _run_generated_analysis(workspace: Path, emit: EventEmitter) -> None:
+    run_script = _select_run_script(workspace)
+    rscript_cmd = _resolve_rscript_command()
+    timeout_s = _rscript_timeout_s()
+    log_path = workspace / "output" / "diagnostics" / "analysis_exec.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    rel_script = run_script.relative_to(workspace).as_posix()
+    rel_log = log_path.relative_to(workspace).as_posix()
+    cmd = [*rscript_cmd, rel_script]
+
+    emit.emit(
+        "analysis_exec_start",
+        stage="analysis_loop",
+        command=" ".join(shlex.quote(part) for part in cmd),
+        script_path=rel_script,
+        log_path=rel_log,
+        timeout_s=timeout_s,
+    )
+    started_at = time.time()
+    with log_path.open("w", buffering=1) as log:
+        log.write("$ " + " ".join(shlex.quote(part) for part in cmd) + "\n")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(workspace),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as e:
+            raise RuntimeError(f"could not start Rscript: {e}") from e
+
+        selector = selectors.DefaultSelector()
+        try:
+            if proc.stdout is not None:
+                selector.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+            if proc.stderr is not None:
+                selector.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+            while selector.get_map():
+                if time.time() - started_at > timeout_s:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    emit.emit(
+                        "analysis_exec_done",
+                        stage="analysis_loop",
+                        exit_code=None,
+                        duration_s=round(time.time() - started_at, 2),
+                        script_path=rel_script,
+                        log_path=rel_log,
+                        timed_out=True,
+                    )
+                    raise RuntimeError(
+                        f"analysis execution timed out after {timeout_s}s; see {rel_log}"
+                    )
+                events = selector.select(timeout=0.2)
+                if not events:
+                    if proc.poll() is not None:
+                        _drain_closed_streams(selector, log, emit, rel_log)
+                    continue
+                for key, _ in events:
+                    stream_name = str(key.data)
+                    line = key.fileobj.readline()
+                    if line:
+                        _record_analysis_exec_line(log, emit, stream_name, line, rel_log)
+                    else:
+                        selector.unregister(key.fileobj)
+            exit_code = proc.wait()
+        finally:
+            selector.close()
+
+    duration_s = round(time.time() - started_at, 2)
+    emit.emit(
+        "analysis_exec_done",
+        stage="analysis_loop",
+        exit_code=exit_code,
+        duration_s=duration_s,
+        script_path=rel_script,
+        log_path=rel_log,
+    )
+    if exit_code != 0:
+        raise RuntimeError(f"analysis execution exited {exit_code}; see {rel_log}")
+
+
+def _drain_closed_streams(
+    selector: selectors.DefaultSelector,
+    log,
+    emit: EventEmitter,
+    log_path: str,
+) -> None:
+    for key in list(selector.get_map().values()):
+        rest = key.fileobj.read()
+        if rest:
+            stream_name = str(key.data)
+            for line in rest.splitlines(keepends=True):
+                _record_analysis_exec_line(log, emit, stream_name, line, log_path)
+        selector.unregister(key.fileobj)
+
+
+def _record_analysis_exec_line(
+    log,
+    emit: EventEmitter,
+    stream_name: str,
+    line: str,
+    log_path: str,
+) -> None:
+    log.write(f"[{stream_name}] {line}")
+    emit.emit(
+        f"analysis_exec_{stream_name}",
+        stage="analysis_loop",
+        line=_line_excerpt(line, 1_000),
+        log_path=log_path,
+    )
+
+
+def _line_excerpt(text: str, limit: int) -> str:
+    return " ".join(text.split())[:limit]
+
+
+def _select_run_script(workspace: Path) -> Path:
+    scripts = sorted((workspace / "scripts" / "R").glob("*.R"))
+    if not scripts:
+        raise RuntimeError("data-analysis produced no R scripts under scripts/R/")
+    for rel in ("scripts/R/99_run_all.R", "scripts/R/run_all.R"):
+        candidate = workspace / rel
+        if candidate.exists():
+            return candidate
+    raise RuntimeError(
+        "data-analysis produced R scripts but no run-all orchestrator "
+        "(expected scripts/R/99_run_all.R or scripts/R/run_all.R)"
+    )
+
+
+def _resolve_rscript_command() -> list[str]:
+    configured = os.environ.get("AUTO_RESEARCH_RSCRIPT", "Rscript").strip() or "Rscript"
+    parts = shlex.split(configured)
+    if not parts:
+        parts = ["Rscript"]
+    executable = parts[0]
+    if Path(executable).is_absolute():
+        if not Path(executable).exists():
+            raise RuntimeError(
+                "Rscript not found; install R or configure AUTO_RESEARCH_RSCRIPT"
+            )
+        return parts
+    resolved = shutil.which(executable)
+    if resolved is None:
+        raise RuntimeError("Rscript not found; install R or configure AUTO_RESEARCH_RSCRIPT")
+    return [resolved, *parts[1:]]
+
+
+def _rscript_timeout_s() -> int:
+    raw = os.environ.get("AUTO_RESEARCH_RSCRIPT_TIMEOUT_S", "3600")
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 3600
+    return max(1, value)
 
 
 def _run_r_review(
@@ -266,7 +466,11 @@ def _output_files(workspace: Path) -> list[Path]:
     files: list[Path] = []
     for root in roots:
         if root.exists():
-            files.extend(p for p in root.rglob("*") if p.is_file())
+            files.extend(
+                p
+                for p in root.rglob("*")
+                if p.is_file() and p.relative_to(workspace).as_posix() not in _INTERNAL_OUTPUT_FILES
+            )
     return sorted(files)
 
 

@@ -14,7 +14,7 @@ from uuid import uuid4
 from auto_research import artifacts, runtime
 from auto_research.budget import BudgetConfig
 from auto_research.budget import get as get_budget
-from auto_research.claude_runner import ClaudeRunner
+from auto_research.claude_runner import ClaudeRunner, TransientStageError
 from auto_research.control import (
     cancel_requested,
     clear_cancel_request,
@@ -65,6 +65,63 @@ STAGE_ALIASES: dict[str, set[str]] = {
     "manuscript_review_loop": {"qa_loop"},
     "final_polish": {"polish"},
 }
+
+_AUTH_HINT_FRAGMENTS = (
+    "websearch",
+    "webfetch",
+    "permission",
+    "not allowed",
+    "haven't granted",
+    "havent granted",
+    "have not granted",
+    "permission denied",
+)
+
+
+def _classify_error(exc: BaseException) -> str:
+    if isinstance(exc, TransientStageError):
+        return "transient"
+    msg = str(exc).lower()
+    if any(fragment in msg for fragment in _AUTH_HINT_FRAGMENTS):
+        return "auth"
+    if isinstance(exc, RuntimeError):
+        return "semantic"
+    return "unknown"
+
+
+def _suggest_action(exc: BaseException, state: RunState) -> str:
+    if isinstance(exc, TransientStageError):
+        return "resume"
+    msg = str(exc).lower()
+    if any(fragment in msg for fragment in _AUTH_HINT_FRAGMENTS):
+        return "fix_permissions"
+    if state.stages_completed:
+        return "resume"
+    return "restart"
+
+
+def _emit_error(
+    emit: EventEmitter,
+    *,
+    stage: str | None,
+    exc: BaseException,
+    state: RunState,
+    fatal: bool = True,
+) -> None:
+    transient_class: str | None = None
+    if isinstance(exc, TransientStageError):
+        transient_class = exc.transient_class
+    emit.emit(
+        "error",
+        stage=stage,
+        message=str(exc),
+        fatal=fatal,
+        error_class=_classify_error(exc),
+        transient_class=transient_class,
+        last_completed_stage=state.stages_completed[-1] if state.stages_completed else None,
+        suggested_action=_suggest_action(exc, state),
+    )
+
 
 REQUIRED_SLASH_COMMANDS = {
     "social-science-research:lit-review",
@@ -186,7 +243,7 @@ def run(
             except runtime.RunCancelled:
                 raise
             except Exception as e:
-                emit.emit("error", stage="plugin_health", message=str(e), fatal=True)
+                _emit_error(emit, stage="plugin_health", exc=e, state=state, fatal=True)
                 state.status = ThreadStatus.FAILED.value
                 state.error = f"plugin_health: {e}"
                 state.current_stage = None
@@ -201,8 +258,20 @@ def run(
                 try:
                     final_report.run(state, runner, budget, emit)
                 except Exception as e2:
-                    emit.emit("error", stage="report", message=f"final_report failed too: {e2}", fatal=False)
-                emit.emit("engine_done", status=state.status, manuscript_path=None, error=state.error)
+                    _emit_error(
+                        emit,
+                        stage="report",
+                        exc=RuntimeError(f"final_report failed too: {e2}"),
+                        state=state,
+                        fatal=False,
+                    )
+                emit.emit(
+                    "engine_done",
+                    status=state.status,
+                    manuscript_path=None,
+                    error=state.error,
+                    last_completed_stage=state.stages_completed[-1] if state.stages_completed else None,
+                )
                 return 1
 
         aborted = False
@@ -235,7 +304,7 @@ def run(
                 raise
             except Exception as e:
                 artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
-                emit.emit("error", stage=name, message=str(e), fatal=True)
+                _emit_error(emit, stage=name, exc=e, state=state, fatal=True)
                 state.status = ThreadStatus.FAILED.value
                 state.error = f"{name}: {e}"
                 state.save(state_path)
@@ -250,7 +319,13 @@ def run(
                 try:
                     final_report.run(state, runner, budget, emit)
                 except Exception as e2:
-                    emit.emit("error", stage="report", message=f"final_report failed too: {e2}", fatal=False)
+                    _emit_error(
+                        emit,
+                        stage="report",
+                        exc=RuntimeError(f"final_report failed too: {e2}"),
+                        state=state,
+                        fatal=False,
+                    )
                 break
             state.stages_completed.append(name)
             artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
@@ -274,6 +349,7 @@ def run(
             status=state.status,
             manuscript_path=state.manuscript_path,
             error=state.error,
+            last_completed_stage=state.stages_completed[-1] if state.stages_completed else None,
         )
         return 0 if state.status == ThreadStatus.DONE.value else 1
     except runtime.RunCancelled:
@@ -354,6 +430,7 @@ def _cancel_run(
         status=state.status,
         manuscript_path=state.manuscript_path,
         error=state.error,
+        last_completed_stage=state.stages_completed[-1] if state.stages_completed else None,
     )
     return 0
 
@@ -399,5 +476,6 @@ def _pause_at_boundary(
         status=state.status,
         manuscript_path=state.manuscript_path,
         error=state.error,
+        last_completed_stage=state.stages_completed[-1] if state.stages_completed else None,
     )
     return 0

@@ -102,3 +102,39 @@ def test_ensure_plugin_settings_merges_existing_settings(tmp_path: Path):
     assert data["enabledPlugins"]["other@source"] is True
     assert data["enabledPlugins"]["social-science-research@felpix-research"] is True
     assert data["enabledPlugins"]["social-science-research@kevinli"] is True
+
+
+def test_ensure_plugin_settings_grants_websearch(tmp_path: Path):
+    """plugin_skill profile uses --setting-sources project,local, so workspace settings
+    are the only place to grant WebSearch/WebFetch to subagents."""
+    ws = tmp_path / "ws"
+    ensure_plugin_settings(ws)
+    data = json.loads((ws / ".claude" / "settings.json").read_text())
+    allow = data["permissions"]["allow"]
+    assert "WebSearch" in allow
+    assert "WebFetch" in allow
+
+
+def test_ensure_plugin_settings_preserves_user_allows(tmp_path: Path):
+    ws = tmp_path / "ws"
+    settings = ws / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "permissions": {"allow": ["Bash(echo *)"], "defaultMode": "acceptEdits"},
+            }
+        )
+    )
+
+    ensure_plugin_settings(ws)
+
+    data = json.loads(settings.read_text())
+    allow = data["permissions"]["allow"]
+    assert "Bash(echo *)" in allow
+    assert "WebSearch" in allow
+    assert "WebFetch" in allow
+    # No duplicates from rerunning
+    ensure_plugin_settings(ws)
+    data2 = json.loads(settings.read_text())
+    assert data2["permissions"]["allow"].count("WebSearch") == 1

@@ -92,13 +92,24 @@ struct EventListView: View {
                         .foregroundStyle(.secondary)
                         .padding(8)
                 } else {
-                    ForEach(events) { event in
+                    ForEach(filteredEvents) { event in
                         row(event)
                     }
                 }
             }
             .padding(8)
             .animation(.easeInOut(duration: 0.15), value: detailLevel)
+        }
+    }
+
+    /// Mid-call progress events (claude_text, claude_tool_call, claude_tool_result,
+    /// claude_subagent, claude_progress) are hidden in Compact mode — they're shown
+    /// in the LiveActivityCard during the run, and surfaced again in Detailed/Raw views.
+    private var filteredEvents: [EngineEvent] {
+        guard detailLevel == .compact else { return events }
+        return events.filter { event in
+            if case .midCall = EventDisplayKind.classify(event) { return false }
+            return true
         }
     }
 
@@ -290,6 +301,8 @@ struct EventListView: View {
             return .green
         case .userInput:
             return .blue
+        case .midCall:
+            return .secondary
         case .normal:
             return .primary
         }

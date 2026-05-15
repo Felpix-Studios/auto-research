@@ -58,12 +58,133 @@ class ClaudeResult:
     session_id: str = ""
     all_events: list[dict] = field(default_factory=list)
     stderr: str = ""
+    transient_class: str | None = None
 
 
 class ClaudeJSONError(RuntimeError):
     def __init__(self, message: str, result: ClaudeResult) -> None:
         super().__init__(message)
         self.result = result
+
+
+class TransientStageError(RuntimeError):
+    """A claude invocation failed with a known transient class after retries were exhausted.
+
+    Stages raise this instead of a plain RuntimeError when the underlying ClaudeResult
+    carries a recognized transient_class. The orchestrator uses it to mark the error
+    event with suggested_action="resume" so the UI can offer the right next step.
+    """
+
+    def __init__(self, stage: str, transient_class: str, result: ClaudeResult) -> None:
+        super().__init__(
+            f"{stage} claude exited {result.exit_code} (transient: {transient_class})"
+        )
+        self.stage = stage
+        self.transient_class = transient_class
+        self.result = result
+
+
+class _IdleTimeoutInternal(Exception):
+    """Raised inside the stdout loop when no bytes have arrived for idle_timeout_s."""
+
+
+# Retry policy keyed by transient class. (max_retries, backoff_seconds_per_attempt)
+_RETRY_POLICY: dict[str, tuple[int, tuple[float, ...]]] = {
+    "idle_timeout":       (1, (30.0,)),
+    "idle_timeout_local": (1, (30.0,)),
+    "overloaded":         (2, (30.0, 90.0)),
+    "rate_limit":         (2, (60.0, 180.0)),
+    "network":            (2, (5.0, 30.0)),
+    "server_error":       (2, (15.0, 60.0)),
+}
+_SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions"
+
+
+def _classify_transient(
+    exit_code: int,
+    result_text: str,
+    stream_lines: list[str],
+    stderr: str,
+) -> str | None:
+    """Inspect a failed claude invocation's output for known transient error signatures.
+
+    Returns the transient class name or None for semantic/unknown failures. Only call
+    after the subprocess has exited non-zero or set is_error; clean exits return None.
+    """
+    if exit_code == 0:
+        return None
+    haystack = "\n".join([result_text or "", stderr or "", *(stream_lines or [])])
+    lower = haystack.lower()
+    if "stream idle timeout" in lower:
+        return "idle_timeout"
+    if "overloaded" in lower or " 529" in lower or '"status":529' in lower:
+        return "overloaded"
+    if (
+        "rate_limit" in lower
+        or "rate limit" in lower
+        or " 429" in lower
+        or '"status":429' in lower
+    ):
+        return "rate_limit"
+    if any(s in lower for s in ("econnreset", "connection reset", "socket hang up", "etimedout")):
+        return "network"
+    if any(s in lower for s in (" 500 ", " 502 ", " 503 ", " 504 ")):
+        return "server_error"
+    return None
+
+
+def _retry_decision(transient_class: str | None, attempt: int) -> tuple[bool, float]:
+    """Return (should_retry, backoff_seconds) for a given transient_class and 1-based attempt."""
+    if transient_class is None:
+        return False, 0.0
+    policy = _RETRY_POLICY.get(transient_class)
+    if policy is None:
+        return False, 0.0
+    max_retries, backoffs = policy
+    if attempt > max_retries:
+        return False, 0.0
+    backoff = backoffs[min(attempt - 1, len(backoffs) - 1)]
+    return True, backoff
+
+
+def _summarize_tool_input(tool_input: dict[str, Any] | Any) -> str:
+    """Compact preview of a tool_use's input. Picks a recognized key when available."""
+    if not isinstance(tool_input, dict):
+        return ""
+    preferred_keys = (
+        "file_path",
+        "path",
+        "pattern",
+        "command",
+        "query",
+        "url",
+        "description",
+        "subagent_type",
+    )
+    for key in preferred_keys:
+        v = tool_input.get(key)
+        if v:
+            return f"{key}={str(v)[:100]}"
+    try:
+        return json.dumps(tool_input, separators=(",", ":"))[:120]
+    except (TypeError, ValueError):
+        return ""
+
+
+def _excerpt(text: str, limit: int = 160) -> str:
+    """One-line excerpt of arbitrary assistant text, collapsing whitespace."""
+    if not text:
+        return ""
+    return " ".join(text.split())[:limit]
+
+
+def require_clean_exit(result: ClaudeResult, stage: str) -> None:
+    """Stage helper: raise on a non-zero claude exit, preferring TransientStageError when applicable."""
+    if result.exit_code == 0:
+        return
+    if result.transient_class is not None:
+        raise TransientStageError(stage, result.transient_class, result)
+    raise RuntimeError(f"{stage} claude exited {result.exit_code}")
 
 
 class ClaudeRunner:
@@ -122,6 +243,7 @@ class ClaudeRunner:
         active_profile = self.profile(profile)
         cmd = [
             self.claude_bin,
+            _SKIP_PERMISSIONS_FLAG,
             "--print",
             "--output-format", "stream-json",
             "--verbose",
@@ -151,13 +273,15 @@ class ClaudeRunner:
         workspace: Path,
         emit: EventEmitter | None,
         stage: str | None,
+        attempt: int = 1,
     ) -> Path | None:
         if emit is None:
             return None
         self._trace_sequence += 1
         run_id = str(getattr(emit, "run_id", None) or "no-run")
         safe_stage = _safe_name(stage or "claude")
-        trace_dir = workspace / "traces" / run_id / f"{self._trace_sequence:04d}_{safe_stage}"
+        suffix = f"_retry{attempt - 1}" if attempt > 1 else ""
+        trace_dir = workspace / "traces" / run_id / f"{self._trace_sequence:04d}_{safe_stage}{suffix}"
         trace_dir.mkdir(parents=True, exist_ok=True)
         return trace_dir
 
@@ -246,10 +370,53 @@ class ClaudeRunner:
         stage: str | None = None,
         profile: str | ClaudeInvocationProfile | None = None,
         json_schema: dict[str, Any] | None = None,
+        idle_timeout_s: float | None = 600.0,
+        max_retries: int = 2,
     ) -> ClaudeResult:
         prompt = self._sanitize_prompt(prompt)
         cmd, active_profile = self._build_cmd(workspace, profile=profile, json_schema=json_schema)
-        trace_dir = self._next_trace_dir(workspace, emit, stage)
+
+        attempt = 1
+        while True:
+            result, trace_path = self._invoke_once(
+                cmd=cmd,
+                active_profile=active_profile,
+                prompt=prompt,
+                workspace=workspace,
+                timeout_s=timeout_s,
+                emit=emit,
+                stage=stage,
+                idle_timeout_s=idle_timeout_s,
+                attempt=attempt,
+            )
+            should_retry, backoff = _retry_decision(result.transient_class, attempt)
+            if not should_retry or attempt >= max_retries + 1:
+                return result
+            if emit is not None:
+                emit.emit(
+                    "claude_retry",
+                    stage=stage,
+                    attempt=attempt,
+                    transient_class=result.transient_class,
+                    prev_trace_path=trace_path or None,
+                    backoff_s=backoff,
+                )
+            self._sleep_with_cancel(backoff)
+            attempt += 1
+
+    def _invoke_once(
+        self,
+        cmd: list[str],
+        active_profile: ClaudeInvocationProfile,
+        prompt: str,
+        workspace: Path,
+        timeout_s: int,
+        emit: EventEmitter | None,
+        stage: str | None,
+        idle_timeout_s: float | None,
+        attempt: int,
+    ) -> tuple[ClaudeResult, str]:
+        trace_dir = self._next_trace_dir(workspace, emit, stage, attempt=attempt)
         prompt_path = ""
         trace_path = ""
         if trace_dir is not None:
@@ -264,6 +431,7 @@ class ClaudeRunner:
                 prompt_preview=prompt[:200] + ("…" if len(prompt) > 200 else ""),
                 prompt_path=prompt_path or None,
                 trace_path=trace_path or None,
+                attempt=attempt if attempt > 1 else None,
             )
 
         self._wait_until_ready()
@@ -303,7 +471,37 @@ class ClaudeRunner:
         plugins: list[dict] | None = None
         session_id = ""
         timed_out = False
+        idle_timed_out = False
         raw_stream_lines: list[str] = []
+
+        # Throttled mid-call progress so the UI can show what claude is doing for
+        # long-running stages instead of dead air. State persists across events
+        # via the closure dict.
+        mid_call_state: dict[str, Any] = {
+            "tool_calls": 0,
+            "last_progress_at": t0,
+            "last_text_at": 0.0,
+            "progress_interval_s": 15.0,
+            "text_interval_s": 10.0,
+            "tool_name_by_id": {},
+        }
+        attempt_field = attempt if attempt > 1 else None
+
+        def emit_progress_if_due() -> None:
+            if emit is None:
+                return
+            now = time.time()
+            if now - mid_call_state["last_progress_at"] < mid_call_state["progress_interval_s"]:
+                return
+            mid_call_state["last_progress_at"] = now
+            emit.emit(
+                "claude_progress",
+                stage=stage,
+                elapsed_s=round(now - t0, 1),
+                tool_calls=mid_call_state["tool_calls"],
+                text_chars=sum(len(c) for c in assistant_chunks),
+                attempt=attempt_field,
+            )
 
         def handle_event(ev: dict[str, Any]) -> None:
             nonlocal cost_usd
@@ -359,10 +557,69 @@ class ClaudeRunner:
             elif ev_type == "assistant":
                 msg = ev.get("message", {}) or {}
                 for block in msg.get("content", []) or []:
-                    if isinstance(block, dict) and block.get("type") == "text":
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text":
                         t = block.get("text") or ""
                         if t:
                             assistant_chunks.append(t)
+                            if emit is not None:
+                                now = time.time()
+                                if now - mid_call_state["last_text_at"] >= mid_call_state["text_interval_s"]:
+                                    mid_call_state["last_text_at"] = now
+                                    emit.emit(
+                                        "claude_text",
+                                        stage=stage,
+                                        excerpt=_excerpt(t, 160),
+                                        attempt=attempt_field,
+                                    )
+                    elif btype == "tool_use":
+                        mid_call_state["tool_calls"] += 1
+                        tool_name = str(block.get("name") or "")
+                        tool_id = str(block.get("id") or "")
+                        tool_input = block.get("input") or {}
+                        if tool_id:
+                            mid_call_state["tool_name_by_id"][tool_id] = tool_name
+                        if emit is not None:
+                            if tool_name == "Task" and isinstance(tool_input, dict):
+                                subagent_type = str(tool_input.get("subagent_type") or "")
+                                description = str(tool_input.get("description") or "")
+                                prompt_preview = _excerpt(str(tool_input.get("prompt") or ""), 200)
+                                emit.emit(
+                                    "claude_subagent",
+                                    stage=stage,
+                                    subagent_label=subagent_type or description or "Task",
+                                    prompt_preview=prompt_preview,
+                                    attempt=attempt_field,
+                                )
+                            else:
+                                emit.emit(
+                                    "claude_tool_call",
+                                    stage=stage,
+                                    tool_name=tool_name,
+                                    input_preview=_summarize_tool_input(tool_input),
+                                    attempt=attempt_field,
+                                )
+                emit_progress_if_due()
+            elif ev_type == "user":
+                msg = ev.get("message", {}) or {}
+                for block in msg.get("content", []) or []:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") == "tool_result":
+                        tool_use_id = str(block.get("tool_use_id") or "")
+                        tool_name = mid_call_state["tool_name_by_id"].get(tool_use_id, "")
+                        ok = not bool(block.get("is_error", False))
+                        if emit is not None:
+                            emit.emit(
+                                "claude_tool_result",
+                                stage=stage,
+                                tool_name=tool_name,
+                                ok=ok,
+                                attempt=attempt_field,
+                            )
+                emit_progress_if_due()
 
         def handle_line(line: str) -> None:
             raw_stream_lines.append(line)
@@ -381,16 +638,25 @@ class ClaudeRunner:
             assert proc.stdout is not None
             selector.register(proc.stdout, selectors.EVENT_READ)
             deadline = t0 + timeout_s
+            last_byte_at = t0
             while True:
                 self._raise_if_cancelled(proc)
-                remaining = deadline - time.time()
+                now = time.time()
+                remaining = deadline - now
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(cmd, timeout_s)
+                if (
+                    idle_timeout_s is not None
+                    and now - last_byte_at > idle_timeout_s
+                    and proc.poll() is None
+                ):
+                    raise _IdleTimeoutInternal()
                 ready = selector.select(timeout=min(0.5, remaining))
                 self._raise_if_cancelled(proc)
                 if ready:
                     line = proc.stdout.readline()
                     if line:
+                        last_byte_at = time.time()
                         handle_line(line)
                     elif proc.poll() is not None:
                         break
@@ -402,9 +668,19 @@ class ClaudeRunner:
                             break
                         handle_line(line)
                     break
+                # No output this tick but proc still alive — emit throttled progress
+                # so the UI gets a heartbeat during silent subagent fanouts.
+                emit_progress_if_due()
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
             timed_out = True
+            _terminate_process_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        except _IdleTimeoutInternal:
+            idle_timed_out = True
             _terminate_process_group(proc, signal.SIGKILL)
             try:
                 proc.wait(timeout=10)
@@ -434,8 +710,17 @@ class ClaudeRunner:
             stream_path = (trace_dir / "stream.jsonl").relative_to(workspace).as_posix()
             assistant_text_path = (trace_dir / "assistant.md").relative_to(workspace).as_posix()
             result_text_path = (trace_dir / "result.md").relative_to(workspace).as_posix()
+
+        exit_code = proc.returncode if not (timed_out or idle_timed_out) else -1
+        if idle_timed_out:
+            transient_class: str | None = "idle_timeout_local"
+        elif timed_out:
+            transient_class = "wall_clock"
+        else:
+            transient_class = _classify_transient(exit_code, final_text, raw_stream_lines, stderr_text)
+
         result = ClaudeResult(
-            exit_code=proc.returncode if not timed_out else -1,
+            exit_code=exit_code,
             cost_usd=cost_usd,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
@@ -456,6 +741,7 @@ class ClaudeRunner:
             session_id=session_id,
             all_events=all_events,
             stderr=stderr_text,
+            transient_class=transient_class,
         )
 
         if emit is not None:
@@ -473,7 +759,9 @@ class ClaudeRunner:
                 claude_version=result.claude_version,
                 model_usage=result.model_usage,
                 structured_output_seen=result.structured_output is not None,
-                timed_out=timed_out,
+                timed_out=timed_out or idle_timed_out,
+                transient_class=transient_class,
+                attempt=attempt if attempt > 1 else None,
                 session_id=result.session_id,
                 trace_path=trace_path or None,
                 prompt_path=prompt_path or None,
@@ -481,7 +769,25 @@ class ClaudeRunner:
                 assistant_text_path=assistant_text_path or None,
                 result_text_path=result_text_path or None,
             )
-        return result
+        return result, trace_path
+
+    def _sleep_with_cancel(self, duration_s: float) -> None:
+        if duration_s <= 0:
+            return
+        end = time.time() + duration_s
+        while True:
+            now = time.time()
+            if now >= end:
+                return
+            if self.cancellation_requested is not None:
+                try:
+                    if self.cancellation_requested():
+                        raise RunCancelled("run cancelled")
+                except RunCancelled:
+                    raise
+                except Exception:
+                    pass
+            time.sleep(min(0.5, end - now))
 
     def _notify_child_start(self, proc: subprocess.Popen, stage: str | None) -> None:
         if self.on_child_start is None:

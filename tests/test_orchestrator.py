@@ -393,6 +393,110 @@ def test_resume_after_interrupted_continues_at_next_incomplete_stage(tmp_path: P
     assert calls == ["two"]
 
 
+def test_error_event_includes_last_completed_stage_and_suggests_resume(tmp_path: Path, monkeypatch):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+
+    def stage_one(state, runner, budget, emit):
+        return state
+
+    def stage_two(state, runner, budget, emit):
+        raise RuntimeError("data_finder produced no new data_exploration_*.md report")
+
+    monkeypatch.setattr(
+        orchestrator_module,
+        "STAGES",
+        [("one", stage_one), ("two", stage_two), ("report", final_report.run)],
+    )
+
+    rc = orchestrator_module.run(ws, "fast-and-dirty", claude_bin="unused")
+    assert rc == 1
+
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    error_events = [e for e in events if e["type"] == "error" and e.get("fatal")]
+    assert error_events, "expected fatal error event"
+    err = error_events[0]
+    assert err["stage"] == "two"
+    assert err["error_class"] == "semantic"
+    assert err["last_completed_stage"] == "one"
+    assert err["suggested_action"] == "resume"
+
+
+def test_error_event_suggests_fix_permissions_on_websearch_denial(tmp_path: Path, monkeypatch):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+
+    def stage_perm_fail(state, runner, budget, emit):
+        raise RuntimeError(
+            "subagent denied: Claude requested permissions to use WebSearch, but you haven't granted it"
+        )
+
+    monkeypatch.setattr(
+        orchestrator_module,
+        "STAGES",
+        [("data_finder", stage_perm_fail), ("report", final_report.run)],
+    )
+
+    rc = orchestrator_module.run(ws, "fast-and-dirty", claude_bin="unused")
+    assert rc == 1
+
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    err = next(e for e in events if e["type"] == "error" and e.get("fatal"))
+    assert err["error_class"] == "auth"
+    assert err["suggested_action"] == "fix_permissions"
+
+
+def test_error_event_classifies_transient_stage_error(tmp_path: Path, monkeypatch):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+
+    from auto_research.claude_runner import ClaudeResult, TransientStageError
+
+    def stage_transient_fail(state, runner, budget, emit):
+        fake_result = ClaudeResult(exit_code=1, transient_class="idle_timeout")
+        raise TransientStageError("data_finder", "idle_timeout", fake_result)
+
+    monkeypatch.setattr(
+        orchestrator_module,
+        "STAGES",
+        [("data_finder", stage_transient_fail), ("report", final_report.run)],
+    )
+
+    rc = orchestrator_module.run(ws, "fast-and-dirty", claude_bin="unused")
+    assert rc == 1
+
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    err = next(e for e in events if e["type"] == "error" and e.get("fatal"))
+    assert err["error_class"] == "transient"
+    assert err["transient_class"] == "idle_timeout"
+    assert err["suggested_action"] == "resume"
+
+
+def test_engine_done_includes_last_completed_stage(tmp_path: Path, monkeypatch):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+
+    def stage_one(state, runner, budget, emit):
+        return state
+
+    monkeypatch.setattr(
+        orchestrator_module,
+        "STAGES",
+        [("one", stage_one), ("report", final_report.run)],
+    )
+
+    rc = orchestrator_module.run(ws, "fast-and-dirty", claude_bin="unused")
+    assert rc == 0
+
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    engine_done = next(e for e in events if e["type"] == "engine_done")
+    assert engine_done["last_completed_stage"] == "report"
+
+
 def test_live_running_state_rejects_duplicate_run(tmp_path: Path, monkeypatch):
     ws = tmp_path / "ws"
     create_workspace(ws, field="econ", author="A", project_name="P")
