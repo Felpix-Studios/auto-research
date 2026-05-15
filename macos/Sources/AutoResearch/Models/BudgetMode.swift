@@ -18,9 +18,9 @@ enum BudgetMode: String, CaseIterable, Identifiable, Codable {
     /// One-line tagline shown under the title in pickers.
     var tagline: String {
         switch self {
-        case .fastAndDirty: return "Quick exploratory pass"
-        case .caffeinatedPostDoc: return "Balanced rigor, standard run"
-        case .tenureTrackProfessor: return "Exhaustive, publication-grade"
+        case .fastAndDirty: return "Sonnet run, shortest review loop"
+        case .caffeinatedPostDoc: return "Sonnet librarians, Opus drafting"
+        case .tenureTrackProfessor: return "Opus run, longest review loop"
         }
     }
 
@@ -29,25 +29,25 @@ enum BudgetMode: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .fastAndDirty:
             return BudgetSummary(
-                librarians: "2 librarians",
-                qaRounds: "1 review-revise round",
-                rigor: "Breadth over depth — skip optional fan-outs",
+                librarians: "2 librarians + citation chains",
+                qaRounds: "2 review-revise rounds",
+                rigor: "Sonnet 4.6 for all calls",
                 wallTime: "~5–10 min",
                 cost: "$0.50 – $2"
             )
         case .caffeinatedPostDoc:
             return BudgetSummary(
-                librarians: "3 librarians",
-                qaRounds: "2 review-revise rounds",
-                rigor: "Thorough but practical — pursue obvious threads",
+                librarians: "4 librarians + citation chains",
+                qaRounds: "3 review-revise rounds",
+                rigor: "Sonnet ingest/librarians, Opus elsewhere",
                 wallTime: "~15–30 min",
                 cost: "$5 – $15"
             )
         case .tenureTrackProfessor:
             return BudgetSummary(
                 librarians: "5 librarians + citation chains",
-                qaRounds: "3 review-revise rounds",
-                rigor: "Exhaustive — every angle, every adversarial review",
+                qaRounds: "4 review-revise rounds",
+                rigor: "Opus 4.7 for all calls",
                 wallTime: "~45–90 min",
                 cost: "$30+"
             )

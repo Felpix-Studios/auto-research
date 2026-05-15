@@ -301,6 +301,34 @@ def _synth_response(workspace: Path, prompt: str) -> str:
                 "R ingest recipe: readr::read_csv('https://example.com/public.csv')\n"
             ),
         )
+        if os.environ.get("FAKE_CLAUDE_SKIP_SIDECARS") != "1":
+            write_file(
+                workspace,
+                "quality_reports/data_selection_test.json",
+                json.dumps(
+                    {
+                        "data_available": True,
+                        "automatable": not restricted,
+                        "best_dataset": "Restricted Test Dataset" if restricted else "Public Test Dataset",
+                        "access_type": "restricted" if restricted else "public_download",
+                        "source_url_or_path": (
+                            "https://example.com/restricted"
+                            if restricted
+                            else "https://example.com/public.csv"
+                        ),
+                        "analysis_goal": (
+                            "Would analyze restricted test data if accessible."
+                            if restricted
+                            else "Estimate a descriptive relationship in public test data."
+                        ),
+                        "reasoning": (
+                            "The data require manual approval."
+                            if restricted
+                            else "The data are public and scriptable."
+                        ),
+                    }
+                ),
+            )
         return "Data exploration written."
 
     if p.startswith("/data-analysis"):
@@ -365,9 +393,27 @@ def _synth_response(workspace: Path, prompt: str) -> str:
         mode = os.environ.get("FAKE_CLAUDE_R_REVIEW", "clean")
         if mode == "critical" or (mode == "critical_once" and idx == 1):
             body = "# R Review\n\n## Critical\n\n- Critical: fake issue.\n"
+            critical = 1
         else:
             body = "# R Review\n\nNo severe issues.\n"
+            critical = 0
         write_file(workspace, f"quality_reports/test_{idx}_r_review.md", body)
+        if os.environ.get("FAKE_CLAUDE_SKIP_SIDECARS") != "1":
+            write_file(
+                workspace,
+                f"quality_reports/r_review_summary_round_{idx}.json",
+                json.dumps(
+                    {
+                        "critical_count": critical,
+                        "high_count": 0,
+                        "medium_count": 0,
+                        "low_count": 0,
+                        "requires_rerun": critical > 0,
+                        "issues": [],
+                        "reasoning": "Fake R review summary.",
+                    }
+                ),
+            )
         return "R review written."
 
     if p.startswith("/write-paper"):
@@ -388,6 +434,7 @@ def _synth_response(workspace: Path, prompt: str) -> str:
 
     if p.startswith("/review-paper"):
         needs_data = os.environ.get("FAKE_CLAUDE_REVIEW_NEEDS_DATA") == "1"
+        needs_analysis = os.environ.get("FAKE_CLAUDE_REVIEW_NEEDS_ANALYSIS") == "1"
         write_file(
             workspace,
             "quality_reports/paper_review_test.md",
@@ -399,6 +446,24 @@ def _synth_response(workspace: Path, prompt: str) -> str:
             if needs_data
             else "# Paper Review\n\n## Fatal Flaws\n\nNone identified.\n\n## Over-Claims\n\nN/A\n",
         )
+        if os.environ.get("FAKE_CLAUDE_SKIP_SIDECARS") != "1":
+            existing = list((workspace / "quality_reports").glob("review_triage_round_*.json"))
+            idx = len(existing) + 1
+            write_file(
+                workspace,
+                f"quality_reports/review_triage_round_{idx}.json",
+                json.dumps(
+                    {
+                        "quality_score": 80 if (needs_data or needs_analysis) else 95,
+                        "fatal_flaws_count": 0,
+                        "requires_new_data": needs_data,
+                        "requires_new_analysis": needs_analysis,
+                        "revision_needed": False,
+                        "caveats": [],
+                        "reasoning": "Fake review triage.",
+                    }
+                ),
+            )
         return "Review written."
 
     if p.startswith("/revise-paper"):

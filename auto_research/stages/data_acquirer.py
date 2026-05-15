@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from auto_research.claude_runner import require_clean_exit
+from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
 from auto_research.schemas import DATA_SELECTION_SCHEMA
 from auto_research.stages import spec_writer
 from auto_research.user_context import append_context_to_prompt
@@ -29,6 +30,9 @@ Include:
 - and an R ingest recipe.
 Only recommend an empirical path if the data are public and automatable in this workspace.
 Save the report to `quality_reports/data_exploration_<sanitized_topic>.md`.
+Also write the data-selection decision to `quality_reports/data_selection_<sanitized_topic>.json`
+with keys matching the structured data-selection schema.
+{artifact_suffix}
 """
 
 
@@ -81,7 +85,9 @@ def run(
         emit.emit("info", stage="data_finder", message=f"skipping /data-finder: track={state.research_track}")
         return state
 
-    prompt = "/data-finder from spec\n\n" + DATA_FINDER_SUFFIX
+    prompt = "/data-finder from spec\n\n" + DATA_FINDER_SUFFIX.format(
+        artifact_suffix=ARTIFACT_FIRST_SUFFIX
+    )
     if extra_context:
         prompt += "\nReviewer/backtrack context:\n---\n" + extra_context[:30_000] + "\n---\n"
     prompt += "\n" + budget.rigor_hint + "."
@@ -146,6 +152,19 @@ def _select_data(
     report: Path,
     extra_context: str | None,
 ) -> dict:
+    sidecar = _newest_data_selection_sidecar(workspace, report)
+    if sidecar is not None:
+        try:
+            data = json.loads(sidecar.read_text(errors="replace"))
+            if _valid_data_selection(data):
+                emit.emit(
+                    "info",
+                    stage="data_selection",
+                    message=f"used sidecar selection {sidecar.name}",
+                )
+                return _normalize_selection(data, state)
+        except json.JSONDecodeError:
+            pass
     spec_path = _latest(workspace, "quality_reports/specs/project_spec_*.md") or _latest(
         workspace, "quality_reports/project_spec_*.md"
     )
@@ -169,6 +188,32 @@ def _select_data(
         emit.emit("info", stage="data_selection", message=f"structured selection failed: {e}")
         data = _heuristic_selection(report.read_text(errors="replace"))
     return _normalize_selection(data, state)
+
+
+def _newest_data_selection_sidecar(workspace: Path, report: Path) -> Path | None:
+    candidates = sorted(
+        (workspace / "quality_reports").glob("data_selection_*.json"),
+        key=lambda p: p.stat().st_mtime_ns,
+    )
+    after_report = [p for p in candidates if p.stat().st_mtime_ns >= report.stat().st_mtime_ns]
+    return after_report[-1] if after_report else None
+
+
+def _valid_data_selection(data: object) -> bool:
+    if not isinstance(data, dict):
+        return False
+    required = {
+        "data_available",
+        "automatable",
+        "best_dataset",
+        "access_type",
+        "source_url_or_path",
+        "analysis_goal",
+        "reasoning",
+    }
+    if not required.issubset(data):
+        return False
+    return isinstance(data["data_available"], bool) and isinstance(data["automatable"], bool)
 
 
 def _normalize_selection(data: dict, state: RunState) -> dict:

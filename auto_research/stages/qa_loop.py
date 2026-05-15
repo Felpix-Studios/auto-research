@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
 from auto_research.schemas import REVIEW_TRIAGE_SCHEMA
 from auto_research.stages import analysis, data_acquirer
 from auto_research.user_context import append_context_to_prompt
@@ -115,7 +117,10 @@ def _run_quality_gate(
     paper_rel: str,
     round_idx: int,
 ) -> tuple[Path | None, int | None]:
-    qg_prompt = append_context_to_prompt(f"/quality-gate {paper_rel}", workspace)
+    qg_prompt = append_context_to_prompt(
+        f"/quality-gate {paper_rel}\n\n{ARTIFACT_FIRST_SUFFIX}",
+        workspace,
+    )
     qg_before = _snapshot(workspace, "quality_reports/quality_gate_*.md")
     qg = runner.run(qg_prompt, workspace, emit=emit, stage=f"quality_gate_r{round_idx}")
     if qg.exit_code != 0:
@@ -131,7 +136,16 @@ def _run_review_paper(
     paper_rel: str,
     round_idx: int,
 ) -> tuple[Path | None, int | None]:
-    rv_prompt = append_context_to_prompt(f"/review-paper {paper_rel}", workspace)
+    rv_prompt = append_context_to_prompt(
+        (
+            f"/review-paper {paper_rel}\n\n"
+            f"Also write `quality_reports/review_triage_round_{round_idx}.json` with keys "
+            "quality_score, fatal_flaws_count, requires_new_data, requires_new_analysis, "
+            "revision_needed, caveats, and reasoning.\n\n"
+            f"{ARTIFACT_FIRST_SUFFIX}"
+        ),
+        workspace,
+    )
     rv_before = _snapshot(workspace, "quality_reports/paper_review_*.md")
     rv = runner.run(rv_prompt, workspace, emit=emit, stage=f"review_paper_r{round_idx}")
     if rv.exit_code != 0:
@@ -150,6 +164,19 @@ def _triage_review(
     parsed_score: int | None,
     parsed_fatal: int | None,
 ) -> dict:
+    sidecar = _newest_review_triage_sidecar(workspace, review_path)
+    if sidecar is not None:
+        try:
+            data = json.loads(sidecar.read_text(errors="replace"))
+            if _valid_review_triage(data):
+                emit.emit(
+                    "info",
+                    stage="review_triage",
+                    message=f"used sidecar triage {sidecar.name}",
+                )
+                return data
+        except json.JSONDecodeError:
+            pass
     qg_text = _read(qg_report, 30_000)
     review_text = _read(review_path, 60_000)
     prompt = f"""Triage this manuscript review round using the structured output schema.
@@ -184,6 +211,38 @@ PAPER REVIEW REPORT
     except Exception as e:
         emit.emit("info", stage="review_triage", message=f"structured review triage failed: {e}")
         return _heuristic_triage(review_text, parsed_score, parsed_fatal)
+
+
+def _newest_review_triage_sidecar(workspace: Path, review_path: Path | None) -> Path | None:
+    candidates = sorted(
+        (workspace / "quality_reports").glob("review_triage_round_*.json"),
+        key=lambda p: p.stat().st_mtime_ns,
+    )
+    if not candidates:
+        return None
+    if review_path is None:
+        return candidates[-1]
+    after_review = [p for p in candidates if p.stat().st_mtime_ns >= review_path.stat().st_mtime_ns]
+    return after_review[-1] if after_review else None
+
+
+def _valid_review_triage(data: object) -> bool:
+    if not isinstance(data, dict):
+        return False
+    required = {
+        "quality_score",
+        "fatal_flaws_count",
+        "requires_new_data",
+        "requires_new_analysis",
+        "revision_needed",
+        "caveats",
+        "reasoning",
+    }
+    if not required.issubset(data):
+        return False
+    return isinstance(data["requires_new_data"], bool) and isinstance(
+        data["requires_new_analysis"], bool
+    )
 
 
 def _maybe_backtrack(

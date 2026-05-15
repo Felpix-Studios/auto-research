@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import selectors
@@ -12,6 +13,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.events import EventDetail
+from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
 from auto_research.schemas import R_REVIEW_SUMMARY_SCHEMA
 from auto_research.user_context import append_context_to_prompt
 
@@ -42,7 +45,7 @@ def run(
 
     workspace = Path(state.workspace_path)
     state.analysis_language = "R"
-    max_rounds = _max_analysis_rounds(budget)
+    max_rounds = 1 + _max_analysis_fix_rounds(budget)
     last_error: str | None = None
 
     for round_idx in range(1, max_rounds + 1):
@@ -83,8 +86,19 @@ def run(
             continue
 
         state.analysis_rounds_run = round_idx
-        review_report = _run_r_review(state, runner, budget, emit, workspace, round_idx, extra_context)
-        summary = _summarize_r_review(runner, emit, workspace, review_report, budget)
+        try:
+            review_report = _run_r_review(state, runner, budget, emit, workspace, round_idx, extra_context)
+            summary = _summarize_r_review(runner, emit, workspace, review_report, budget)
+        except RuntimeError as e:
+            last_error = str(e)
+            emit.emit("info", stage="analysis_loop", message=last_error)
+            if round_idx == max_rounds:
+                break
+            extra_context = (
+                "The generated R pipeline produced output, but `/review-r` could not complete: "
+                f"{last_error}. Keep the pipeline runnable, regenerate outputs, and write diagnostics."
+            )
+            continue
         state.r_review_report_paths.append(str(review_report.relative_to(workspace)))
         state.r_review_critical_count = int(summary.get("critical_count", 0) or 0)
         state.r_review_high_count = int(summary.get("high_count", 0) or 0)
@@ -99,10 +113,27 @@ def run(
         )
         emit.emit("info", stage="analysis_loop", message=last_error)
         if round_idx == max_rounds:
-            break
+            emit.emit(
+                "analysis_review_unresolved",
+                stage="analysis_loop",
+                critical_count=state.r_review_critical_count,
+                high_count=state.r_review_high_count,
+                review_report_path=str(review_report.relative_to(workspace)),
+                rounds_run=round_idx,
+                message="analysis review still has severe findings after repair budget; proceeding with caveats",
+            )
+            return state
         extra_context = _read(review_report, 30_000)
 
-    raise RuntimeError(f"analysis failed after {max_rounds} round(s): {last_error or 'unknown error'}")
+    emit.emit(
+        "analysis_unresolved",
+        stage="analysis_loop",
+        rounds_run=state.analysis_rounds_run,
+        max_rounds=max_rounds,
+        last_error=last_error or "unknown error",
+        message="analysis did not complete cleanly after repair budget; proceeding with caveats",
+    )
+    return state
 
 
 def _analysis_prompt(
@@ -135,6 +166,7 @@ The analysis goal is: {analysis_goal}
 
 Round: {round_idx}
 Budget guidance: {budget.rigor_hint}
+{ARTIFACT_FIRST_SUFFIX}
 
 DATA SELECTION
 ---
@@ -147,7 +179,16 @@ DATA-FINDER REPORT
 ---
 """
     if extra_context:
-        prompt += "\nREVIEW / FIX CONTEXT\n---\n" + extra_context[:40_000] + "\n---\n"
+        prompt += (
+            "\nREPAIR INSTRUCTIONS\n---\n"
+            "This is a repair round. Prioritize fixing every Critical and High issue below. "
+            "Edit the R scripts, rerun the run-all script, and regenerate outputs. "
+            "If an issue cannot be fixed because the needed data or system dependency is unavailable, "
+            "make the limitation explicit in `output/diagnostics/run_status.txt` and keep the "
+            "pipeline runnable with honest caveats.\n\n"
+            + extra_context[:40_000]
+            + "\n---\n"
+        )
     return append_context_to_prompt(prompt, workspace)
 
 
@@ -274,6 +315,7 @@ def _record_analysis_exec_line(
     log.write(f"[{stream_name}] {line}")
     emit.emit(
         f"analysis_exec_{stream_name}",
+        detail=EventDetail.TRACE_ONLY,
         stage="analysis_loop",
         line=_line_excerpt(line, 1_000),
         log_path=log_path,
@@ -337,7 +379,13 @@ def _run_r_review(
     prompt = "/review-r all\n\nReview every R script in `scripts/R/` and the analysis outputs. "
     prompt += "Classify findings as Critical, High, Medium, or Low. "
     prompt += "Write a report to `quality_reports/<slug>_r_review.md`. "
+    prompt += (
+        f"Also write a machine-readable summary to "
+        f"`quality_reports/r_review_summary_round_{round_idx}.json` with keys "
+        "critical_count, high_count, medium_count, low_count, requires_rerun, issues, and reasoning. "
+    )
     prompt += budget.rigor_hint + "."
+    prompt += "\n\n" + ARTIFACT_FIRST_SUFFIX
     if extra_context:
         prompt += "\n\nRelevant context:\n---\n" + extra_context[:20_000] + "\n---\n"
     prompt = append_context_to_prompt(prompt, workspace)
@@ -363,6 +411,19 @@ def _summarize_r_review(
     report: Path,
     budget: BudgetConfig,
 ) -> dict:
+    sidecar = _newest_review_summary_sidecar(workspace, report)
+    if sidecar is not None:
+        try:
+            data = json.loads(sidecar.read_text(errors="replace"))
+            if _valid_r_review_summary(data):
+                emit.emit(
+                    "info",
+                    stage="r_review_summary",
+                    message=f"used sidecar summary {sidecar.name}",
+                )
+                return data
+        except json.JSONDecodeError:
+            pass
     text = _read(report, 60_000)
     prompt = f"""Summarize this R review report using the structured output schema.
 
@@ -388,6 +449,37 @@ R REVIEW REPORT
     except Exception as e:
         emit.emit("info", stage="r_review_summary", message=f"structured R review summary failed: {e}")
         return _heuristic_r_review_summary(text)
+
+
+def _newest_review_summary_sidecar(workspace: Path, report: Path) -> Path | None:
+    candidates = sorted(
+        (workspace / "quality_reports").glob("r_review_summary*.json"),
+        key=lambda p: p.stat().st_mtime_ns,
+    )
+    after_report = [p for p in candidates if p.stat().st_mtime_ns >= report.stat().st_mtime_ns]
+    return after_report[-1] if after_report else None
+
+
+def _valid_r_review_summary(data: object) -> bool:
+    if not isinstance(data, dict):
+        return False
+    required = {
+        "critical_count",
+        "high_count",
+        "medium_count",
+        "low_count",
+        "requires_rerun",
+        "issues",
+        "reasoning",
+    }
+    if not required.issubset(data):
+        return False
+    return all(isinstance(data.get(key), int) and data[key] >= 0 for key in required & {
+        "critical_count",
+        "high_count",
+        "medium_count",
+        "low_count",
+    })
 
 
 def _verify_analysis_outputs(
@@ -432,15 +524,11 @@ def _count_severity(text: str, severity: str) -> int:
     return len(pattern.findall(text))
 
 
-def _max_analysis_rounds(budget: BudgetConfig) -> int:
+def _max_analysis_fix_rounds(budget: BudgetConfig) -> int:
     configured = getattr(budget, "analysis_rounds", None)
     if configured is not None:
-        return max(1, int(configured))
-    if budget.name.lower() == "low":
-        return 1
-    if budget.name.lower() == "medium":
-        return 2
-    return 3
+        return max(0, int(configured))
+    return 1
 
 
 def _extract_analysis_goal(selection_json: str) -> str:

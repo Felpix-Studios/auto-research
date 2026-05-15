@@ -6,7 +6,9 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.claude_profiles import plugin_skill
 from auto_research.claude_runner import require_clean_exit
+from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
 from auto_research.user_context import append_context_to_prompt
 
 if TYPE_CHECKING:
@@ -26,13 +28,20 @@ def run(
     topic = state.gap_topic or "the project topic in quality_reports/project_spec_*.md"
     prompt = (
         f"/lit-review {topic}\n\n"
-        f"Use roughly {budget.lit_review_fanout} librarian agents in parallel. "
+        f"Use roughly {budget.lit_review_fanout} librarian agents in parallel and follow citation chains. "
         f"{budget.rigor_hint}. Save the report to "
-        f"quality_reports/lit_review_<sanitized_topic>.md as usual."
+        f"quality_reports/lit_review_<sanitized_topic>.md as usual.\n\n"
+        f"{ARTIFACT_FIRST_SUFFIX}"
     )
     prompt = append_context_to_prompt(prompt, workspace)
     before = _snapshot(workspace, "quality_reports/lit_review_*.md")
-    result = runner.run(prompt, workspace, emit=emit, stage="lit_review")
+    result = runner.run(
+        prompt,
+        workspace,
+        emit=emit,
+        stage="lit_review",
+        profile=plugin_skill(budget.librarian_model),
+    )
     require_clean_exit(result, "lit_review")
     if result.slash_commands is not None and "social-science-research:lit-review" not in result.slash_commands:
         raise RuntimeError("social-science-research plugin not loaded for /lit-review")

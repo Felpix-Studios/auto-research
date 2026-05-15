@@ -2,7 +2,7 @@ import io
 import json
 from pathlib import Path
 
-from auto_research.events import EventEmitter
+from auto_research.events import EventDetail, EventEmitter
 
 
 def test_emit_to_stdout(tmp_path: Path, capsys):
@@ -26,3 +26,28 @@ def test_emit_appends_to_jsonl(tmp_path: Path):
     assert len(lines) == 2
     assert json.loads(lines[0])["type"] == "a"
     assert json.loads(lines[1])["type"] == "b"
+
+
+def test_trace_only_events_do_not_persist_or_print(tmp_path: Path):
+    p = tmp_path / "events.jsonl"
+    stream = io.StringIO()
+    e = EventEmitter(jsonl_path=p, stream=stream, run_id="run-1")
+
+    e.emit("claude_tool_call", detail=EventDetail.TRACE_ONLY, tool_name="Read")
+
+    assert stream.getvalue() == ""
+    assert not p.exists() or p.read_text() == ""
+
+
+def test_persist_override_can_store_detailed_event(tmp_path: Path):
+    p = tmp_path / "events.jsonl"
+    stream = io.StringIO()
+    e = EventEmitter(jsonl_path=p, stream=stream, run_id="run-1")
+
+    e.emit("debug_summary", detail=EventDetail.DETAILED, persist=True, k=1)
+
+    lines = p.read_text().splitlines()
+    assert len(lines) == 1
+    ev = json.loads(lines[0])
+    assert ev["type"] == "debug_summary"
+    assert ev["run_id"] == "run-1"

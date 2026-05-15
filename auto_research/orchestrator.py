@@ -23,6 +23,7 @@ from auto_research.control import (
     process_pending_inputs,
     write_resume_markdown,
 )
+from auto_research.costing import write_cost_forecast
 from auto_research.events import EventEmitter
 from auto_research.reporters import final_report
 from auto_research.stages import (
@@ -180,7 +181,25 @@ def run(
     state_path = workspace / "state.json"
 
     budget: BudgetConfig = get_budget(mode)
-    emit = EventEmitter(workspace / "events.jsonl", run_id=state.run_id)
+    emit_ref: dict[str, EventEmitter] = {}
+
+    def on_engine_event(event: dict) -> None:
+        if event.get("type") not in {
+            "engine_start",
+            "stage_start",
+            "stage_end",
+            "claude_call_finished",
+        }:
+            return
+        if event.get("type") == "cost_forecast":
+            return
+        active_emit = emit_ref.get("emit")
+        if active_emit is None:
+            return
+        _safe_write_cost_forecast(workspace, state, budget, active_emit)
+
+    emit = EventEmitter(workspace / "events.jsonl", run_id=state.run_id, on_event=on_engine_event)
+    emit_ref["emit"] = emit
 
     state.status = ThreadStatus.STARTING.value
     if state.started_at is None or restart or not resume:
@@ -200,9 +219,9 @@ def run(
 
     runner = ClaudeRunner(
         claude_bin,
-        ingest_model=ingest_model,
-        reasoning_model=reasoning_model,
-        plugin_model=plugin_model,
+        ingest_model=_model_or_budget_default(ingest_model, budget.ingest_model),
+        reasoning_model=_model_or_budget_default(reasoning_model, budget.reasoning_model),
+        plugin_model=_model_or_budget_default(plugin_model, budget.plugin_model),
         cancellation_requested=lambda: _cancellation_requested(workspace, cancel_event),
         on_child_start=lambda pid, stage: runtime.mark_child_active(workspace, pid, stage),
         on_child_exit=lambda: runtime.clear_child(workspace),
@@ -329,8 +348,7 @@ def run(
                 break
             state.stages_completed.append(name)
             artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
-            # Accumulate cost from the most recent claude_done events
-            # (each stage's runner.run() call already emits claude_done; we can sum from events.jsonl later).
+            # Claude call costs are aggregated from compact finish events when reports or the UI need them.
             state.save(state_path)
             runtime.update_runtime(workspace, active_stage=None)
             emit.emit("stage_end", stage=name, duration_s=round(time.time() - t0, 2))
@@ -371,6 +389,33 @@ def _next_stage_after(idx: int, completed: list[str]) -> str | None:
 def _stage_already_completed(name: str, completed: list[str]) -> bool:
     completed_set = set(completed)
     return name in completed_set or bool(STAGE_ALIASES.get(name, set()) & completed_set)
+
+
+def _model_or_budget_default(configured: str | None, default: str) -> str:
+    configured = (configured or "").strip()
+    return configured or default
+
+
+def _safe_write_cost_forecast(
+    workspace: Path,
+    state: RunState,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+) -> None:
+    try:
+        write_cost_forecast(
+            workspace,
+            state,
+            budget,
+            emit=emit,
+            current_stage=state.current_stage,
+        )
+    except Exception as e:
+        emit.emit(
+            "info",
+            stage="cost_forecast",
+            message=f"cost forecast unavailable: {e}",
+        )
 
 
 def _install_cancel_handlers(cancel_event: threading.Event) -> Callable[[], None]:

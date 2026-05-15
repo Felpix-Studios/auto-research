@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Vertical timeline of engine stages. Replaces the older horizontal
 /// breadcrumb. Loop stages (analysis_loop, manuscript_review_loop) expand to
-/// show per-round `claude_invocation` sub-rows extracted from the event
+/// show per-round Claude call sub-rows extracted from the event
 /// stream.
 struct StageTimelineView: View {
     let status: ThreadStatus
@@ -54,7 +54,7 @@ struct StageTimelineView: View {
     }
 
     /// For a loop stage, materialize the sequence of sub-rounds from
-    /// `claude_invocation` events whose `stage` matches one of the loop's
+    /// Claude start events whose `stage` matches one of the loop's
     /// prefix patterns. Returns an empty list for non-loop stages or before
     /// any rounds have started.
     private func subRounds(for stage: StageInfo) -> [LoopSubRound] {
@@ -62,15 +62,19 @@ struct StageTimelineView: View {
             return []
         }
         var rounds: [LoopSubRound] = []
+        var occurrenceByStage: [String: Int] = [:]
         for event in events {
             guard let name = event.stage else { continue }
-            guard event.type == "claude_invocation" else { continue }
+            guard Self.isClaudeStart(event) else { continue }
             guard let prefix = stage.loopInvocationPrefixes.first(where: {
                 Self.matchesLoopSubRound(name: name, prefix: $0)
             }) else { continue }
+            let occurrence = (occurrenceByStage[name] ?? 0) + 1
+            occurrenceByStage[name] = occurrence
             let duration = Self.durationForInvocation(stageName: name, after: event, in: events)
             rounds.append(
                 LoopSubRound(
+                    id: "\(name)#\(occurrence)",
                     stage: name,
                     label: Self.subRoundLabel(for: name, prefix: prefix),
                     durationSeconds: duration
@@ -94,7 +98,7 @@ struct StageTimelineView: View {
         return false
     }
 
-    /// Match the closest following `claude_done` for the same stage name,
+    /// Match the closest following Claude finish event for the same stage name,
     /// which carries `duration_s`.
     static func durationForInvocation(
         stageName: String,
@@ -105,17 +109,25 @@ struct StageTimelineView: View {
         var idx = events.index(after: invocationIdx)
         while idx < events.endIndex {
             let candidate = events[idx]
-            if candidate.type == "claude_done", candidate.stage == stageName {
+            if isClaudeFinish(candidate), candidate.stage == stageName {
                 return candidate.durationSeconds
             }
-            // Stop searching once we've crossed into another claude_invocation
+            // Stop searching once we've crossed into another Claude start event
             // for the same loop stage — durations belong to the nearest pair.
-            if candidate.type == "claude_invocation", candidate.stage == stageName {
+            if isClaudeStart(candidate), candidate.stage == stageName {
                 return nil
             }
             idx = events.index(after: idx)
         }
         return nil
+    }
+
+    private static func isClaudeStart(_ event: EngineEvent) -> Bool {
+        event.type == "claude_invocation" || event.type == "claude_call_started"
+    }
+
+    private static func isClaudeFinish(_ event: EngineEvent) -> Bool {
+        event.type == "claude_done" || event.type == "claude_call_finished"
     }
 
     static func subRoundLabel(for stageName: String, prefix: String) -> String {
@@ -147,11 +159,10 @@ struct StageTimelineView: View {
 
 /// One sub-round entry under a loop stage.
 struct LoopSubRound: Hashable, Identifiable {
+    let id: String
     let stage: String
     let label: String
     let durationSeconds: Double?
-
-    var id: String { stage }
 }
 
 // MARK: - Row

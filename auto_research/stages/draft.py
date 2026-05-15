@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from auto_research.claude_runner import require_clean_exit
+from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
 from auto_research.user_context import append_context_to_prompt
 
 if TYPE_CHECKING:
@@ -30,7 +31,10 @@ def run(
 ) -> RunState:
     workspace = Path(state.workspace_path)
     track_suffix = _track_suffix(state)
-    prompt = f"/write-paper from spec\n\n{BYPASS_SUFFIX}\n\n{track_suffix}\n\n{budget.rigor_hint}."
+    prompt = (
+        f"/write-paper from spec\n\n{BYPASS_SUFFIX}\n\n{track_suffix}\n\n"
+        f"{budget.rigor_hint}.\n\n{ARTIFACT_FIRST_SUFFIX}"
+    )
     prompt = append_context_to_prompt(prompt, workspace)
     before = _snapshot_manuscripts(workspace)
     result = runner.run(prompt, workspace, emit=emit, stage="draft")
@@ -58,11 +62,30 @@ def _track_suffix(state: RunState) -> str:
             "empirical findings. Any tables or figures must be conceptual or explicitly "
             "identified as literature summaries."
         )
+    if int(state.analysis_rounds_run or 0) == 0:
+        return (
+            "This is an empirical research idea, but the automated analysis did not "
+            "complete successfully. Draft the manuscript as a transparent research "
+            "proposal or paper idea: describe the question, design, intended data, "
+            "and failure diagnostics. Do not invent estimates, completed tables, "
+            "completed figures, p-values, model coefficients, or empirical findings."
+        )
+    review_note = ""
+    critical = int(state.r_review_critical_count or 0)
+    high = int(state.r_review_high_count or 0)
+    if critical > 0 or high > 0:
+        review_note = (
+            f" The latest R review still reports {critical} Critical and {high} High "
+            "issues after the automated repair budget. You may still draft the paper, "
+            "but frame empirical results as exploratory, foreground identification and "
+            "data limitations, and do not claim publication-ready causal evidence."
+        )
     return (
         "This is an empirical paper. Reference only real analysis artifacts that exist "
         "under `output/`; include real table/figure paths from `output/tables/`, "
         "`output/figures/`, `output/diagnostics/`, or `output/analysis/`. Do not invent "
         "estimates or placeholder results."
+        + review_note
     )
 
 

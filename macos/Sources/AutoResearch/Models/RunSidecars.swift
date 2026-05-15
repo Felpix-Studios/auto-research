@@ -1,0 +1,107 @@
+import Foundation
+
+struct CostForecastDisk: Decodable, Equatable {
+    let schemaVersion: Int?
+    let actualCostUSD: Double
+    let projectedRemainingUSDLow: Double
+    let projectedRemainingUSDMid: Double
+    let projectedRemainingUSDHigh: Double
+    let projectedTotalUSDLow: Double
+    let projectedTotalUSDMid: Double
+    let projectedTotalUSDHigh: Double
+    let currentStage: String?
+    let modelMix: [String: Double]
+    let priceSource: String?
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case actualCostUSD = "actual_cost_usd"
+        case projectedRemainingUSDLow = "projected_remaining_usd_low"
+        case projectedRemainingUSDMid = "projected_remaining_usd_mid"
+        case projectedRemainingUSDHigh = "projected_remaining_usd_high"
+        case projectedTotalUSDLow = "projected_total_usd_low"
+        case projectedTotalUSDMid = "projected_total_usd_mid"
+        case projectedTotalUSDHigh = "projected_total_usd_high"
+        case currentStage = "current_stage"
+        case modelMix = "model_mix"
+        case priceSource = "price_source"
+    }
+
+    static func load(from workspaceURL: URL) -> CostForecastDisk? {
+        let url = workspaceURL.appendingPathComponent("control/cost_forecast.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(CostForecastDisk.self, from: data)
+    }
+
+    var valueText: String {
+        "\(Self.money(actualCostUSD)) / ~\(Self.money(projectedTotalUSDMid))"
+    }
+
+    var remainingText: String {
+        "~\(Self.money(projectedRemainingUSDMid)) remaining"
+    }
+
+    var tooltipText: String {
+        let range = "\(Self.money(projectedTotalUSDLow)) - \(Self.money(projectedTotalUSDHigh))"
+        let mix = modelMixCaption.isEmpty ? "Model mix unavailable" : modelMixCaption
+        return "Forecast total range: \(range). \(mix). \(priceSource ?? "Pricing overrideable.")"
+    }
+
+    var modelMixCaption: String {
+        modelMix
+            .sorted { $0.value > $1.value }
+            .map { model, share in "\(Int(round(share * 100)))% \(Self.modelLabel(model))" }
+            .joined(separator: " · ")
+    }
+
+    private static func money(_ value: Double) -> String {
+        String(format: "$%.2f", value)
+    }
+
+    private static func modelLabel(_ model: String) -> String {
+        if model.contains("sonnet-4-6") { return "Sonnet 4.6" }
+        if model.contains("opus-4-7") { return "Opus 4.7" }
+        return model
+    }
+}
+
+struct LiveActivityDisk: Decodable, Equatable {
+    let schemaVersion: Int?
+    let active: Bool?
+    let runID: String?
+    let stage: String?
+    let startedAt: String?
+    let elapsedSeconds: Double?
+    let toolCalls: Int?
+    let lastToolName: String?
+    let lastToolPreview: String?
+    let lastTextExcerpt: String?
+    let attempt: Int?
+    let tracePath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case active
+        case runID = "run_id"
+        case stage
+        case startedAt = "started_at"
+        case elapsedSeconds = "elapsed_s"
+        case toolCalls = "tool_calls"
+        case lastToolName = "last_tool_name"
+        case lastToolPreview = "last_tool_preview"
+        case lastTextExcerpt = "last_text_excerpt"
+        case attempt
+        case tracePath = "trace_path"
+    }
+
+    static func load(from workspaceURL: URL) -> LiveActivityDisk? {
+        let url = workspaceURL.appendingPathComponent("control/live_activity.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(LiveActivityDisk.self, from: data)
+    }
+
+    var startedAtDate: Date? {
+        guard let startedAt else { return nil }
+        return ISO8601DateFormatter.autoResearch.date(fromAutoResearch: startedAt)
+    }
+}

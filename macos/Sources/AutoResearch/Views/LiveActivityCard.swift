@@ -3,17 +3,18 @@ import SwiftUI
 
 /// A live progress card for an in-flight `claude -p` subprocess.
 ///
-/// Shown only while a stage is running AND the most recent `claude_invocation`
-/// for that stage has not yet been followed by a matching `claude_done`.
+/// Shown from control/live_activity.json for new runs, with an event-scan
+/// fallback for old logs that persisted mid-call events.
 /// Renders nothing (EmptyView) when no claude call is currently in flight.
 struct LiveActivityCard: View {
     let events: [EngineEvent]
+    let liveActivity: LiveActivityDisk?
     let currentStage: String?
     let status: ThreadStatus
     let workspaceURL: URL
 
     var body: some View {
-        if let activity = activeActivity {
+        if let activity = sidecarActivity ?? activeActivity {
             content(activity)
         } else {
             EmptyView()
@@ -43,20 +44,41 @@ struct LiveActivityCard: View {
         case subagent
     }
 
-    /// Walk events in reverse to find the most recent `claude_invocation`. If a
-    /// matching `claude_done` (same stage) comes after it, the call is finished.
+    private var sidecarActivity: ActiveActivity? {
+        guard status == .running || status == .starting else { return nil }
+        guard let liveActivity, liveActivity.active != false else { return nil }
+        guard let stage = liveActivity.stage ?? currentStage else { return nil }
+        let hasTool = !(liveActivity.lastToolName ?? "").isEmpty
+        return ActiveActivity(
+            stage: stage,
+            invocationDate: liveActivity.startedAtDate,
+            promptPreview: nil,
+            tracePath: liveActivity.tracePath,
+            lastText: liveActivity.lastTextExcerpt,
+            lastToolName: liveActivity.lastToolName,
+            lastToolInput: liveActivity.lastToolPreview,
+            lastSubagentLabel: nil,
+            lastSubagentPreview: nil,
+            lastMidCallKind: hasTool ? .tool : .none,
+            toolCalls: liveActivity.toolCalls ?? 0,
+            retryAttempt: liveActivity.attempt
+        )
+    }
+
+    /// Walk events in reverse to find the most recent Claude start event. If a
+    /// matching finish event (same stage) comes after it, the call is finished.
     /// Otherwise scan forward to aggregate the latest text/tool/subagent/progress.
     private var activeActivity: ActiveActivity? {
         guard status == .running || status == .starting else { return nil }
         guard !events.isEmpty else { return nil }
 
-        // Locate the latest claude_invocation matching the current stage (or the
+        // Locate the latest Claude start matching the current stage (or the
         // latest overall, as a fallback).
         var invocationIndex: Int? = nil
         if let stage = currentStage {
             for i in stride(from: events.count - 1, through: 0, by: -1) {
                 let e = events[i]
-                if e.type == "claude_invocation" && e.stage == stage {
+                if Self.isClaudeStart(e) && e.stage == stage {
                     invocationIndex = i
                     break
                 }
@@ -64,7 +86,7 @@ struct LiveActivityCard: View {
         }
         if invocationIndex == nil {
             for i in stride(from: events.count - 1, through: 0, by: -1) {
-                if events[i].type == "claude_invocation" {
+                if Self.isClaudeStart(events[i]) {
                     invocationIndex = i
                     break
                 }
@@ -74,11 +96,11 @@ struct LiveActivityCard: View {
         let invocation = events[invIdx]
         guard let stage = invocation.stage else { return nil }
 
-        // Confirm no matching claude_done has arrived since.
+        // Confirm no matching Claude finish has arrived since.
         if invIdx + 1 < events.count {
             for j in (invIdx + 1)..<events.count {
                 let e = events[j]
-                if e.type == "claude_done" && (e.stage == stage || e.stage == nil) {
+                if Self.isClaudeFinish(e) && (e.stage == stage || e.stage == nil) {
                     return nil
                 }
             }
@@ -146,6 +168,14 @@ struct LiveActivityCard: View {
             toolCalls: toolCalls,
             retryAttempt: retryAttempt
         )
+    }
+
+    private static func isClaudeStart(_ event: EngineEvent) -> Bool {
+        event.type == "claude_invocation" || event.type == "claude_call_started"
+    }
+
+    private static func isClaudeFinish(_ event: EngineEvent) -> Bool {
+        event.type == "claude_done" || event.type == "claude_call_finished"
     }
 
     // MARK: - Content

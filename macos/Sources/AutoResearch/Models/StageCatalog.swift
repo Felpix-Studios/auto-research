@@ -15,10 +15,9 @@ struct StageInfo: Hashable, Identifiable {
     /// Legacy names that should match this stage.
     let aliases: Set<String>
     /// True for analysis_loop and manuscript_review_loop — stages that run
-    /// multiple bounded sub-rounds and emit per-round `claude_invocation`
-    /// events.
+    /// multiple bounded sub-rounds and emit per-round Claude call events.
     let isLoop: Bool
-    /// Prefixes for sub-round `claude_invocation` stage names. Sub-rounds match
+    /// Prefixes for sub-round Claude call stage names. Sub-rounds match
     /// `^<prefix>(_r\d+|_backtrack.*)?$`. Empty for non-loop stages.
     let loopInvocationPrefixes: [String]
 

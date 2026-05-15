@@ -72,7 +72,7 @@ struct EventListView: View {
             Spacer()
 
             if !events.isEmpty {
-                Text("\(events.count) events")
+                Text("\(filteredEvents.count) shown · \(events.count) loaded")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -102,14 +102,17 @@ struct EventListView: View {
         }
     }
 
-    /// Mid-call progress events (claude_text, claude_tool_call, claude_tool_result,
-    /// claude_subagent, claude_progress) are hidden in Compact mode — they're shown
-    /// in the LiveActivityCard during the run, and surfaced again in Detailed/Raw views.
+    /// New logs keep only compact events in events.jsonl. Old logs may still contain
+    /// thousands of mid-call rows, so all modes filter those out unless linked from a
+    /// finished Claude call's trace artifacts.
     private var filteredEvents: [EngineEvent] {
-        guard detailLevel == .compact else { return events }
-        return events.filter { event in
-            if case .midCall = EventDisplayKind.classify(event) { return false }
-            return true
+        switch detailLevel {
+        case .compact:
+            return events.filter(\.isCompactVisible)
+        case .detailed:
+            return events.filter(\.isDetailedVisible)
+        case .raw:
+            return events.filter { !$0.isMidCallNoise }
         }
     }
 

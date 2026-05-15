@@ -13,6 +13,8 @@ import pytest
 
 import auto_research.orchestrator as orchestrator_module
 from auto_research import runtime
+from auto_research.budget import OPUS_47, SONNET_46
+from auto_research.budget import get as get_budget
 from auto_research.control import request_cancel, request_pause
 from auto_research.orchestrator import run as orchestrator_run
 from auto_research.reporters import final_report
@@ -45,6 +47,14 @@ def _prime_workspace_post_ingest(ws: Path) -> None:
         "\n**Key findings.** Fake findings.\n"
         "\n**Identified gaps.** Fake gap.\n"
     )
+
+
+def test_orchestrator_budget_model_defaults_allow_explicit_overrides():
+    budget = get_budget("caffeinated-post-doc")
+
+    assert orchestrator_module._model_or_budget_default(None, budget.ingest_model) == SONNET_46
+    assert orchestrator_module._model_or_budget_default("", budget.plugin_model) == OPUS_47
+    assert orchestrator_module._model_or_budget_default("custom-model", budget.plugin_model) == "custom-model"
 
 
 def test_full_orchestrator_skipping_ingest(tmp_path: Path, fake_claude_bin: Path):
@@ -80,6 +90,13 @@ def test_full_orchestrator_skipping_ingest(tmp_path: Path, fake_claude_bin: Path
     assert "engine_start" in types
     assert "engine_done" in types
     assert "stage_start" in types
+    assert "claude_call_started" in types
+    assert "claude_call_finished" in types
+    assert "cost_forecast" in types
+    assert "claude_tool_call" not in types
+    assert "claude_tool_result" not in types
+    assert "claude_text" not in types
+    assert (ws / "control" / "cost_forecast.json").exists()
     stage_starts = [json.loads(e)["stage"] for e in events if json.loads(e)["type"] == "stage_start"]
     assert stage_starts[:5] == [
         "topic_seed",
@@ -169,6 +186,28 @@ def test_review_r_critical_high_triggers_bounded_analysis_fix_loop(
     assert final.r_review_critical_count == 0
 
 
+def test_unresolved_r_review_issues_do_not_abort_paper_generation(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_CLAUDE_R_REVIEW", "critical")
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    _prime_workspace_post_ingest(ws)
+    state = RunState(workspace_path=str(ws), budget_mode="fast-and-dirty", stages_completed=["ingest"])
+    state.save(ws / "state.json")
+
+    rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
+
+    final = RunState.load(ws / "state.json")
+    assert rc == 0
+    assert final.status == ThreadStatus.DONE.value
+    assert "draft" in final.stages_completed
+    assert final.manuscript_path is not None
+    assert (final.r_review_critical_count or 0) > 0
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    assert any(e["type"] == "analysis_review_unresolved" for e in events)
+
+
 def test_proofread_runs_before_first_review_paper(tmp_path: Path, fake_claude_bin: Path):
     ws = tmp_path / "ws"
     create_workspace(ws, field="econ", author="A", project_name="P")
@@ -180,7 +219,7 @@ def test_proofread_runs_before_first_review_paper(tmp_path: Path, fake_claude_bi
 
     assert rc == 0
     events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
-    stages = [e["stage"] for e in events if e["type"] == "claude_invocation"]
+    stages = [e["stage"] for e in events if e["type"] == "claude_call_started"]
     assert stages.index("proofread_initial") < stages.index("review_paper_r1")
 
 
@@ -200,7 +239,7 @@ def test_review_requiring_new_data_backtracks_when_budget_allows(
     assert rc == 0
     assert final.data_backtracks_run == 1
     events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
-    invocations = [e["stage"] for e in events if e["type"] == "claude_invocation"]
+    invocations = [e["stage"] for e in events if e["type"] == "claude_call_started"]
     assert "data_finder_backtrack" in invocations
 
 

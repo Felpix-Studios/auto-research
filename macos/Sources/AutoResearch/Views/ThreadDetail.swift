@@ -29,6 +29,7 @@ struct ThreadDetail: View {
 
             LiveActivityCard(
                 events: thread.events,
+                liveActivity: thread.liveActivity,
                 currentStage: thread.currentStage,
                 status: thread.status,
                 workspaceURL: thread.workspaceURL
@@ -76,6 +77,12 @@ struct ThreadDetail: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+
+            if let caption = thread.costForecast?.modelMixCaption, !caption.isEmpty {
+                Text("Model mix: \(caption)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(14)
         .background(
@@ -93,8 +100,10 @@ struct ThreadDetail: View {
             MetricTile(
                 icon: "dollarsign.circle",
                 label: "Cost",
-                value: String(format: "$%.4f", thread.costUSD),
-                monospacedValue: true
+                value: costValue,
+                subtitle: thread.costForecast?.remainingText,
+                monospacedValue: true,
+                helpText: thread.costForecast?.tooltipText
             )
             MetricTile(
                 icon: "arrow.down.circle",
@@ -129,6 +138,13 @@ struct ThreadDetail: View {
                 monospacedValue: true
             )
         }
+    }
+
+    private var costValue: String {
+        if let forecast = thread.costForecast {
+            return forecast.valueText
+        }
+        return String(format: "$%.4f", thread.costUSD)
     }
 
     private var qualityEmphasis: MetricTileEmphasis {

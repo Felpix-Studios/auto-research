@@ -67,6 +67,10 @@ def _emitter(ws: Path) -> EventEmitter:
     return EventEmitter(ws / "events.jsonl", stream=io.StringIO())
 
 
+def _events(ws: Path) -> list[dict]:
+    return [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+
+
 def test_data_analysis_verification_fails_without_artifacts(
     tmp_path: Path, fake_claude_bin: Path, monkeypatch
 ):
@@ -76,8 +80,11 @@ def test_data_analysis_verification_fails_without_artifacts(
     state = _state_for_workspace(ws)
     runner = ClaudeRunner(claude_bin=str(fake_claude_bin), min_interval_s=0)
 
-    with pytest.raises(RuntimeError, match=r"no R scripts|no files under output"):
-        analysis.run(state, runner, get_budget("fast-and-dirty"), _emitter(ws))
+    result = analysis.run(state, runner, get_budget("fast-and-dirty"), _emitter(ws))
+
+    assert result.analysis_rounds_run == 0
+    unresolved = next(e for e in _events(ws) if e["type"] == "analysis_unresolved")
+    assert "no R scripts" in unresolved["last_error"]
 
 
 def test_host_rscript_runs_when_analysis_writes_scripts_only(
@@ -99,10 +106,10 @@ def test_host_rscript_runs_when_analysis_writes_scripts_only(
     assert (ws / "output" / "analysis" / "model_host.rds").exists()
     assert (ws / "output" / "diagnostics" / "analysis_exec.log").exists()
 
-    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    events = _events(ws)
     assert any(e["type"] == "analysis_exec_start" for e in events)
-    assert any(e["type"] == "analysis_exec_stdout" for e in events)
-    assert any(e["type"] == "analysis_exec_stderr" for e in events)
+    assert not any(e["type"] == "analysis_exec_stdout" for e in events)
+    assert not any(e["type"] == "analysis_exec_stderr" for e in events)
     done = next(e for e in events if e["type"] == "analysis_exec_done")
     assert done["exit_code"] == 0
 
@@ -122,8 +129,26 @@ def test_run_status_stub_does_not_satisfy_artifact_gate(
     assert result.analysis_rounds_run == 1
     assert (ws / "output" / "diagnostics" / "run_status.txt").exists()
     assert (ws / "output" / "tables" / "table_host.tex").exists()
-    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    events = _events(ws)
     assert any(e["type"] == "analysis_exec_start" for e in events)
+
+
+def test_unresolved_r_review_issues_proceed_with_caveats(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_CLAUDE_R_REVIEW", "critical")
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    state = _state_for_workspace(ws)
+    runner = ClaudeRunner(claude_bin=str(fake_claude_bin), min_interval_s=0)
+
+    result = analysis.run(state, runner, get_budget("fast-and-dirty"), _emitter(ws))
+
+    assert result.analysis_rounds_run == 2
+    assert len(result.r_review_report_paths) == 2
+    assert (result.r_review_critical_count or 0) > 0
+    events = _events(ws)
+    assert any(e["type"] == "analysis_review_unresolved" for e in events)
 
 
 def test_host_rscript_missing_reports_clear_error(
@@ -136,8 +161,11 @@ def test_host_rscript_missing_reports_clear_error(
     state = _state_for_workspace(ws)
     runner = ClaudeRunner(claude_bin=str(fake_claude_bin), min_interval_s=0)
 
-    with pytest.raises(RuntimeError, match="Rscript not found"):
-        analysis.run(state, runner, get_budget("fast-and-dirty"), _emitter(ws))
+    result = analysis.run(state, runner, get_budget("fast-and-dirty"), _emitter(ws))
+
+    assert result.analysis_rounds_run == 0
+    unresolved = next(e for e in _events(ws) if e["type"] == "analysis_unresolved")
+    assert "Rscript not found" in unresolved["last_error"]
 
 
 def test_host_rscript_nonzero_exit_writes_log(
@@ -151,12 +179,15 @@ def test_host_rscript_nonzero_exit_writes_log(
     state = _state_for_workspace(ws)
     runner = ClaudeRunner(claude_bin=str(fake_claude_bin), min_interval_s=0)
 
-    with pytest.raises(RuntimeError, match="analysis execution exited 7"):
-        analysis.run(state, runner, get_budget("fast-and-dirty"), _emitter(ws))
+    result = analysis.run(state, runner, get_budget("fast-and-dirty"), _emitter(ws))
+
+    assert result.analysis_rounds_run == 0
 
     log = ws / "output" / "diagnostics" / "analysis_exec.log"
     assert log.exists()
     assert "fake rscript failure" in log.read_text()
+    unresolved = next(e for e in _events(ws) if e["type"] == "analysis_unresolved")
+    assert "analysis execution exited 7" in unresolved["last_error"]
 
 
 def test_host_rscript_log_alone_does_not_satisfy_artifact_gate(
@@ -170,10 +201,12 @@ def test_host_rscript_log_alone_does_not_satisfy_artifact_gate(
     state = _state_for_workspace(ws)
     runner = ClaudeRunner(claude_bin=str(fake_claude_bin), min_interval_s=0)
 
-    with pytest.raises(RuntimeError, match="data-analysis produced no files under output"):
-        analysis.run(state, runner, get_budget("fast-and-dirty"), _emitter(ws))
+    result = analysis.run(state, runner, get_budget("fast-and-dirty"), _emitter(ws))
 
+    assert result.analysis_rounds_run == 0
     assert (ws / "output" / "diagnostics" / "analysis_exec.log").exists()
+    unresolved = next(e for e in _events(ws) if e["type"] == "analysis_unresolved")
+    assert "data-analysis produced no files under output" in unresolved["last_error"]
 
 
 def test_select_run_script_prefers_99_run_all(tmp_path: Path):

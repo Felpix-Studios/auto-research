@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -15,6 +17,7 @@ if TYPE_CHECKING:
 
 MAX_TEXT_CHARS = 18_000
 MAX_BATCH_TEXT_CHARS = 50_000
+SUMMARY_CACHE_VERSION = "paper-summary-v1"
 
 
 @dataclass
@@ -160,6 +163,12 @@ def summarize_paper(
     rigor_hint: str,
     emit: EventEmitter | None = None,
 ) -> PaperSummary:
+    model = _runner_ingest_model(runner)
+    cached = _read_cached_summary(workspace, pdf_path, model)
+    if cached is not None:
+        if emit is not None:
+            emit.emit("info", stage=f"ingest:{pdf_path.name}", message=f"reused cached summary for {pdf_path.name}")
+        return cached
     try:
         text = extract_text(pdf_path)
     except Exception as e:
@@ -180,7 +189,9 @@ def summarize_paper(
     except Exception as e:
         return PaperSummary(filename=pdf_path.name, error=f"could not parse JSON: {e}")
 
-    return _summary_from_data(pdf_path.name, data)
+    summary = _summary_from_data(pdf_path.name, data)
+    _write_cached_summary(workspace, pdf_path, model, summary)
+    return summary
 
 
 def _text_batches(extracted: list[tuple[Path, str]]) -> list[list[tuple[Path, str]]]:
@@ -218,8 +229,15 @@ def summarize_papers(
 ) -> list[PaperSummary]:
     summaries_by_path: dict[Path, PaperSummary] = {}
     extracted: list[tuple[Path, str]] = []
+    model = _runner_ingest_model(runner)
 
     for pdf_path in pdf_paths:
+        cached = _read_cached_summary(workspace, pdf_path, model)
+        if cached is not None:
+            summaries_by_path[pdf_path] = cached
+            if emit is not None:
+                emit.emit("info", stage="ingest", message=f"reused cached summary for {pdf_path.name}")
+            continue
         try:
             extracted.append((pdf_path, extract_text(pdf_path)))
         except Exception as e:
@@ -231,6 +249,9 @@ def summarize_papers(
         summaries_by_path.update(
             _summarize_batch(batch, idx, total_batches, workspace, runner, rigor_hint, emit)
         )
+        for pdf_path, summary in summaries_by_path.items():
+            if not summary.error:
+                _write_cached_summary(workspace, pdf_path, model, summary)
 
     return [
         summaries_by_path.get(pdf_path)
@@ -307,6 +328,58 @@ def _summarize_batch(
         else:
             out[pdf_path] = _summary_from_data(pdf_path.name, paper_data)
     return out
+
+
+def _runner_ingest_model(runner: ClaudeRunner) -> str:
+    return str(getattr(runner, "ingest_model", None) or getattr(runner, "plugin_model", None) or "default")
+
+
+def _cache_key(pdf_path: Path, model: str) -> str:
+    h = hashlib.sha256()
+    h.update(pdf_path.read_bytes())
+    h.update(b"\0")
+    h.update(SUMMARY_CACHE_VERSION.encode("utf-8"))
+    h.update(b"\0")
+    h.update(model.encode("utf-8"))
+    return h.hexdigest()
+
+
+def _cache_path(workspace: Path, pdf_path: Path, model: str) -> Path:
+    return workspace / ".auto_research_cache" / "paper_summaries" / f"{_cache_key(pdf_path, model)}.json"
+
+
+def _read_cached_summary(workspace: Path, pdf_path: Path, model: str) -> PaperSummary | None:
+    if not pdf_path.exists():
+        return None
+    path = _cache_path(workspace, pdf_path, model)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except Exception:
+        return None
+    if data.get("schema_version") != 1 or data.get("filename") != pdf_path.name:
+        return None
+    return PaperSummary(
+        filename=str(data.get("filename", pdf_path.name)),
+        title=str(data.get("title", "")),
+        authors=_coerce_authors(data.get("authors", [])),
+        year=str(data.get("year", "")),
+        abstract=str(data.get("abstract", "")),
+        methods=str(data.get("methods", "")),
+        key_findings=str(data.get("key_findings", "")),
+        identified_gaps=str(data.get("identified_gaps", "")),
+        error=str(data.get("error", "")),
+    )
+
+
+def _write_cached_summary(workspace: Path, pdf_path: Path, model: str, summary: PaperSummary) -> None:
+    if summary.error or not pdf_path.exists():
+        return
+    path = _cache_path(workspace, pdf_path, model)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"schema_version": 1, "model": model, **asdict(summary)}
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True))
 
 
 def write_summaries(workspace: Path, summaries: list[PaperSummary]) -> Path:

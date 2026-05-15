@@ -7,6 +7,7 @@ import pytest
 
 import auto_research.claude_runner as claude_runner_module
 from auto_research import runtime
+from auto_research.claude_profiles import plugin_skill
 from auto_research.claude_runner import ClaudeRunner
 from auto_research.events import EventEmitter
 from auto_research.runtime import RunCancelled
@@ -42,6 +43,13 @@ def test_build_cmd_always_skips_claude_permissions(tmp_path: Path, profile: str 
     cmd, _ = runner._build_cmd(tmp_path, profile=profile)
 
     assert "--dangerously-skip-permissions" in cmd
+
+
+def test_build_cmd_includes_profile_model(tmp_path: Path):
+    runner = ClaudeRunner(claude_bin="claude")
+    cmd, _ = runner._build_cmd(tmp_path, profile=plugin_skill("claude-opus-4-7"))
+
+    assert cmd[cmd.index("--model") + 1] == "claude-opus-4-7"
 
 
 def test_run_sends_prompt_on_stdin(tmp_path: Path, fake_claude_bin: Path, monkeypatch):
@@ -154,8 +162,8 @@ def test_run_emits_events(tmp_path: Path, fake_claude_bin: Path):
     runner = ClaudeRunner(claude_bin=str(fake_claude_bin))
     runner.run("hello", workspace=tmp_path, emit=emitter, stage="test")
     out = stream.getvalue()
-    assert '"type": "claude_invocation"' in out
-    assert '"type": "claude_done"' in out
+    assert '"type": "claude_call_started"' in out
+    assert '"type": "claude_call_finished"' in out
 
 
 def test_run_writes_trace_files_and_paths(tmp_path: Path, fake_claude_bin: Path):
@@ -166,15 +174,15 @@ def test_run_writes_trace_files_and_paths(tmp_path: Path, fake_claude_bin: Path)
     runner.run("hello trace", workspace=tmp_path, emit=emitter, stage="trace_test")
 
     events = [json.loads(line) for line in stream.getvalue().splitlines()]
-    invocation = next(ev for ev in events if ev["type"] == "claude_invocation")
-    done = next(ev for ev in events if ev["type"] == "claude_done")
-    assert invocation["prompt_path"].endswith("/prompt.md")
-    assert done["trace_path"].startswith("traces/run-1/")
-    assert (tmp_path / invocation["prompt_path"]).read_text() == "hello trace"
-    assert (tmp_path / done["trace_path"] / "stream.jsonl").exists()
-    assert (tmp_path / done["assistant_text_path"]).exists()
-    assert (tmp_path / done["result_text_path"]).exists()
-    assert done["session_id"] == "fake"
+    started = next(ev for ev in events if ev["type"] == "claude_call_started")
+    finished = next(ev for ev in events if ev["type"] == "claude_call_finished")
+    assert started["prompt_path"].endswith("/prompt.md")
+    assert finished["trace_path"].startswith("traces/run-1/")
+    assert (tmp_path / started["prompt_path"]).read_text() == "hello trace"
+    assert (tmp_path / finished["trace_path"] / "stream.jsonl").exists()
+    assert (tmp_path / finished["assistant_text_path"]).exists()
+    assert (tmp_path / finished["result_text_path"]).exists()
+    assert finished["session_id"] == "fake"
 
 
 def test_lit_review_writes_file(tmp_path: Path, fake_claude_bin: Path):
@@ -247,9 +255,8 @@ def test_run_does_not_retry_on_semantic_failure(tmp_path: Path):
     assert not any(ev["type"] == "claude_retry" for ev in events)
 
 
-def test_run_emits_mid_call_events_for_tool_use_and_text(tmp_path: Path):
-    """Stream that contains tool_use, tool_result, and assistant text blocks emits
-    claude_tool_call, claude_tool_result, and claude_text events."""
+def test_run_compacts_mid_call_events_into_live_activity_and_finished_summary(tmp_path: Path):
+    """Tool/text stream detail stays out of durable events and is summarized."""
     fake = tmp_path / "tools-claude"
     fake.write_text(
         "#!/bin/bash\n"
@@ -273,20 +280,18 @@ def test_run_emits_mid_call_events_for_tool_use_and_text(tmp_path: Path):
 
     events = [json.loads(line) for line in stream.getvalue().splitlines()]
     types = [ev["type"] for ev in events]
-    assert "claude_text" in types
-    assert "claude_tool_call" in types
-    assert "claude_tool_result" in types
+    assert "claude_text" not in types
+    assert "claude_tool_call" not in types
+    assert "claude_tool_result" not in types
 
-    tool_call = next(ev for ev in events if ev["type"] == "claude_tool_call")
-    assert tool_call["tool_name"] == "Read"
-    assert "/tmp/example.md" in (tool_call.get("input_preview") or "")
-
-    tool_result = next(ev for ev in events if ev["type"] == "claude_tool_result")
-    assert tool_result["ok"] is True
-    assert tool_result["tool_name"] == "Read"  # correlated via tool_use_id
-
-    text_event = next(ev for ev in events if ev["type"] == "claude_text")
-    assert "Looking up files" in (text_event.get("excerpt") or "")
+    finished = next(ev for ev in events if ev["type"] == "claude_call_finished")
+    assert finished["tool_calls"] == 1
+    assert finished["text_events"] == 1
+    live = json.loads((tmp_path / "control" / "live_activity.json").read_text())
+    assert live["active"] is False
+    assert live["tool_calls"] == 1
+    assert live["last_tool_name"] == "Read"
+    assert "Looking up files" in live["last_text_excerpt"]
 
 
 def test_run_emits_subagent_event_for_task_tool(tmp_path: Path):
@@ -308,13 +313,14 @@ def test_run_emits_subagent_event_for_task_tool(tmp_path: Path):
     runner.run("hello", workspace=tmp_path, emit=emitter, stage="sub_test", max_retries=0)
 
     events = [json.loads(line) for line in stream.getvalue().splitlines()]
-    subagents = [ev for ev in events if ev["type"] == "claude_subagent"]
-    assert len(subagents) == 1
-    assert subagents[0]["subagent_label"] == "explorer"
-    assert "LLM bias" in (subagents[0].get("prompt_preview") or "")
-    # Should NOT also emit a generic tool_call for Task
-    tool_calls = [ev for ev in events if ev["type"] == "claude_tool_call"]
-    assert not any(ev.get("tool_name") == "Task" for ev in tool_calls)
+    assert not any(ev["type"] == "claude_subagent" for ev in events)
+    assert not any(ev["type"] == "claude_tool_call" for ev in events)
+    finished = next(ev for ev in events if ev["type"] == "claude_call_finished")
+    assert finished["tool_calls"] == 1
+    assert finished["subagents"] == 1
+    live = json.loads((tmp_path / "control" / "live_activity.json").read_text())
+    assert live["last_tool_name"] == "explorer"
+    assert "LLM bias" in (live.get("last_tool_preview") or "")
 
 
 def test_run_throttles_claude_text_events(tmp_path: Path, monkeypatch):
@@ -339,8 +345,9 @@ def test_run_throttles_claude_text_events(tmp_path: Path, monkeypatch):
 
     events = [json.loads(line) for line in stream.getvalue().splitlines()]
     text_events = [ev for ev in events if ev["type"] == "claude_text"]
-    # 5 chunks fired within microseconds; throttle (10s default) should collapse to 1.
-    assert len(text_events) == 1
+    assert len(text_events) == 0
+    finished = next(ev for ev in events if ev["type"] == "claude_call_finished")
+    assert finished["text_events"] == 5
 
 
 def test_run_retries_idle_timeout_once_then_succeeds(tmp_path: Path):
@@ -387,7 +394,7 @@ def test_run_retries_idle_timeout_once_then_succeeds(tmp_path: Path):
     assert len(retries) == 1
     assert retries[0]["transient_class"] == "idle_timeout"
     # Each attempt got its own trace dir
-    dones = [ev for ev in events if ev["type"] == "claude_done"]
-    assert len(dones) == 2
-    assert dones[0]["trace_path"] != dones[1]["trace_path"]
-    assert "_retry1" in dones[1]["trace_path"]
+    finished = [ev for ev in events if ev["type"] == "claude_call_finished"]
+    assert len(finished) == 2
+    assert finished[0]["trace_path"] != finished[1]["trace_path"]
+    assert "_retry1" in finished[1]["trace_path"]

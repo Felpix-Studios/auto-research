@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
 from auto_research.user_context import append_context_to_prompt
 
 if TYPE_CHECKING:
@@ -32,7 +33,10 @@ def proofread_revise(
     report = _run_proofread(state, runner, emit, workspace, stage="proofread_initial")
     if report is not None:
         prompt = append_context_to_prompt(
-            f"/revise-paper {report.relative_to(workspace)}\n\n{REVISE_PROOFREAD_SUFFIX}",
+            (
+                f"/revise-paper {report.relative_to(workspace)}\n\n"
+                f"{REVISE_PROOFREAD_SUFFIX}\n\n{ARTIFACT_FIRST_SUFFIX}"
+            ),
             workspace,
         )
         result = runner.run(prompt, workspace, emit=emit, stage="revise_proofread")
@@ -82,7 +86,10 @@ def _run_proofread(
     if not paper_rel:
         return None
     before = _snapshot_proofread(workspace)
-    pr_prompt = append_context_to_prompt(f"/proofread {paper_rel}", workspace)
+    pr_prompt = append_context_to_prompt(
+        f"/proofread {paper_rel}\n\n{ARTIFACT_FIRST_SUFFIX}",
+        workspace,
+    )
     pr = runner.run(pr_prompt, workspace, emit=emit, stage=stage)
     if pr.exit_code != 0:
         emit.emit("info", stage=stage, message=f"proofread exited {pr.exit_code}; continuing")

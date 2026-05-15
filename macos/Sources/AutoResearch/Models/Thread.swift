@@ -32,6 +32,10 @@ final class ResearchThread: ObservableObject, Identifiable {
     @Published var userContextRevision: Int = 0
     @Published var lastSuggestedAction: String? = nil
     @Published var lastErrorClass: String? = nil
+    @Published var costForecast: CostForecastDisk? = nil
+    @Published var liveActivity: LiveActivityDisk? = nil
+    @Published var rawEventCount: Int = 0
+    @Published var compactEventCount: Int = 0
 
     private var engineProcess: EngineProcess? = nil
     private var eventsByteOffset: UInt64 = 0
@@ -56,6 +60,8 @@ final class ResearchThread: ObservableObject, Identifiable {
         let runtime = RuntimeRecord.load(from: workspaceURL)
         apply(diskState: diskState, runtime: runtime)
         tailEventsFromDisk()
+        readSidecarsFromDisk()
+        refreshEventCounts()
         applyEventAggregatesWhenStateTotalsAreMissing(diskState)
     }
 
@@ -125,10 +131,24 @@ final class ResearchThread: ObservableObject, Identifiable {
         }
     }
 
+    private func readSidecarsFromDisk() {
+        costForecast = CostForecastDisk.load(from: workspaceURL)
+        let live = LiveActivityDisk.load(from: workspaceURL)
+        liveActivity = live?.active == false ? nil : live
+    }
+
+    private func refreshEventCounts() {
+        let url = workspaceURL.appendingPathComponent("events.jsonl")
+        rawEventCount = countLines(url)
+        compactEventCount = events.filter(\.isCompactVisible).count
+    }
+
     private func applyEventAggregatesWhenStateTotalsAreMissing(_ diskState: ThreadDiskState?) {
         guard !events.isEmpty else { return }
         let totals = events.reduce((cost: 0.0, tokensIn: 0, tokensOut: 0)) { partial, event in
-            guard event.type == "claude_done" else { return partial }
+            guard event.type == "claude_done" || event.type == "claude_call_finished" else {
+                return partial
+            }
             return (
                 partial.cost + (event.costUSD ?? 0),
                 partial.tokensIn + (event.tokensIn ?? 0),
@@ -153,6 +173,11 @@ final class ResearchThread: ObservableObject, Identifiable {
             return nil
         }
         return size.uint64Value
+    }
+
+    private func countLines(_ url: URL) -> Int {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return 0 }
+        return data.reduce(0) { count, byte in count + (byte == 10 ? 1 : 0) }
     }
 
     // MARK: - Engine control
@@ -318,10 +343,12 @@ final class ResearchThread: ObservableObject, Identifiable {
             if let s = event.stage, !stagesCompleted.contains(s) {
                 stagesCompleted.append(s)
             }
-        case "claude_done":
+        case "claude_done", "claude_call_finished":
             if let c = event.costUSD { costUSD += c }
             if let i = event.tokensIn { tokensIn += i }
             if let o = event.tokensOut { tokensOut += o }
+        case "cost_forecast":
+            readSidecarsFromDisk()
         case "qa_iteration":
             if let r = event.round { qaRoundsRun = r }
             if let s = event.score { qualityGateScore = s }

@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 
 EXCLUDED_NAMES = {"state.json", "events.jsonl"}
-EXCLUDED_DIRS = {".claude", "control", "traces"}
+EXCLUDED_DIRS = {".auto_research_cache", ".claude", "control", "traces"}
 
 
 @dataclass(frozen=True)

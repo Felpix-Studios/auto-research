@@ -7,7 +7,9 @@ import Foundation
 let _modelTests: Void = {
     do {
         try runtimeRecordDecodeAndEffectiveStatus()
+        try sidecarDecodeModels()
         try threadStableIDAndEventAggregation()
+        try threadReadsForecastLiveActivityAndCounts()
         try threadMapsStaleActiveStateToInterrupted()
         eventDisplayClassification()
         eventLocalTimeFormatting()
@@ -58,6 +60,49 @@ private func runtimeRecordDecodeAndEffectiveStatus() throws {
     )
 }
 
+private func sidecarDecodeModels() throws {
+    let forecastJSON = """
+    {
+      "schema_version": 1,
+      "actual_cost_usd": 12.34,
+      "projected_remaining_usd_low": 4.2,
+      "projected_remaining_usd_mid": 8.1,
+      "projected_remaining_usd_high": 15.9,
+      "projected_total_usd_low": 16.54,
+      "projected_total_usd_mid": 20.44,
+      "projected_total_usd_high": 28.24,
+      "current_stage": "analysis_loop",
+      "model_mix": {"claude-sonnet-4-6": 0.31, "claude-opus-4-7": 0.69},
+      "price_source": "Anthropic pricing docs; overrideable"
+    }
+    """.data(using: .utf8)!
+    let forecast = try JSONDecoder().decode(CostForecastDisk.self, from: forecastJSON)
+    check(forecast.valueText == "$12.34 / ~$20.44", "forecast value text")
+    check(forecast.remainingText == "~$8.10 remaining", "forecast remaining text")
+    check(forecast.modelMixCaption.contains("Opus 4.7"), "forecast model mix labels opus")
+
+    let activityJSON = """
+    {
+      "schema_version": 1,
+      "active": true,
+      "run_id": "run-1",
+      "stage": "lit_review",
+      "started_at": "2026-01-01T00:00:00+00:00",
+      "elapsed_s": 7.5,
+      "tool_calls": 4,
+      "last_tool_name": "WebSearch",
+      "last_tool_preview": "query=test",
+      "last_text_excerpt": "Reviewing citation chain",
+      "attempt": 1,
+      "trace_path": "traces/run-1/0001_lit_review"
+    }
+    """.data(using: .utf8)!
+    let activity = try JSONDecoder().decode(LiveActivityDisk.self, from: activityJSON)
+    check(activity.stage == "lit_review", "live activity stage decoded")
+    check(activity.toolCalls == 4, "live activity tool count decoded")
+    check(activity.startedAtDate != nil, "live activity start date decoded")
+}
+
 private func threadStableIDAndEventAggregation() throws {
     let workspace = try makeWorkspace()
     try writeState(
@@ -87,6 +132,43 @@ private func threadStableIDAndEventAggregation() throws {
         check(abs(thread.costUSD - 2.0) < 0.0001, "thread aggregates event costs")
         check(thread.tokensIn == 15, "thread aggregates input tokens")
         check(thread.tokensOut == 27, "thread aggregates output tokens")
+    }
+}
+
+private func threadReadsForecastLiveActivityAndCounts() throws {
+    let workspace = try makeWorkspace()
+    try writeState(
+        workspace,
+        """
+        {
+          "workspace_path": "\(workspace.path)",
+          "budget_mode": "fast-and-dirty",
+          "status": "running",
+          "current_stage": "lit_review",
+          "stages_completed": []
+        }
+        """
+    )
+    try """
+    {"type":"stage_start","ts":"2026-01-01T00:00:00+00:00","stage":"lit_review"}
+    {"type":"claude_tool_call","ts":"2026-01-01T00:00:01+00:00","stage":"lit_review","tool_name":"Read"}
+    {"type":"cost_forecast","ts":"2026-01-01T00:00:02+00:00","actual_cost_usd":1.0,"projected_total_usd_mid":2.0,"projected_remaining_usd_mid":1.0}
+    """.write(to: workspace.appendingPathComponent("events.jsonl"), atomically: true, encoding: .utf8)
+    let control = workspace.appendingPathComponent("control", isDirectory: true)
+    try FileManager.default.createDirectory(at: control, withIntermediateDirectories: true)
+    try """
+    {"schema_version":1,"actual_cost_usd":1.0,"projected_remaining_usd_low":0.5,"projected_remaining_usd_mid":1.0,"projected_remaining_usd_high":2.0,"projected_total_usd_low":1.5,"projected_total_usd_mid":2.0,"projected_total_usd_high":3.0,"current_stage":"lit_review","model_mix":{"claude-sonnet-4-6":1.0},"price_source":"test"}
+    """.write(to: control.appendingPathComponent("cost_forecast.json"), atomically: true, encoding: .utf8)
+    try """
+    {"schema_version":1,"active":true,"run_id":"run-1","stage":"lit_review","started_at":"2026-01-01T00:00:00+00:00","elapsed_s":5,"tool_calls":1,"last_tool_name":"Read","last_tool_preview":"file_path=x","last_text_excerpt":"Reading","attempt":null,"trace_path":"traces/run-1/0001_lit_review"}
+    """.write(to: control.appendingPathComponent("live_activity.json"), atomically: true, encoding: .utf8)
+
+    MainActor.assumeIsolated {
+        let thread = ResearchThread(workspaceURL: workspace)
+        check(thread.rawEventCount == 3, "thread raw event count")
+        check(thread.compactEventCount == 2, "thread compact event count filters mid-call")
+        check(thread.costForecast?.projectedTotalUSDMid == 2.0, "thread loads cost forecast")
+        check(thread.liveActivity?.lastToolName == "Read", "thread loads live activity")
     }
 }
 
@@ -308,6 +390,20 @@ private func engineEventOneLineSummaryForMidCallEvents() {
     // EventDisplayKind classifies mid-call events distinctly
     check(EventDisplayKind.classify(toolCall) == .midCall, "tool_call classified as midCall")
     check(EventDisplayKind.classify(progress) == .midCall, "progress classified as midCall")
+    check(!toolCall.isCompactVisible, "tool_call hidden in compact filter")
+    check(!toolCall.isDetailedVisible, "tool_call hidden in detailed filter")
+    let finished = EngineEvent(
+        type: "claude_call_finished",
+        ts: "2026-01-01T00:00:00+00:00",
+        data: [
+            "stage": AnyCodable("lit_review"),
+            "duration_s": AnyCodable(3.0),
+            "cost_usd": AnyCodable(1.5),
+            "tool_calls": AnyCodable(2),
+        ]
+    )
+    check(finished.isDetailedVisible, "finished claude call visible in detailed filter")
+    check(!finished.isCompactVisible, "finished claude call hidden in compact filter")
 }
 
 private func threadStatusFailedIsResumeable() {

@@ -11,11 +11,11 @@ struct EngineEvent: Identifiable, Hashable {
     static func == (lhs: EngineEvent, rhs: EngineEvent) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 
-    /// Stage label, if any (e.g. "lit_review" on stage_start / stage_end / claude_invocation).
+    /// Stage label, if any (e.g. "lit_review" on stage_start / stage_end / claude call events).
     var stage: String? { data["stage"]?.asString }
     var message: String? { data["message"]?.asString }
     var status: String? { data["status"]?.asString }
-    var costUSD: Double? { data["cost_usd"]?.asDouble }
+    var costUSD: Double? { data["cost_usd"]?.asDouble ?? data["actual_cost_usd"]?.asDouble }
     var tokensIn: Int? { data["tokens_in"]?.asInt }
     var tokensOut: Int? { data["tokens_out"]?.asInt }
     var durationSeconds: Double? { data["duration_s"]?.asDouble }
@@ -39,7 +39,12 @@ struct EngineEvent: Identifiable, Hashable {
     var excerpt: String? { data["excerpt"]?.asString }
     var manuscriptPath: String? { data["manuscript_path"]?.asString }
     var promptPreview: String? { data["prompt_preview"]?.asString }
+    var model: String? { data["model"]?.asString }
     var exitCode: Int? { data["exit_code"]?.asInt }
+    var textEventsCount: Int? { data["text_events"]?.asInt }
+    var subagentsCount: Int? { data["subagents"]?.asInt }
+    var projectedTotalUSDMid: Double? { data["projected_total_usd_mid"]?.asDouble }
+    var projectedRemainingUSDMid: Double? { data["projected_remaining_usd_mid"]?.asDouble }
     var artifactPath: String? { data["path"]?.asString }
     var promptPath: String? { data["prompt_path"]?.asString }
     var tracePath: String? { data["trace_path"]?.asString }
@@ -51,6 +56,40 @@ struct EngineEvent: Identifiable, Hashable {
     var outputFiles: [String] {
         guard let raw = data["output_files"]?.value as? [Any] else { return [] }
         return raw.compactMap { $0 as? String }
+    }
+    var isMidCallNoise: Bool {
+        switch type {
+        case "claude_tool_call", "claude_tool_result", "claude_subagent",
+             "claude_progress", "claude_text":
+            return true
+        default:
+            return false
+        }
+    }
+    var isCompactVisible: Bool {
+        switch type {
+        case "engine_start", "engine_done",
+             "stage_start", "stage_end",
+             "file_created", "file_modified", "files_changed",
+             "error",
+             "pause_requested", "pause_acknowledged", "cancel_requested",
+             "qa_iteration",
+             "analysis_exec_start", "analysis_exec_done",
+             "analysis_review_unresolved", "analysis_unresolved",
+             "cost_forecast",
+             "claude_retry",
+             "info":
+            return true
+        default:
+            return false
+        }
+    }
+    var isDetailedVisible: Bool {
+        isCompactVisible
+            || type == "claude_invocation"
+            || type == "claude_done"
+            || type == "claude_call_started"
+            || type == "claude_call_finished"
     }
 
     func localTimeString(timeZone: TimeZone = .autoupdatingCurrent) -> String {
@@ -117,10 +156,21 @@ struct EngineEvent: Identifiable, Hashable {
         case "claude_invocation":
             let preview = promptPreview ?? ""
             return "→ claude \(stage ?? "?"): \(preview.prefix(80))"
-        case "claude_done":
+        case "claude_call_started":
+            let modelText = model.map { " · \($0)" } ?? ""
+            return "→ claude \(stage ?? "?")\(modelText)"
+        case "claude_done", "claude_call_finished":
             let cost = costUSD.map { String(format: "$%.4f", $0) } ?? "?"
             let dur = durationSeconds.map { String(format: "%.1fs", $0) } ?? "?"
+            if let toolCalls = toolCallsCount, toolCalls > 0 {
+                return "← claude \(stage ?? "?") (\(dur), \(cost), \(toolCalls) tools)"
+            }
             return "← claude \(stage ?? "?") (\(dur), \(cost))"
+        case "cost_forecast":
+            let actual = costUSD.map { String(format: "$%.2f", $0) } ?? "$0.00"
+            let total = projectedTotalUSDMid.map { String(format: "~$%.2f", $0) } ?? "?"
+            let remaining = projectedRemainingUSDMid.map { String(format: "~$%.2f", $0) } ?? "?"
+            return "cost forecast \(actual) / \(total) (\(remaining) remaining)"
         case "claude_retry":
             let kind = transientClass ?? "transient"
             let backoff = backoffSeconds.map { String(format: "%.0fs", $0) } ?? "?"

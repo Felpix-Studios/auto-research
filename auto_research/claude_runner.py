@@ -28,6 +28,7 @@ from auto_research.claude_profiles import (
     structured_ingest,
     structured_reasoning,
 )
+from auto_research.events import EventDetail, utcnow_iso
 from auto_research.json_utils import extract_first_json_object
 from auto_research.runtime import RunCancelled
 
@@ -423,11 +424,13 @@ class ClaudeRunner:
             (trace_dir / "prompt.md").write_text(prompt)
             prompt_path = (trace_dir / "prompt.md").relative_to(workspace).as_posix()
             trace_path = trace_dir.relative_to(workspace).as_posix()
+        started_at_iso = utcnow_iso()
         if emit is not None:
             emit.emit(
-                "claude_invocation",
+                "claude_call_started",
                 stage=stage,
                 profile=active_profile.name,
+                model=active_profile.model,
                 prompt_preview=prompt[:200] + ("…" if len(prompt) > 200 else ""),
                 prompt_path=prompt_path or None,
                 trace_path=trace_path or None,
@@ -483,9 +486,40 @@ class ClaudeRunner:
             "last_text_at": 0.0,
             "progress_interval_s": 15.0,
             "text_interval_s": 10.0,
+            "live_interval_s": 5.0,
+            "last_live_at": 0.0,
             "tool_name_by_id": {},
+            "last_tool_name": "",
+            "last_tool_preview": "",
+            "last_text_excerpt": "",
+            "text_events": 0,
+            "subagents": 0,
         }
         attempt_field = attempt if attempt > 1 else None
+
+        def write_live_activity(force: bool = False, active: bool = True) -> None:
+            if emit is None:
+                return
+            now = time.time()
+            if active and not force and now - mid_call_state["last_live_at"] < mid_call_state["live_interval_s"]:
+                return
+            mid_call_state["last_live_at"] = now
+            _write_live_activity(
+                workspace,
+                run_id=str(getattr(emit, "run_id", "") or ""),
+                stage=stage,
+                started_at=started_at_iso,
+                elapsed_s=round(now - t0, 1),
+                tool_calls=int(mid_call_state["tool_calls"]),
+                last_tool_name=str(mid_call_state["last_tool_name"]),
+                last_tool_preview=str(mid_call_state["last_tool_preview"]),
+                last_text_excerpt=str(mid_call_state["last_text_excerpt"]),
+                attempt=attempt_field,
+                trace_path=trace_path or None,
+                active=active,
+            )
+
+        write_live_activity(force=True)
 
         def emit_progress_if_due() -> None:
             if emit is None:
@@ -496,12 +530,14 @@ class ClaudeRunner:
             mid_call_state["last_progress_at"] = now
             emit.emit(
                 "claude_progress",
+                detail=EventDetail.TRACE_ONLY,
                 stage=stage,
                 elapsed_s=round(now - t0, 1),
                 tool_calls=mid_call_state["tool_calls"],
                 text_chars=sum(len(c) for c in assistant_chunks),
                 attempt=attempt_field,
             )
+            write_live_activity(force=True)
 
         def handle_event(ev: dict[str, Any]) -> None:
             nonlocal cost_usd
@@ -564,16 +600,20 @@ class ClaudeRunner:
                         t = block.get("text") or ""
                         if t:
                             assistant_chunks.append(t)
+                            mid_call_state["text_events"] += 1
+                            mid_call_state["last_text_excerpt"] = _excerpt(t, 160)
                             if emit is not None:
                                 now = time.time()
                                 if now - mid_call_state["last_text_at"] >= mid_call_state["text_interval_s"]:
                                     mid_call_state["last_text_at"] = now
                                     emit.emit(
                                         "claude_text",
+                                        detail=EventDetail.TRACE_ONLY,
                                         stage=stage,
                                         excerpt=_excerpt(t, 160),
                                         attempt=attempt_field,
                                     )
+                                    write_live_activity()
                     elif btype == "tool_use":
                         mid_call_state["tool_calls"] += 1
                         tool_name = str(block.get("name") or "")
@@ -586,21 +626,30 @@ class ClaudeRunner:
                                 subagent_type = str(tool_input.get("subagent_type") or "")
                                 description = str(tool_input.get("description") or "")
                                 prompt_preview = _excerpt(str(tool_input.get("prompt") or ""), 200)
+                                mid_call_state["subagents"] += 1
+                                mid_call_state["last_tool_name"] = subagent_type or description or "Task"
+                                mid_call_state["last_tool_preview"] = prompt_preview
                                 emit.emit(
                                     "claude_subagent",
+                                    detail=EventDetail.TRACE_ONLY,
                                     stage=stage,
                                     subagent_label=subagent_type or description or "Task",
                                     prompt_preview=prompt_preview,
                                     attempt=attempt_field,
                                 )
                             else:
+                                preview = _summarize_tool_input(tool_input)
+                                mid_call_state["last_tool_name"] = tool_name
+                                mid_call_state["last_tool_preview"] = preview
                                 emit.emit(
                                     "claude_tool_call",
+                                    detail=EventDetail.TRACE_ONLY,
                                     stage=stage,
                                     tool_name=tool_name,
-                                    input_preview=_summarize_tool_input(tool_input),
+                                    input_preview=preview,
                                     attempt=attempt_field,
                                 )
+                            write_live_activity()
                 emit_progress_if_due()
             elif ev_type == "user":
                 msg = ev.get("message", {}) or {}
@@ -614,11 +663,16 @@ class ClaudeRunner:
                         if emit is not None:
                             emit.emit(
                                 "claude_tool_result",
+                                detail=EventDetail.TRACE_ONLY,
                                 stage=stage,
                                 tool_name=tool_name,
                                 ok=ok,
                                 attempt=attempt_field,
                             )
+                            if tool_name:
+                                mid_call_state["last_tool_name"] = tool_name
+                                mid_call_state["last_tool_preview"] = "ok" if ok else "error"
+                            write_live_activity()
                 emit_progress_if_due()
 
         def handle_line(line: str) -> None:
@@ -745,8 +799,9 @@ class ClaudeRunner:
         )
 
         if emit is not None:
+            write_live_activity(force=True, active=False)
             emit.emit(
-                "claude_done",
+                "claude_call_finished",
                 stage=stage,
                 exit_code=result.exit_code,
                 duration_s=round(result.duration_s, 2),
@@ -756,6 +811,7 @@ class ClaudeRunner:
                 cache_read_tokens=result.cache_read_tokens,
                 cache_creation_tokens=result.cache_creation_tokens,
                 profile=result.profile,
+                model=active_profile.model,
                 claude_version=result.claude_version,
                 model_usage=result.model_usage,
                 structured_output_seen=result.structured_output is not None,
@@ -768,6 +824,9 @@ class ClaudeRunner:
                 stream_path=stream_path or None,
                 assistant_text_path=assistant_text_path or None,
                 result_text_path=result_text_path or None,
+                tool_calls=mid_call_state["tool_calls"],
+                text_events=mid_call_state["text_events"],
+                subagents=mid_call_state["subagents"],
             )
         return result, trace_path
 
@@ -853,6 +912,40 @@ class ClaudeRunner:
             return extract_first_json_object(result.final_text)
         except Exception as e:
             raise ClaudeJSONError(f"could not parse JSON: {e}", result) from e
+
+
+def _write_live_activity(
+    workspace: Path,
+    *,
+    run_id: str,
+    stage: str | None,
+    started_at: str,
+    elapsed_s: float,
+    tool_calls: int,
+    last_tool_name: str,
+    last_tool_preview: str,
+    last_text_excerpt: str,
+    attempt: int | None,
+    trace_path: str | None,
+    active: bool,
+) -> None:
+    target = workspace / "control" / "live_activity.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "active": active,
+        "run_id": run_id,
+        "stage": stage,
+        "started_at": started_at,
+        "elapsed_s": elapsed_s,
+        "tool_calls": tool_calls,
+        "last_tool_name": last_tool_name or None,
+        "last_tool_preview": last_tool_preview or None,
+        "last_text_excerpt": last_text_excerpt or None,
+        "attempt": attempt,
+        "trace_path": trace_path,
+    }
+    target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
 def _terminate_process_group(proc: subprocess.Popen, sig: int) -> None:

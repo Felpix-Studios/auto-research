@@ -64,8 +64,8 @@ def _aggregate_by_stage(events: list[dict]) -> dict[str, dict]:
         stage = ev.get("stage")
         if not stage:
             continue
-        # claude_done carries cost/tokens
-        if ev.get("type") == "claude_done":
+        # claude_done is the legacy event name; claude_call_finished is the compact event.
+        if ev.get("type") in {"claude_done", "claude_call_finished"}:
             agg[stage]["cost_usd"] += float(ev.get("cost_usd", 0.0) or 0.0)
             agg[stage]["tokens_in"] += int(ev.get("tokens_in", 0) or 0)
             agg[stage]["tokens_out"] += int(ev.get("tokens_out", 0) or 0)
@@ -89,7 +89,7 @@ def _aggregate_model_usage(events: list[dict]) -> dict[str, dict]:
         }
     )
     for ev in events:
-        if ev.get("type") != "claude_done":
+        if ev.get("type") not in {"claude_done", "claude_call_finished"}:
             continue
         model_usage = ev.get("model_usage") or {}
         if not isinstance(model_usage, dict):

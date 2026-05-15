@@ -17,8 +17,10 @@ struct MetricTile: View {
     let icon: String
     let label: String
     let value: String
+    var subtitle: String? = nil
     var monospacedValue: Bool = false
     var emphasis: MetricTileEmphasis = .neutral
+    var helpText: String? = nil
 
     @State private var flashOpacity: Double = 0.06
     @State private var hasAppeared: Bool = false
@@ -36,6 +38,13 @@ struct MetricTile: View {
                     .lineLimit(1)
             }
             valueText
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -49,6 +58,7 @@ struct MetricTile: View {
             guard hasAppeared else { return }
             flash()
         }
+        .help(helpText ?? "")
     }
 
     @ViewBuilder
