@@ -11,8 +11,8 @@ enum EventDetailLevel: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .compact: return "Compact"
-        case .detailed: return "Detailed"
+        case .compact: return "Activity"
+        case .detailed: return "Details"
         case .raw: return "Raw"
         }
     }
@@ -27,17 +27,99 @@ enum EventDetailLevel: String, CaseIterable, Identifiable {
     }
 }
 
-struct EventListView: View {
+struct EventListSnapshot: Equatable {
     let events: [EngineEvent]
+    let activityGroups: [EventActivityGroup]
+    let detailedEvents: [EngineEvent]
+    let rawEvents: [EngineEvent]
+    let logLinks: [EventPath]
+
+    static func build(
+        events: [EngineEvent],
+        liveArtifacts: LiveArtifactDisk?,
+        currentStage: String?,
+        workspaceURL: URL
+    ) -> EventListSnapshot {
+        let detailed = events.filter(\.isDetailedVisible)
+        let raw = events.filter { !$0.isMidCallNoise }
+        return EventListSnapshot(
+            events: events,
+            activityGroups: EventActivityGroup.build(
+                events: events,
+                currentStage: currentStage,
+                liveArtifacts: liveArtifacts
+            ),
+            detailedEvents: detailed,
+            rawEvents: raw,
+            logLinks: Self.logLinks(workspaceURL: workspaceURL)
+        )
+    }
+
+    func filteredEvents(for detailLevel: EventDetailLevel) -> [EngineEvent] {
+        switch detailLevel {
+        case .compact:
+            return events.filter(\.isCompactVisible)
+        case .detailed:
+            return detailedEvents
+        case .raw:
+            return rawEvents
+        }
+    }
+
+    func countText(for detailLevel: EventDetailLevel) -> String {
+        switch detailLevel {
+        case .compact:
+            return "\(activityGroups.count) groups · \(events.count) loaded"
+        case .detailed:
+            return "\(detailedEvents.count) shown · \(events.count) loaded"
+        case .raw:
+            return "\(rawEvents.count) shown · \(events.count) loaded"
+        }
+    }
+
+    private static func logLinks(workspaceURL: URL) -> [EventPath] {
+        [
+            EventPath(label: "Stdout", path: "control/engine.stdout.log", systemImage: "terminal"),
+            EventPath(label: "Stderr", path: "control/engine.stderr.log", systemImage: "exclamationmark.triangle"),
+        ].filter { link in
+            FileManager.default.fileExists(
+                atPath: workspaceURL.appendingPathComponent(link.path).path
+            )
+        }
+    }
+}
+
+struct EventListView: View {
+    let snapshot: EventListSnapshot
     let workspaceURL: URL
     let currentStage: String?
     @Binding var detailLevel: EventDetailLevel
 
     @State private var expandedRawIDs: Set<UUID> = []
+    @State private var expandedActivityIDs: Set<String> = []
     @State private var hudText: String? = nil
     @State private var hudHideTask: DispatchWorkItem? = nil
 
+    init(
+        events: [EngineEvent],
+        liveArtifacts: LiveArtifactDisk?,
+        workspaceURL: URL,
+        currentStage: String?,
+        detailLevel: Binding<EventDetailLevel>
+    ) {
+        self.snapshot = EventListSnapshot.build(
+            events: events,
+            liveArtifacts: liveArtifacts,
+            currentStage: currentStage,
+            workspaceURL: workspaceURL
+        )
+        self.workspaceURL = workspaceURL
+        self.currentStage = currentStage
+        self._detailLevel = detailLevel
+    }
+
     var body: some View {
+        let _ = ViewRenderProbe.mark("EventListView")
         ZStack(alignment: .topTrailing) {
             VStack(alignment: .leading, spacing: 0) {
                 topChrome
@@ -69,10 +151,19 @@ struct EventListView: View {
             .labelsHidden()
             .frame(maxWidth: 280, alignment: .leading)
 
+            if !snapshot.logLinks.isEmpty {
+                LinkFlow(spacing: 6) {
+                    ForEach(snapshot.logLinks) { link in
+                        EventPathLink(link: link, workspaceURL: workspaceURL)
+                    }
+                }
+                .frame(maxWidth: 180, alignment: .leading)
+            }
+
             Spacer()
 
-            if !events.isEmpty {
-                Text("\(filteredEvents.count) shown · \(events.count) loaded")
+            if !snapshot.events.isEmpty {
+                Text(snapshot.countText(for: detailLevel))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -86,33 +177,30 @@ struct EventListView: View {
     private var scrollContent: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if events.isEmpty {
+                if snapshot.events.isEmpty {
                     Text("No events yet")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .padding(8)
                 } else {
-                    ForEach(filteredEvents) { event in
-                        row(event)
-                    }
+                    rows
                 }
             }
             .padding(8)
-            .animation(.easeInOut(duration: 0.15), value: detailLevel)
         }
     }
 
-    /// New logs keep only compact events in events.jsonl. Old logs may still contain
-    /// thousands of mid-call rows, so all modes filter those out unless linked from a
-    /// finished Claude call's trace artifacts.
-    private var filteredEvents: [EngineEvent] {
+    @ViewBuilder
+    private var rows: some View {
         switch detailLevel {
         case .compact:
-            return events.filter(\.isCompactVisible)
-        case .detailed:
-            return events.filter(\.isDetailedVisible)
-        case .raw:
-            return events.filter { !$0.isMidCallNoise }
+            ForEach(snapshot.activityGroups) { group in
+                activityRow(group)
+            }
+        case .detailed, .raw:
+            ForEach(snapshot.filteredEvents(for: detailLevel)) { event in
+                row(event)
+            }
         }
     }
 
@@ -120,7 +208,7 @@ struct EventListView: View {
     private func row(_ event: EngineEvent) -> some View {
         switch detailLevel {
         case .compact:
-            compactRow(event)
+            EmptyView()
         case .detailed:
             detailedRow(event)
         case .raw:
@@ -130,23 +218,23 @@ struct EventListView: View {
 
     // MARK: - Compact
 
-    private func compactRow(_ event: EngineEvent) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            rowLabel(event)
-            if event.fatal == true {
-                allLinks(for: event)
-                    .padding(.leading, EventRowMetrics.summaryLeadingInset)
-            } else {
-                artifactLinkRow(for: event)
-                    .padding(.leading, EventRowMetrics.summaryLeadingInset)
+    private func activityRow(_ group: EventActivityGroup) -> some View {
+        ActivityGroupRow(
+            group: group,
+            isExpanded: expandedActivityIDs.contains(group.id),
+            artifactLinks: links(for: group, includeTraces: false),
+            traceLinks: links(for: group, includeTraces: true),
+            workspaceURL: workspaceURL,
+            toggle: {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    if expandedActivityIDs.contains(group.id) {
+                        expandedActivityIDs.remove(group.id)
+                    } else {
+                        expandedActivityIDs.insert(group.id)
+                    }
+                }
             }
-        }
-        .padding(.vertical, 5)
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(rowBackground(event))
-        .overlay(rowOverlay(event))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        )
     }
 
     // MARK: - Detailed
@@ -225,7 +313,7 @@ struct EventListView: View {
 
     @ViewBuilder
     private func allLinks(for event: EngineEvent) -> some View {
-        let links = dedupe(artifactLinks(for: event) + traceLinks(for: event) + logLinks())
+        let links = dedupe(artifactLinks(for: event) + traceLinks(for: event))
         if !links.isEmpty {
             LinkFlow(spacing: 8) {
                 ForEach(links) { link in
@@ -252,10 +340,26 @@ struct EventListView: View {
         if let path = event.artifactPath, !path.isEmpty {
             out.append(EventPath(label: path, path: event.absolutePath ?? path, systemImage: "doc"))
         }
+        for path in event.recentArtifactPaths where !path.isEmpty {
+            out.append(EventPath(label: path, path: path, systemImage: "doc"))
+        }
+        if let path = event.sidecarPath, !path.isEmpty {
+            out.append(EventPath(label: path, path: path, systemImage: "doc.badge.gearshape"))
+        }
+        if let path = event.artifactSummaryPath, !path.isEmpty {
+            out.append(EventPath(label: path, path: path, systemImage: "doc.badge.gearshape"))
+        }
         for path in event.outputFiles where !path.isEmpty {
             out.append(EventPath(label: path, path: path, systemImage: "doc"))
         }
         return dedupe(out)
+    }
+
+    private func links(for group: EventActivityGroup, includeTraces: Bool) -> [EventPath] {
+        if includeTraces {
+            return dedupe(group.events.flatMap { traceLinks(for: $0) })
+        }
+        return dedupe(group.artifactPaths.map { EventPath(label: $0, path: $0, systemImage: "doc") })
     }
 
     private func traceLinks(for event: EngineEvent) -> [EventPath] {
@@ -269,17 +373,6 @@ struct EventListView: View {
         return raw.compactMap { label, path, image in
             guard let path, !path.isEmpty else { return nil }
             return EventPath(label: label, path: path, systemImage: image)
-        }
-    }
-
-    private func logLinks() -> [EventPath] {
-        [
-            EventPath(label: "Stdout", path: "control/engine.stdout.log", systemImage: "terminal"),
-            EventPath(label: "Stderr", path: "control/engine.stderr.log", systemImage: "exclamationmark.triangle"),
-        ].filter { link in
-            FileManager.default.fileExists(
-                atPath: workspaceURL.appendingPathComponent(link.path).path
-            )
         }
     }
 
@@ -350,6 +443,197 @@ struct EventListView: View {
             .padding(.vertical, 6)
             .background(Capsule().fill(Color.black.opacity(0.65)))
             .shadow(color: Color.black.opacity(0.18), radius: 6, x: 0, y: 2)
+    }
+}
+
+private struct ActivityGroupRow: View {
+    let group: EventActivityGroup
+    let isExpanded: Bool
+    let artifactLinks: [EventPath]
+    let traceLinks: [EventPath]
+    let workspaceURL: URL
+    let toggle: () -> Void
+
+    var body: some View {
+        let _ = ViewRenderProbe.mark("ActivityGroupRow")
+        VStack(alignment: .leading, spacing: 7) {
+            Button(action: toggle) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: systemImage)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(color)
+                        .frame(width: 18, height: 20)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(group.title)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+
+                            Text(group.statusText)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(color)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 0)
+
+                            if group.events.count > 1 {
+                                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !artifactLinks.isEmpty {
+                LinkFlow(spacing: 8) {
+                    ForEach(artifactLinks) { link in
+                        EventPathLink(link: link, workspaceURL: workspaceURL)
+                    }
+                }
+                .padding(.leading, 28)
+            }
+
+            if isExpanded, group.events.count > 1 {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(expandedEvents) { event in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(event.localTimeString())
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .monospaced()
+                                .frame(width: 64, alignment: .trailing)
+                            Text(event.oneLineSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(.leading, 28)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            if isExpanded, !traceLinks.isEmpty {
+                LinkFlow(spacing: 8) {
+                    ForEach(traceLinks) { link in
+                        EventPathLink(link: link, workspaceURL: workspaceURL)
+                    }
+                }
+                .padding(.leading, 28)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .padding(.vertical, 7)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(background)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(borderColor, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var subtitle: String {
+        let facts = group.facts
+        if facts.isEmpty {
+            return group.latestEvent?.oneLineSummary ?? ""
+        }
+        return facts.joined(separator: " · ")
+    }
+
+    private var expandedEvents: [EngineEvent] {
+        let materialTypes: Set<String> = [
+            "artifact_activity",
+            "artifact_summary",
+            "stage_retrying",
+            "stage_recovered",
+            "artifact_salvaged",
+            "checkpoint_reused",
+            "plugin_prompt_warning",
+            "claude_retry",
+            "stage_start",
+            "stage_end",
+            "error",
+        ]
+        let material = group.events.filter { materialTypes.contains($0.type) }
+        let combined = material + Array(group.events.suffix(12))
+        var seen: Set<UUID> = []
+        let deduped = combined.filter { event in
+            if seen.contains(event.id) { return false }
+            seen.insert(event.id)
+            return true
+        }
+        return Array(deduped.suffix(12))
+    }
+
+    private var systemImage: String {
+        switch group.kind {
+        case .run:
+            return "play.circle"
+        case .stage:
+            if group.statusText == "Done" { return "checkmark.circle.fill" }
+            if group.statusText == "Retrying" { return "arrow.triangle.2.circlepath.circle" }
+            if group.statusText == "Writing files" { return "doc.badge.plus" }
+            if group.statusText == "Recovered" { return "wrench.and.screwdriver" }
+            return "circle.dotted"
+        case .userInput:
+            return "person.crop.circle.badge.plus"
+        case .error(let fatal):
+            return fatal ? "xmark.octagon.fill" : "exclamationmark.triangle.fill"
+        case .artifact:
+            return "doc.on.doc"
+        case .other:
+            return "smallcircle.filled.circle"
+        }
+    }
+
+    private var color: Color {
+        switch group.kind {
+        case .error(let fatal):
+            return fatal ? .red : .orange
+        case .stage:
+            if group.statusText == "Done" { return .green }
+            if group.statusText == "Retrying" { return .orange }
+            if group.statusText == "Recovered" { return .green }
+            return .accentColor
+        case .artifact:
+            return .green
+        case .userInput:
+            return .blue
+        case .run:
+            return .orange
+        case .other:
+            return .secondary
+        }
+    }
+
+    private var background: Color {
+        if case .error(let fatal) = group.kind, fatal {
+            return Color.red.opacity(0.08)
+        }
+        return Color.clear
+    }
+
+    private var borderColor: Color {
+        if case .error(let fatal) = group.kind, fatal {
+            return Color.red.opacity(0.20)
+        }
+        return Color.secondary.opacity(0.08)
     }
 }
 
@@ -445,7 +729,7 @@ private struct EventPathLink: View {
     @State private var hovering = false
 
     var body: some View {
-        Label(link.label, systemImage: link.systemImage)
+        Label(displayLabel, systemImage: link.systemImage)
             .font(.caption)
             .foregroundStyle(.green)
             .lineLimit(1)
@@ -454,7 +738,7 @@ private struct EventPathLink: View {
             .padding(.vertical, 2)
             .background(hovering ? Color.green.opacity(0.10) : Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: 4))
-            .help("Click to open. Command-click to reveal in Finder.")
+            .help("\(link.path)\nClick to open. Command-click to reveal in Finder.")
             .onHover { inside in
                 hovering = inside
                 if inside {
@@ -466,6 +750,15 @@ private struct EventPathLink: View {
             .onTapGesture {
                 openPath(link.path, revealInFinder: NSEvent.modifierFlags.contains(.command))
             }
+    }
+
+    private var displayLabel: String {
+        switch link.label {
+        case "Prompt", "Trace", "Stream", "Assistant", "Result", "Stdout", "Stderr":
+            return link.label
+        default:
+            return EventActivityGroup.compactPathLabel(link.label)
+        }
     }
 
     private func openPath(_ path: String, revealInFinder: Bool) {
@@ -482,15 +775,27 @@ private struct EventPathLink: View {
 
 private struct LinkFlow<Content: View>: View {
     let spacing: CGFloat
+    let minimumWidth: CGFloat
     @ViewBuilder let content: Content
 
-    init(spacing: CGFloat, @ViewBuilder content: () -> Content) {
+    init(spacing: CGFloat, minimumWidth: CGFloat = 96, @ViewBuilder content: () -> Content) {
         self.spacing = spacing
+        self.minimumWidth = minimumWidth
         self.content = content()
     }
 
     var body: some View {
-        HStack(spacing: spacing) {
+        LazyVGrid(
+            columns: [
+                GridItem(
+                    .adaptive(minimum: minimumWidth, maximum: 260),
+                    spacing: spacing,
+                    alignment: .leading
+                )
+            ],
+            alignment: .leading,
+            spacing: spacing
+        ) {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)

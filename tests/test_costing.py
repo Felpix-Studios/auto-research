@@ -86,8 +86,10 @@ def test_forecast_combines_actuals_remaining_stages_and_mode_routing(tmp_path: P
     assert forecast.actual_cost_usd == pytest.approx(4.0)
     assert forecast.projected_remaining_usd_mid > 0
     stages = {stage.stage: stage for stage in forecast.stages}
-    assert stages["data_finder"].model == OPUS_47
+    assert stages["data_finder"].model == SONNET_46
     assert stages["analysis_loop"].model == OPUS_47
+    assert stages["draft"].model == OPUS_47
+    assert stages["manuscript_review_loop"].model == SONNET_46
     assert forecast.model_mix[SONNET_46] == pytest.approx(1.0)
 
 

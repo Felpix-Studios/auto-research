@@ -37,6 +37,10 @@ struct CostForecastDisk: Decodable, Equatable {
         "\(Self.money(actualCostUSD)) / ~\(Self.money(projectedTotalUSDMid))"
     }
 
+    var actualText: String {
+        Self.money(actualCostUSD)
+    }
+
     var remainingText: String {
         "~\(Self.money(projectedRemainingUSDMid)) remaining"
     }
@@ -103,5 +107,61 @@ struct LiveActivityDisk: Decodable, Equatable {
     var startedAtDate: Date? {
         guard let startedAt else { return nil }
         return ISO8601DateFormatter.autoResearch.date(fromAutoResearch: startedAt)
+    }
+}
+
+struct LiveArtifactFile: Decodable, Equatable, Identifiable {
+    let path: String
+    let change: String?
+    let sizeBytes: Int?
+    let extensionName: String?
+
+    var id: String { "\(change ?? "changed"):\(path)" }
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case change
+        case sizeBytes = "size_bytes"
+        case extensionName = "extension"
+    }
+}
+
+struct LiveArtifactDisk: Decodable, Equatable {
+    let schemaVersion: Int?
+    let active: Bool?
+    let stage: String?
+    let updatedAt: String?
+    let createdCount: Int
+    let modifiedCount: Int
+    let latestPath: String?
+    let latestChange: String?
+    let recentFiles: [LiveArtifactFile]
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case active
+        case stage
+        case updatedAt = "updated_at"
+        case createdCount = "created_count"
+        case modifiedCount = "modified_count"
+        case latestPath = "latest_path"
+        case latestChange = "latest_change"
+        case recentFiles = "recent_files"
+    }
+
+    static func load(from workspaceURL: URL) -> LiveArtifactDisk? {
+        let url = workspaceURL.appendingPathComponent("control/live_artifacts.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(LiveArtifactDisk.self, from: data)
+    }
+
+    var updatedAtDate: Date? {
+        guard let updatedAt else { return nil }
+        return ISO8601DateFormatter.autoResearch.date(fromAutoResearch: updatedAt)
+    }
+
+    func isStale(referenceDate: Date = Date()) -> Bool {
+        guard let updatedAtDate else { return true }
+        return referenceDate.timeIntervalSince(updatedAtDate) > 15
     }
 }

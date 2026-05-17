@@ -8,6 +8,9 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.sidecars import ArtifactRef, SidecarEnvelope
+from auto_research.validators import write_validated_sidecar
+
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
     from auto_research.claude_runner import ClaudeRunner
@@ -27,6 +30,7 @@ def run(
 
     _write_run_report(workspace, state, budget, by_stage, events)
     _write_caveats(workspace, state)
+    _write_final_manifest(workspace, state, emit)
     return state
 
 
@@ -58,6 +62,15 @@ def _aggregate_by_stage(events: list[dict]) -> dict[str, dict]:
             "cache_read_tokens": 0,
             "cache_creation_tokens": 0,
             "claude_calls": 0,
+            "prompt_chars": 0,
+            "retry_events": 0,
+            "recovered_events": 0,
+            "checkpoint_reuses": 0,
+            "artifact_salvages": 0,
+            "artifact_summary_events": 0,
+            "artifact_files_created": 0,
+            "artifact_files_modified": 0,
+            "transient_classes": set(),
         }
     )
     for ev in events:
@@ -72,8 +85,26 @@ def _aggregate_by_stage(events: list[dict]) -> dict[str, dict]:
             agg[stage]["cache_read_tokens"] += int(ev.get("cache_read_tokens", 0) or 0)
             agg[stage]["cache_creation_tokens"] += int(ev.get("cache_creation_tokens", 0) or 0)
             agg[stage]["claude_calls"] += 1
+        if ev.get("type") == "claude_call_started":
+            agg[stage]["prompt_chars"] += int(ev.get("prompt_chars", 0) or 0)
         if ev.get("type") == "stage_end":
             agg[stage]["duration_s"] = float(ev.get("duration_s", 0.0) or 0.0)
+        if ev.get("type") == "stage_retrying":
+            agg[stage]["retry_events"] += 1
+            if ev.get("transient_class"):
+                agg[stage]["transient_classes"].add(str(ev.get("transient_class")))
+        if ev.get("type") == "stage_recovered":
+            agg[stage]["recovered_events"] += 1
+            if ev.get("transient_class"):
+                agg[stage]["transient_classes"].add(str(ev.get("transient_class")))
+        if ev.get("type") == "checkpoint_reused":
+            agg[stage]["checkpoint_reuses"] += 1
+        if ev.get("type") == "artifact_salvaged":
+            agg[stage]["artifact_salvages"] += 1
+        if ev.get("type") in {"artifact_activity", "artifact_summary"}:
+            agg[stage]["artifact_summary_events"] += 1
+            agg[stage]["artifact_files_created"] += int(ev.get("created_count", 0) or 0)
+            agg[stage]["artifact_files_modified"] += int(ev.get("modified_count", 0) or 0)
     return agg
 
 
@@ -124,9 +155,19 @@ def _write_run_report(
     total_cache_creation = sum(s["cache_creation_tokens"] for s in by_stage.values())
     total_duration = sum(s["duration_s"] for s in by_stage.values())
     by_model = _aggregate_model_usage(events)
+    sidecars = _sidecar_summaries(workspace)
+    validation_counts = _validation_counts(sidecars)
+    output_hotspots = _output_token_hotspots(by_stage)
+    report_hotspots = _report_size_hotspots(workspace)
+    qa_stop_reason = _qa_stop_reason(workspace)
+    recovery_events = _recovery_events(events)
 
     artifacts = sorted(_artifact_paths(workspace))
     backtrack_reports = _backtrack_report_paths(workspace)
+    retry_total = sum(s["retry_events"] for s in by_stage.values())
+    recovered_total = sum(s["recovered_events"] for s in by_stage.values())
+    checkpoint_total = sum(s["checkpoint_reuses"] for s in by_stage.values())
+    salvaged_total = sum(s["artifact_salvages"] for s in by_stage.values())
 
     lines = [
         "# Run Report",
@@ -149,6 +190,12 @@ def _write_run_report(
         f"- cost: ${total_cost:.4f}",
         f"- tokens (in/out): {total_tokens_in:,} / {total_tokens_out:,}",
         f"- cache tokens (read/created): {total_cache_read:,} / {total_cache_creation:,}",
+        f"- sidecars: {len(sidecars)}",
+        f"- validation issues: {validation_counts['errors']} errors, {validation_counts['warnings']} warnings, {validation_counts['caveats']} caveats",
+        f"- retry events: {retry_total}",
+        f"- recovered stages: {recovered_total}",
+        f"- checkpoint reuses: {checkpoint_total}",
+        f"- artifact salvage events: {salvaged_total}",
         "",
         "## Research Design / Data",
         f"- research_track: {state.research_track}",
@@ -159,6 +206,12 @@ def _write_run_report(
         f"- data_available: {state.data_available}",
         f"- data_automatable: {state.data_automatable}",
         f"- data_source: `{state.data_source}`",
+        f"- data_access_status: {state.data_access_status}",
+        f"- real_data_verified: {state.real_data_verified}",
+        f"- data_access_manifest: `{state.data_access_manifest_path}`",
+        f"- ipums_extract_id: `{state.ipums_extract_id}`",
+        f"- ipums_data_path: `{state.ipums_data_path}`",
+        f"- data_search_redos_run: {state.data_search_redos_run}",
         f"- data_backtracks_run: {state.data_backtracks_run}",
         "",
         "## Analysis Loop",
@@ -173,11 +226,12 @@ def _write_run_report(
         f"- quality_gate_score: {state.quality_gate_score}",
         f"- fatal_flaws_count: {state.fatal_flaws_count}",
         f"- backtrack_reports: {_join_paths(backtrack_reports)}",
+        f"- stop_reason: {qa_stop_reason or 'None'}",
         "",
         "## Per-stage",
         "",
-        "| Stage | Duration (s) | Cost (USD) | Tokens in | Tokens out | Cache read | Cache created | claude calls |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Stage | Duration (s) | Cost (USD) | Tokens in | Tokens out | Cache read | Cache created | Prompt chars | claude calls | Retries | Recovered | Reused | Salvaged | Artifact summaries | Created | Modified |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for stage in _STAGE_ORDER:
         s = by_stage.get(stage, {})
@@ -185,7 +239,12 @@ def _write_run_report(
             f"| {stage} | {s.get('duration_s', 0):.1f} | ${s.get('cost_usd', 0):.4f}"
             f" | {s.get('tokens_in', 0):,} | {s.get('tokens_out', 0):,}"
             f" | {s.get('cache_read_tokens', 0):,} | {s.get('cache_creation_tokens', 0):,}"
-            f" | {s.get('claude_calls', 0)} |"
+            f" | {s.get('prompt_chars', 0):,}"
+            f" | {s.get('claude_calls', 0)}"
+            f" | {s.get('retry_events', 0)} | {s.get('recovered_events', 0)}"
+            f" | {s.get('checkpoint_reuses', 0)} | {s.get('artifact_salvages', 0)}"
+            f" | {s.get('artifact_summary_events', 0)}"
+            f" | {s.get('artifact_files_created', 0)} | {s.get('artifact_files_modified', 0)} |"
         )
     # Stages we may have run that aren't in the canonical order (e.g., per-paper ingest substages)
     for stage in sorted(set(by_stage) - set(_STAGE_ORDER)):
@@ -194,8 +253,42 @@ def _write_run_report(
             f"| {stage} | {s['duration_s']:.1f} | ${s['cost_usd']:.4f}"
             f" | {s['tokens_in']:,} | {s['tokens_out']:,}"
             f" | {s['cache_read_tokens']:,} | {s['cache_creation_tokens']:,}"
-            f" | {s['claude_calls']} |"
+            f" | {s.get('prompt_chars', 0):,}"
+            f" | {s['claude_calls']}"
+            f" | {s.get('retry_events', 0)} | {s.get('recovered_events', 0)}"
+            f" | {s.get('checkpoint_reuses', 0)} | {s.get('artifact_salvages', 0)}"
+            f" | {s.get('artifact_summary_events', 0)}"
+            f" | {s.get('artifact_files_created', 0)} | {s.get('artifact_files_modified', 0)} |"
         )
+
+    if recovery_events:
+        lines += ["", "## Recovery Events", ""]
+        for item in recovery_events[:40]:
+            lines.append(f"- {item}")
+        if len(recovery_events) > 40:
+            lines.append(f"- _{len(recovery_events) - 40} more recovery events omitted_")
+
+    if output_hotspots or report_hotspots:
+        lines += ["", "## Hotspots", ""]
+        if output_hotspots:
+            lines += ["### Output Tokens", ""]
+            for stage, tokens in output_hotspots:
+                lines.append(f"- `{stage}`: {tokens:,} output tokens")
+        if report_hotspots:
+            lines += ["", "### Report Sizes", ""]
+            for stage, path, size in report_hotspots:
+                lines.append(f"- `{stage}`: {size:,} bytes in `{path}`")
+
+    if sidecars:
+        lines += [
+            "",
+            "## Sidecar Validation",
+            "",
+            "| Sidecar | Status | Issues |",
+            "|---|---:|---:|",
+        ]
+        for item in sidecars:
+            lines.append(f"| `{item['path']}` | {item['status']} | {item['issues']} |")
 
     if by_model:
         lines += [
@@ -233,6 +326,8 @@ _STAGE_ORDER = [
     "research_design",
     "data_finder",
     "data_selection",
+    "provider_docs_ipums",
+    "data_resolver",
     "analysis_loop",
     "analysis_r1",
     "review_r_r1",
@@ -282,6 +377,79 @@ def _backtrack_report_paths(workspace: Path) -> list[str]:
 
 def _join_paths(paths: list[str]) -> str:
     return ", ".join(f"`{p}`" for p in paths) if paths else "None"
+
+
+def _output_token_hotspots(by_stage: dict[str, dict]) -> list[tuple[str, int]]:
+    rows = [
+        (stage, int(values.get("tokens_out", 0) or 0))
+        for stage, values in by_stage.items()
+        if int(values.get("tokens_out", 0) or 0) > 0
+    ]
+    return sorted(rows, key=lambda item: item[1], reverse=True)[:5]
+
+
+def _report_size_hotspots(workspace: Path) -> list[tuple[str, str, int]]:
+    patterns = {
+        "lit_review": ("quality_reports/literature_review_*.md", "quality_reports/lit_review_*.md"),
+        "data_finder": ("quality_reports/data_exploration_*.md",),
+        "review_r": ("quality_reports/*_r_review.md",),
+        "quality_gate": ("quality_reports/quality_gate_*.md",),
+        "review_paper": ("quality_reports/paper_review_*.md",),
+        "revise_paper": ("quality_reports/revision_summary_*.md",),
+        "proofread": ("quality_reports/*proofread*.md",),
+    }
+    rows: list[tuple[str, str, int]] = []
+    for stage, stage_patterns in patterns.items():
+        for pattern in stage_patterns:
+            for path in workspace.glob(pattern):
+                if path.is_file():
+                    rows.append((stage, path.relative_to(workspace).as_posix(), path.stat().st_size))
+    return sorted(rows, key=lambda item: item[2], reverse=True)[:5]
+
+
+def _recovery_events(events: list[dict]) -> list[str]:
+    rows: list[str] = []
+    for ev in events:
+        typ = ev.get("type")
+        if typ not in {
+            "stage_retrying",
+            "stage_recovered",
+            "artifact_salvaged",
+            "checkpoint_reused",
+            "plugin_prompt_warning",
+        }:
+            continue
+        stage = str(ev.get("stage") or "unknown")
+        if typ == "stage_retrying":
+            transient = ev.get("transient_class") or "missing_artifacts"
+            rows.append(
+                f"`{stage}` retry attempt {ev.get('attempt')}: {transient}; "
+                f"next backoff {ev.get('next_backoff_s', 0)}s"
+            )
+        elif typ == "stage_recovered":
+            transient = ev.get("transient_class") or "nonzero_exit"
+            rows.append(f"`{stage}` recovered usable artifacts after {transient}")
+        elif typ == "artifact_salvaged":
+            rows.append(f"`{stage}` salvaged artifacts: {ev.get('message') or 'artifact recovered'}")
+        elif typ == "checkpoint_reused":
+            rows.append(f"`{stage}` reused checkpoint/report: {ev.get('message') or 'checkpoint reused'}")
+        elif typ == "plugin_prompt_warning":
+            rows.append(f"`{stage}` prompt warning: {ev.get('message') or 'plugin prompt warning'}")
+    return rows
+
+
+def _qa_stop_reason(workspace: Path) -> str | None:
+    path = workspace / "quality_reports" / "sidecars" / "qa_state.json"
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    reason = data.get("stop_reason")
+    return str(reason) if reason else None
 
 
 def _write_caveats(workspace: Path, state: RunState) -> None:
@@ -335,9 +503,46 @@ def _write_caveats(workspace: Path, state: RunState) -> None:
         lines.append(f"\n## Quality Gate: `{quality_gate.name}`")
         lines.append(_truncate(quality_gate.read_text(), 2000))
 
+    for sidecar in _sidecar_summaries(workspace):
+        if sidecar["issues"] <= 0:
+            continue
+        lines.append(f"\n## Sidecar Validation: `{sidecar['path']}`")
+        for issue in sidecar["issue_messages"][:10]:
+            lines.append(f"- {issue}")
+
     if len(lines) == 2:
         lines.append("_No caveats recorded._")
     target.write_text("\n".join(lines))
+
+
+def _write_final_manifest(workspace: Path, state: RunState, emit) -> None:
+    sidecars = _sidecar_summaries(workspace)
+    sidecar = SidecarEnvelope(
+        sidecar_type="final_manifest",
+        stage="report",
+        summary=f"Run finished with status {state.status}.",
+        artifacts=[
+            ArtifactRef(path="run-report.md", kind="report", required=True),
+            ArtifactRef(path="CAVEATS.md", kind="caveats", required=True),
+            *(
+                [ArtifactRef(path=state.manuscript_path, kind="manuscript", required=True)]
+                if state.manuscript_path else []
+            ),
+        ],
+        metrics={
+            "sidecar_count": len(sidecars),
+            **_validation_counts(sidecars),
+        },
+        payload={
+            "manuscript_path": state.manuscript_path,
+            "run_report_path": "run-report.md",
+            "caveats_path": "CAVEATS.md",
+            "validation_summary": sidecars,
+        },
+    )
+    path = write_validated_sidecar(workspace, sidecar, emit=emit)
+    state.sidecar_paths["final_manifest"] = str(path.relative_to(workspace))
+    state.validation_status = sidecar.validation.get("status")
 
 
 def _fallback_caveat(state: RunState) -> str:
@@ -351,6 +556,12 @@ def _fallback_caveat(state: RunState) -> str:
             "No public, automatable dataset was selected for this run. The manuscript was "
             "rewritten as a theoretical/literature-synthesis paper and should not claim "
             "original estimates, tables, or figures."
+        )
+    if state.research_track == "empirical" and not state.real_data_verified:
+        return (
+            "The project was empirical, but real data access was not verified by the "
+            "data resolver. The manuscript should not claim original estimates, tables, "
+            "figures, p-values, or model coefficients."
         )
     if state.error and "analysis" in state.error.lower():
         return (
@@ -378,3 +589,46 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + f"\n… (truncated; {len(text)-limit} more chars)"
+
+
+def _sidecar_summaries(workspace: Path) -> list[dict]:
+    root = workspace / "quality_reports" / "sidecars"
+    if not root.exists():
+        return []
+    out: list[dict] = []
+    for path in sorted(root.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(errors="replace"))
+        except json.JSONDecodeError:
+            continue
+        validation = data.get("validation", {}) if isinstance(data, dict) else {}
+        issues = validation.get("issues", []) if isinstance(validation, dict) else []
+        if not isinstance(issues, list):
+            issues = []
+        out.append(
+            {
+                "path": path.relative_to(workspace).as_posix(),
+                "status": validation.get("status", "unchecked") if isinstance(validation, dict) else "unchecked",
+                "issues": len(issues),
+                "issue_messages": [
+                    f"{issue.get('severity', 'warning')}: {issue.get('message', '')}"
+                    for issue in issues
+                    if isinstance(issue, dict)
+                ],
+            }
+        )
+    return out
+
+
+def _validation_counts(sidecars: list[dict]) -> dict[str, int]:
+    counts = {"errors": 0, "warnings": 0, "caveats": 0}
+    for sidecar in sidecars:
+        for message in sidecar.get("issue_messages", []):
+            lower = str(message).lower()
+            if lower.startswith("error:"):
+                counts["errors"] += 1
+            elif lower.startswith("caveat:"):
+                counts["caveats"] += 1
+            else:
+                counts["warnings"] += 1
+    return counts

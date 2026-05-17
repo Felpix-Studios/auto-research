@@ -13,9 +13,63 @@ struct ThreadDetail: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let _ = ViewRenderProbe.mark("ThreadDetail")
+        VStack(spacing: 0) {
             header
 
+            Divider()
+
+            GeometryReader { geometry in
+                let topHeight = topDetailHeight(for: geometry.size.height)
+                VStack(alignment: .leading, spacing: 14) {
+                    ScrollView {
+                        topDetailContent
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+                    .frame(height: topHeight)
+                    .clipped()
+
+                    eventsCard
+                        .frame(minHeight: 180, maxHeight: .infinity)
+                        .layoutPriority(1)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+
+            Divider()
+
+            ProjectInputBar(thread: thread)
+                .padding(12)
+                .background(.bar)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .navigationTitle(thread.name)
+        .sheet(item: credentialRequestBinding) { request in
+            CredentialPromptView(request: request, thread: thread)
+                .environmentObject(settings)
+        }
+    }
+
+    private var credentialRequestBinding: Binding<CredentialRequest?> {
+        Binding(
+            get: {
+                guard thread.status == .paused,
+                      let request = thread.credentialRequest,
+                      !CredentialStore.shared.has(request.provider)
+                else {
+                    return nil
+                }
+                return request
+            },
+            set: { value in
+                thread.credentialRequest = value
+            }
+        )
+    }
+
+    private var topDetailContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
             if let err = thread.error, thread.status == .failed || thread.status == .interrupted {
                 GroupBox("Error") {
                     Text(err)
@@ -36,14 +90,14 @@ struct ThreadDetail: View {
             )
 
             controlBar
-
-            eventsCard
-
-            ProjectInputBar(thread: thread)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .navigationTitle(thread.name)
+    }
+
+    private func topDetailHeight(for availableHeight: CGFloat) -> CGFloat {
+        let innerHeight = max(0, availableHeight - 32)
+        let desiredHeight = min(420, max(220, innerHeight * 0.40))
+        let maxHeightLeavingEvents = max(120, innerHeight - 180 - 14)
+        return min(desiredHeight, maxHeightLeavingEvents)
     }
 
     // MARK: - Header
@@ -52,9 +106,20 @@ struct ThreadDetail: View {
         HStack(alignment: .firstTextBaseline) {
             Text(thread.name).font(.title2).bold()
             Spacer()
+            Button {
+                thread.showInFinder()
+            } label: {
+                Image(systemName: "folder")
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.borderless)
+            .help("Show in Finder")
             StatusIndicator(status: thread.status, diameter: 12)
             Text(thread.status.label).foregroundStyle(.secondary)
         }
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
     }
 
     // MARK: - Run card
@@ -65,24 +130,20 @@ struct ThreadDetail: View {
                 status: thread.status,
                 currentStage: thread.currentStage,
                 stagesCompleted: thread.stagesCompleted,
-                events: thread.events
+                events: thread.events,
+                liveActivity: thread.liveActivity
             )
 
             metricsGrid
 
             HStack(spacing: 6) {
-                Text("Mode: \(thread.budgetMode.displayName)")
+                Text("Effort: \(thread.budgetMode.displayName)")
                 Text("·")
                 Text("Stages run: \(thread.stagesCompleted.count)")
             }
             .font(.caption)
             .foregroundStyle(.secondary)
 
-            if let caption = thread.costForecast?.modelMixCaption, !caption.isEmpty {
-                Text("Model mix: \(caption)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
         }
         .padding(14)
         .background(
@@ -101,7 +162,6 @@ struct ThreadDetail: View {
                 icon: "dollarsign.circle",
                 label: "Cost",
                 value: costValue,
-                subtitle: thread.costForecast?.remainingText,
                 monospacedValue: true,
                 helpText: thread.costForecast?.tooltipText
             )
@@ -142,9 +202,9 @@ struct ThreadDetail: View {
 
     private var costValue: String {
         if let forecast = thread.costForecast {
-            return forecast.valueText
+            return forecast.actualText
         }
-        return String(format: "$%.4f", thread.costUSD)
+        return String(format: "$%.2f", thread.costUSD)
     }
 
     private var qualityEmphasis: MetricTileEmphasis {
@@ -165,17 +225,7 @@ struct ThreadDetail: View {
     private var controlBar: some View {
         HStack(spacing: 12) {
             primaryButton
-
-            Spacer()
-
             secondaryButton
-
-            Button {
-                thread.showInFinder()
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
-            }
-
             Spacer()
         }
     }
@@ -277,11 +327,12 @@ struct ThreadDetail: View {
 
             EventListView(
                 events: thread.events,
+                liveArtifacts: thread.liveArtifacts,
                 workspaceURL: thread.workspaceURL,
                 currentStage: thread.currentStage,
                 detailLevel: eventDetailLevel
             )
-            .frame(minHeight: 240, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(
             RoundedRectangle(cornerRadius: 12)

@@ -22,9 +22,8 @@ COMPACT_UI_EVENTS = {
     "engine_done",
     "stage_start",
     "stage_end",
-    "file_created",
-    "file_modified",
-    "files_changed",
+    "artifact_activity",
+    "artifact_summary",
     "error",
     "pause_requested",
     "pause_acknowledged",
@@ -34,10 +33,31 @@ COMPACT_UI_EVENTS = {
     "analysis_exec_done",
     "analysis_review_unresolved",
     "analysis_unresolved",
+    "sidecar_validated",
+    "validation_warning",
+    "stage_degraded",
+    "stage_retrying",
+    "stage_recovered",
+    "artifact_salvaged",
+    "checkpoint_reused",
+    "plugin_prompt_warning",
+    "credential_required",
+    "data_access_probe_started",
+    "data_access_probe_finished",
+    "data_access_blocked",
+    "data_search_redo_started",
+    "data_search_redo_finished",
+    "ipums_extract_started",
+    "ipums_extract_finished",
+    "synthetic_data_blocked",
     "cost_forecast",
     "info",
 }
-DETAILED_UI_EVENTS = COMPACT_UI_EVENTS | {"claude_invocation", "claude_call_started"} | CLAUDE_FINISH_EVENTS
+DETAILED_UI_EVENTS = (
+    COMPACT_UI_EVENTS
+    | {"claude_invocation", "claude_call_started", "file_created", "file_modified", "files_changed"}
+    | CLAUDE_FINISH_EVENTS
+)
 
 
 def load_events(path: Path) -> list[dict[str, Any]]:
@@ -62,18 +82,45 @@ def summarize_events(events_path: Path) -> dict[str, Any]:
     decode_ms = (time.perf_counter() - started) * 1000
     by_type = Counter(str(ev.get("type", "")) for ev in events)
     costs_by_stage: dict[str, float] = defaultdict(float)
+    duration_by_stage: dict[str, float] = defaultdict(float)
     tokens_by_stage: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    prompt_chars_by_stage = Counter()
     calls_by_stage = Counter()
+    transients_by_stage = Counter()
+    validation_issues_by_stage = Counter()
+    backtrack_outcomes = Counter()
+    artifact_activity_batches_by_stage = Counter()
+    artifact_files_created_by_stage = Counter()
+    artifact_files_modified_by_stage = Counter()
     for ev in events:
+        if ev.get("type") in {"artifact_activity", "artifact_summary"}:
+            stage = str(ev.get("stage") or "unknown")
+            artifact_activity_batches_by_stage[stage] += 1
+            artifact_files_created_by_stage[stage] += int(ev.get("created_count") or 0)
+            artifact_files_modified_by_stage[stage] += int(ev.get("modified_count") or 0)
+        if ev.get("type") == "claude_call_started":
+            prompt_chars_by_stage[str(ev.get("stage") or "unknown")] += int(ev.get("prompt_chars") or 0)
+        if ev.get("type") == "validation_warning":
+            validation_issues_by_stage[str(ev.get("stage") or "unknown")] += 1
+        if ev.get("type") == "sidecar_validated":
+            validation_issues_by_stage[str(ev.get("stage") or "unknown")] += int(ev.get("issue_count") or 0)
+        if ev.get("type") == "stage_degraded":
+            backtrack_outcomes[str(ev.get("degradation_reason") or "degraded")] += 1
         if ev.get("type") not in CLAUDE_FINISH_EVENTS:
             continue
         stage = str(ev.get("stage") or "unknown")
         calls_by_stage[stage] += 1
         costs_by_stage[stage] += float(ev.get("cost_usd") or 0.0)
+        duration_by_stage[stage] += float(ev.get("duration_s") or 0.0)
         tokens_by_stage[stage]["tokens_in"] += int(ev.get("tokens_in") or 0)
         tokens_by_stage[stage]["tokens_out"] += int(ev.get("tokens_out") or 0)
         tokens_by_stage[stage]["cache_read_tokens"] += int(ev.get("cache_read_tokens") or 0)
         tokens_by_stage[stage]["cache_creation_tokens"] += int(ev.get("cache_creation_tokens") or 0)
+        transient_class = ev.get("transient_class")
+        if transient_class:
+            transients_by_stage[f"{stage}:{transient_class}"] += 1
+        elif ev.get("timed_out"):
+            transients_by_stage[f"{stage}:timeout"] += 1
     wall_time = _wall_time(events)
     return {
         "events_path": str(events_path),
@@ -87,7 +134,19 @@ def summarize_events(events_path: Path) -> dict[str, Any]:
         "claude_calls_by_stage": dict(sorted(calls_by_stage.items())),
         "cost_usd": round(sum(costs_by_stage.values()), 4),
         "cost_usd_by_stage": {k: round(v, 4) for k, v in sorted(costs_by_stage.items())},
+        "duration_s_by_stage": {k: round(v, 2) for k, v in sorted(duration_by_stage.items())},
+        "transients_by_stage": dict(sorted(transients_by_stage.items())),
+        "prompt_chars_by_stage": dict(sorted(prompt_chars_by_stage.items())),
         "tokens_by_stage": {k: dict(v) for k, v in sorted(tokens_by_stage.items())},
+        "report_size_bytes_by_stage": _report_sizes(events_path.parent),
+        "sidecars_by_stage": _sidecars_by_stage(events_path.parent),
+        "validation_issues_by_stage": dict(sorted(validation_issues_by_stage.items())),
+        "artifact_activity_batches_by_stage": dict(sorted(artifact_activity_batches_by_stage.items())),
+        "artifact_summary_events_by_stage": dict(sorted(artifact_activity_batches_by_stage.items())),
+        "artifact_files_created_by_stage": dict(sorted(artifact_files_created_by_stage.items())),
+        "artifact_files_modified_by_stage": dict(sorted(artifact_files_modified_by_stage.items())),
+        "qa_stop_reason": _qa_stop_reason(events_path.parent),
+        "backtrack_outcomes": dict(sorted(backtrack_outcomes.items())),
         "ui_rows": {
             "compact": len(_ui_events(events, "compact")),
             "detailed": len(_ui_events(events, "detailed")),
@@ -178,6 +237,51 @@ def _forecast_snapshots(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return snapshots
+
+
+def _report_sizes(workspace: Path) -> dict[str, int]:
+    patterns = {
+        "lit_review": "quality_reports/lit_review_*.md",
+        "data_finder": "quality_reports/data_exploration_*.md",
+        "review_r": "quality_reports/*_r_review.md",
+        "quality_gate": "quality_reports/quality_gate_*.md",
+        "review_paper": "quality_reports/paper_review_*.md",
+        "revise_paper": "quality_reports/revision_summary_*.md",
+        "proofread": "quality_reports/*proofread*.md",
+    }
+    out: dict[str, int] = {}
+    for stage, pattern in patterns.items():
+        out[stage] = sum(p.stat().st_size for p in workspace.glob(pattern) if p.is_file())
+    return out
+
+
+def _sidecars_by_stage(workspace: Path) -> dict[str, int]:
+    root = workspace / "quality_reports" / "sidecars"
+    counts = Counter()
+    if not root.exists():
+        return {}
+    for path in root.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(errors="replace"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            counts[str(data.get("stage") or "unknown")] += 1
+    return dict(sorted(counts.items()))
+
+
+def _qa_stop_reason(workspace: Path) -> str | None:
+    path = workspace / "quality_reports" / "sidecars" / "qa_state.json"
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    value = data.get("stop_reason")
+    return str(value) if value else None
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -34,6 +34,8 @@ final class ResearchThread: ObservableObject, Identifiable {
     @Published var lastErrorClass: String? = nil
     @Published var costForecast: CostForecastDisk? = nil
     @Published var liveActivity: LiveActivityDisk? = nil
+    @Published var liveArtifacts: LiveArtifactDisk? = nil
+    @Published var credentialRequest: CredentialRequest? = nil
     @Published var rawEventCount: Int = 0
     @Published var compactEventCount: Int = 0
 
@@ -49,12 +51,29 @@ final class ResearchThread: ObservableObject, Identifiable {
         refreshFromDisk(reloadEvents: true)
     }
 
+    var sortDate: Date {
+        if let startedAt,
+           let date = ISO8601DateFormatter.autoResearch.date(fromAutoResearch: startedAt)
+        {
+            return date
+        }
+        if let values = try? workspaceURL.resourceValues(forKeys: [
+            .creationDateKey,
+            .contentModificationDateKey,
+        ]) {
+            return values.creationDate ?? values.contentModificationDate ?? .distantPast
+        }
+        return .distantPast
+    }
+
     // MARK: - Disk -> memory
 
     func refreshFromDisk(reloadEvents: Bool = false) {
         if reloadEvents {
             events = []
             eventsByteOffset = 0
+            assignIfChanged(\.rawEventCount, 0)
+            assignIfChanged(\.compactEventCount, 0)
         }
         let diskState = ThreadDiskState.load(from: workspaceURL)
         let runtime = RuntimeRecord.load(from: workspaceURL)
@@ -78,29 +97,29 @@ final class ResearchThread: ObservableObject, Identifiable {
 
         let diskStatus = diskState.status ?? .idle
         let effective = RuntimeRecord.effectiveStatus(diskStatus: diskStatus, runtime: runtime)
-        status = effective
+        assignIfChanged(\.status, effective)
 
         if let bm = diskState.budgetMode {
-            budgetMode = bm
+            assignIfChanged(\.budgetMode, bm)
         }
         let fallbackStage = runtime?.isLive() == true ? runtime?.activeStage : nil
-        currentStage = effective == .interrupted ? nil : (diskState.currentStage ?? fallbackStage)
-        costUSD = diskState.costUSD ?? 0.0
-        tokensIn = diskState.tokensIn ?? 0
-        tokensOut = diskState.tokensOut ?? 0
-        manuscriptPath = diskState.manuscriptPath
-        error = diskState.error
-        qualityGateScore = diskState.qualityGateScore
-        fatalFlawsCount = diskState.fatalFlawsCount
-        qaRoundsRun = diskState.qaRoundsRun ?? 0
-        startedAt = diskState.startedAt
-        finishedAt = diskState.finishedAt
-        gapTopic = diskState.gapTopic
-        pauseRequestedAt = diskState.pauseRequestedAt
-        pausedAt = diskState.pausedAt
-        resumeMarkdownPath = diskState.resumeMarkdownPath
-        userContextRevision = diskState.userContextRevision ?? 0
-        stagesCompleted = diskState.stagesCompleted ?? []
+        assignIfChanged(\.currentStage, effective == .interrupted ? nil : (diskState.currentStage ?? fallbackStage))
+        assignIfChanged(\.costUSD, diskState.costUSD ?? 0.0)
+        assignIfChanged(\.tokensIn, diskState.tokensIn ?? 0)
+        assignIfChanged(\.tokensOut, diskState.tokensOut ?? 0)
+        assignIfChanged(\.manuscriptPath, diskState.manuscriptPath)
+        assignIfChanged(\.error, diskState.error)
+        assignIfChanged(\.qualityGateScore, diskState.qualityGateScore)
+        assignIfChanged(\.fatalFlawsCount, diskState.fatalFlawsCount)
+        assignIfChanged(\.qaRoundsRun, diskState.qaRoundsRun ?? 0)
+        assignIfChanged(\.startedAt, diskState.startedAt)
+        assignIfChanged(\.finishedAt, diskState.finishedAt)
+        assignIfChanged(\.gapTopic, diskState.gapTopic)
+        assignIfChanged(\.pauseRequestedAt, diskState.pauseRequestedAt)
+        assignIfChanged(\.pausedAt, diskState.pausedAt)
+        assignIfChanged(\.resumeMarkdownPath, diskState.resumeMarkdownPath)
+        assignIfChanged(\.userContextRevision, diskState.userContextRevision ?? 0)
+        assignIfChanged(\.stagesCompleted, diskState.stagesCompleted ?? [])
     }
 
     private func tailEventsFromDisk() {
@@ -109,6 +128,8 @@ final class ResearchThread: ObservableObject, Identifiable {
         if eventsByteOffset > size {
             events = []
             eventsByteOffset = 0
+            assignIfChanged(\.rawEventCount, 0)
+            assignIfChanged(\.compactEventCount, 0)
         }
         guard size > eventsByteOffset else { return }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return }
@@ -118,9 +139,11 @@ final class ResearchThread: ObservableObject, Identifiable {
             let data = handle.readDataToEndOfFile()
             eventsByteOffset = size
             guard let text = String(data: data, encoding: .utf8) else { return }
-            let decoded = text
-                .split(separator: "\n", omittingEmptySubsequences: true)
-                .compactMap { EngineEvent.decode(from: String($0)) }
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+            let decoded = lines.compactMap { EngineEvent.decode(from: String($0)) }
+            if !lines.isEmpty {
+                assignIfChanged(\.rawEventCount, rawEventCount + lines.count)
+            }
             guard !decoded.isEmpty else { return }
             events.append(contentsOf: decoded)
             if events.count > maxRetainedEvents {
@@ -132,15 +155,20 @@ final class ResearchThread: ObservableObject, Identifiable {
     }
 
     private func readSidecarsFromDisk() {
-        costForecast = CostForecastDisk.load(from: workspaceURL)
+        assignIfChanged(\.costForecast, CostForecastDisk.load(from: workspaceURL))
         let live = LiveActivityDisk.load(from: workspaceURL)
-        liveActivity = live?.active == false ? nil : live
+        assignIfChanged(\.liveActivity, live?.active == false ? nil : live)
+        let artifacts = LiveArtifactDisk.load(from: workspaceURL)
+        if let artifacts, artifacts.active != false, !artifacts.isStale() {
+            assignIfChanged(\.liveArtifacts, artifacts)
+        } else {
+            assignIfChanged(\.liveArtifacts, nil)
+        }
+        assignIfChanged(\.credentialRequest, CredentialRequest.latestPending(in: workspaceURL))
     }
 
     private func refreshEventCounts() {
-        let url = workspaceURL.appendingPathComponent("events.jsonl")
-        rawEventCount = countLines(url)
-        compactEventCount = events.filter(\.isCompactVisible).count
+        assignIfChanged(\.compactEventCount, events.filter(\.isCompactVisible).count)
     }
 
     private func applyEventAggregatesWhenStateTotalsAreMissing(_ diskState: ThreadDiskState?) {
@@ -156,13 +184,22 @@ final class ResearchThread: ObservableObject, Identifiable {
             )
         }
         if (diskState?.costUSD ?? 0) <= 0, totals.cost > 0 {
-            costUSD = totals.cost
+            assignIfChanged(\.costUSD, totals.cost)
         }
         if (diskState?.tokensIn ?? 0) == 0, totals.tokensIn > 0 {
-            tokensIn = totals.tokensIn
+            assignIfChanged(\.tokensIn, totals.tokensIn)
         }
         if (diskState?.tokensOut ?? 0) == 0, totals.tokensOut > 0 {
-            tokensOut = totals.tokensOut
+            assignIfChanged(\.tokensOut, totals.tokensOut)
+        }
+    }
+
+    private func assignIfChanged<Value: Equatable>(
+        _ keyPath: ReferenceWritableKeyPath<ResearchThread, Value>,
+        _ value: Value
+    ) {
+        if self[keyPath: keyPath] != value {
+            self[keyPath: keyPath] = value
         }
     }
 
@@ -173,11 +210,6 @@ final class ResearchThread: ObservableObject, Identifiable {
             return nil
         }
         return size.uint64Value
-    }
-
-    private func countLines(_ url: URL) -> Int {
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return 0 }
-        return data.reduce(0) { count, byte in count + (byte == 10 ? 1 : 0) }
     }
 
     // MARK: - Engine control
@@ -349,6 +381,8 @@ final class ResearchThread: ObservableObject, Identifiable {
             if let o = event.tokensOut { tokensOut += o }
         case "cost_forecast":
             readSidecarsFromDisk()
+        case "artifact_summary":
+            readSidecarsFromDisk()
         case "qa_iteration":
             if let r = event.round { qaRoundsRun = r }
             if let s = event.score { qualityGateScore = s }
@@ -366,6 +400,10 @@ final class ResearchThread: ObservableObject, Identifiable {
             status = .paused
             currentStage = nil
             resumeMarkdownPath = event.data["resume_markdown_path"]?.asString
+        case "credential_required":
+            status = .paused
+            currentStage = nil
+            readSidecarsFromDisk()
         case "cancel_requested":
             status = .cancelling
         case "user_input_applied":

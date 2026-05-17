@@ -46,6 +46,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         ingest_model=args.ingest_model,
         reasoning_model=args.reasoning_model,
         plugin_model=args.plugin_model,
+        analysis_model=args.analysis_model,
+        writing_model=args.writing_model,
+        allow_generated_data_collection=args.allow_generated_data_collection,
     )
 
 
@@ -113,6 +116,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--ingest-model", default=None)
     p_run.add_argument("--reasoning-model", default=None)
     p_run.add_argument("--plugin-model", default=None)
+    p_run.add_argument("--analysis-model", default=None)
+    p_run.add_argument("--writing-model", default=None)
+    p_run.add_argument("--allow-generated-data-collection", action="store_true")
     p_run.set_defaults(func=cmd_run)
 
     p_pause = sub.add_parser("pause", help="request a cooperative pause at the next stage boundary")

@@ -14,6 +14,7 @@ struct LiveActivityCard: View {
     let workspaceURL: URL
 
     var body: some View {
+        let _ = ViewRenderProbe.mark("LiveActivityCard")
         if let activity = sidecarActivity ?? activeActivity {
             content(activity)
         } else {
@@ -222,10 +223,12 @@ struct LiveActivityCard: View {
     @ViewBuilder
     private func header(_ activity: ActiveActivity) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            spinningIcon
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.callout)
+                .foregroundStyle(Color.accentColor)
                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
 
-            Text("\u{25B6} \(stageDisplayName(activity.stage))")
+            Text(stageDisplayName(activity.stage))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
 
@@ -237,20 +240,6 @@ struct LiveActivityCard: View {
 
             elapsedTimer(start: activity.invocationDate)
         }
-    }
-
-    @State private var spin: Double = 0
-
-    private var spinningIcon: some View {
-        Image(systemName: "arrow.triangle.2.circlepath")
-            .font(.callout)
-            .foregroundStyle(Color.accentColor)
-            .rotationEffect(.degrees(spin))
-            .onAppear {
-                withAnimation(.linear(duration: 2.0).repeatForever(autoreverses: false)) {
-                    spin = 360
-                }
-            }
     }
 
     private func attemptBadge(_ attempt: Int) -> some View {
@@ -354,16 +343,8 @@ struct LiveActivityCard: View {
         n == 1 ? "1 tool call so far" : "\(n) tool calls so far"
     }
 
-    /// Resolve a stage key (canonical or legacy alias) to a user-friendly label.
-    /// Falls back to a title-cased version of the underlying key.
     private func stageDisplayName(_ stage: String) -> String {
-        if let info = StageCatalog.info(for: stage) {
-            return info.displayName
-        }
-        return stage
-            .split(separator: "_")
-            .map { $0.prefix(1).uppercased() + $0.dropFirst() }
-            .joined(separator: " ")
+        StageCatalog.displayName(forInvocation: stage)
     }
 
     private func showTraceLink(trace: String) -> some View {

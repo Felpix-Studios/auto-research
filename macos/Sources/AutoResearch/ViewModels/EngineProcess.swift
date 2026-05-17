@@ -66,6 +66,11 @@ final class EngineProcess {
         }
         process.arguments = arguments
         process.currentDirectoryURL = workspaceURL
+        var environment = ProcessInfo.processInfo.environment
+        if let ipumsKey = CredentialStore.shared.get("ipums") {
+            environment["IPUMS_API_KEY"] = ipumsKey
+        }
+        process.environment = environment
 
         let controlURL = workspaceURL.appendingPathComponent("control", isDirectory: true)
         try FileManager.default.createDirectory(at: controlURL, withIntermediateDirectories: true)

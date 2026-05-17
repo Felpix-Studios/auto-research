@@ -104,6 +104,45 @@ DATA_SELECTION_SCHEMA: dict[str, Any] = {
         "source_url_or_path": {"type": "string"},
         "analysis_goal": {"type": "string"},
         "reasoning": {"type": "string"},
+        "source_kind": {
+            "type": "string",
+            "enum": [
+                "generic_http",
+                "bls_oews",
+                "bls_timeseries",
+                "ipums_microdata",
+                "local_file",
+                "other",
+            ],
+        },
+        "fallback_candidates": {
+            "type": "array",
+            "items": {"type": "object"},
+        },
+        "ipums_extract_request": {
+            "type": "object",
+            "properties": {
+                "collection": {"type": "string"},
+                "samples": {
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {"type": "object"},
+                    ]
+                },
+                "variables": {
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {"type": "object"},
+                    ]
+                },
+                "data_format": {"type": "string"},
+                "dataFormat": {"type": "string"},
+                "data_structure": {"type": "object"},
+                "dataStructure": {"type": "object"},
+                "description": {"type": "string"},
+            },
+            "additionalProperties": True,
+        },
     },
     "required": ["data_available", "automatable", "best_dataset", "access_type", "analysis_goal", "reasoning"],
     "additionalProperties": False,
@@ -220,6 +259,45 @@ DATA_SELECTION_SCHEMA: dict[str, Any] = {
         "source_url_or_path": {"type": "string"},
         "analysis_goal": {"type": "string"},
         "reasoning": {"type": "string"},
+        "source_kind": {
+            "type": "string",
+            "enum": [
+                "generic_http",
+                "bls_oews",
+                "bls_timeseries",
+                "ipums_microdata",
+                "local_file",
+                "other",
+            ],
+        },
+        "fallback_candidates": {
+            "type": "array",
+            "items": {"type": "object"},
+        },
+        "ipums_extract_request": {
+            "type": "object",
+            "properties": {
+                "collection": {"type": "string"},
+                "samples": {
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {"type": "object"},
+                    ]
+                },
+                "variables": {
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {"type": "object"},
+                    ]
+                },
+                "data_format": {"type": "string"},
+                "dataFormat": {"type": "string"},
+                "data_structure": {"type": "object"},
+                "dataStructure": {"type": "object"},
+                "description": {"type": "string"},
+            },
+            "additionalProperties": True,
+        },
     },
     "required": [
         "data_available",

@@ -1,4 +1,5 @@
 import io
+import inspect
 import json
 import threading
 from pathlib import Path
@@ -11,6 +12,7 @@ from auto_research.claude_profiles import plugin_skill
 from auto_research.claude_runner import ClaudeRunner
 from auto_research.events import EventEmitter
 from auto_research.runtime import RunCancelled
+from auto_research.stage_policy import CLAUDE_IDLE_TIMEOUT_S
 
 FAKE_CLAUDE = (Path(__file__).parent / "fixtures" / "fake_claude.py").resolve()
 
@@ -185,6 +187,23 @@ def test_run_writes_trace_files_and_paths(tmp_path: Path, fake_claude_bin: Path)
     assert finished["session_id"] == "fake"
 
 
+def test_trace_dirs_continue_after_existing_resume_traces(tmp_path: Path, fake_claude_bin: Path):
+    root = tmp_path / "traces" / "run-1"
+    (root / "0001_trace_test").mkdir(parents=True)
+    stream = io.StringIO()
+    emitter = EventEmitter(stream=stream, run_id="run-1")
+
+    runner = ClaudeRunner(claude_bin=str(fake_claude_bin))
+    runner.run("hello trace", workspace=tmp_path, emit=emitter, stage="trace_test")
+    runner = ClaudeRunner(claude_bin=str(fake_claude_bin))
+    runner.run("hello trace again", workspace=tmp_path, emit=emitter, stage="trace_test")
+
+    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+    finished = [ev for ev in events if ev["type"] == "claude_call_finished"]
+    assert finished[0]["trace_path"].startswith("traces/run-1/0002_trace_test")
+    assert finished[1]["trace_path"].startswith("traces/run-1/0003_trace_test")
+
+
 def test_lit_review_writes_file(tmp_path: Path, fake_claude_bin: Path):
     (tmp_path / "quality_reports").mkdir()
     runner = ClaudeRunner(claude_bin=str(fake_claude_bin))
@@ -204,9 +223,13 @@ def test_run_detects_local_idle_timeout(tmp_path: Path):
     )
     sleepy.chmod(0o755)
     runner = ClaudeRunner(claude_bin=str(sleepy), min_interval_s=0)
+    stream = io.StringIO()
+    emitter = EventEmitter(stream=stream, run_id="run-idle")
     result = runner.run(
         "hello",
         workspace=tmp_path,
+        emit=emitter,
+        stage="review_paper_r1",
         timeout_s=30,
         idle_timeout_s=1.0,
         max_retries=0,
@@ -214,6 +237,29 @@ def test_run_detects_local_idle_timeout(tmp_path: Path):
     assert result.exit_code == -1
     assert result.transient_class == "idle_timeout_local"
     assert result.duration_s < 10
+    finished = next(
+        ev for ev in (json.loads(line) for line in stream.getvalue().splitlines())
+        if ev["type"] == "claude_call_finished"
+    )
+    assert finished["timeout_kind"] == "idle_timeout_local"
+    assert finished["silent_for_s"] >= 1
+    assert finished["last_stream_event_type"] == "system"
+    assert finished["child_pid"] > 0
+    assert finished["process_group_killed"] is True
+
+
+def test_default_idle_timeout_is_thirty_minutes(tmp_path: Path):
+    fake = tmp_path / "ok-claude"
+    fake.write_text(
+        "#!/bin/bash\n"
+        'printf \'{"type":"system","subtype":"init","session_id":"x","claude_code_version":"x","slash_commands":[]}\\n\'\n'
+        'printf \'{"type":"result","subtype":"success","result":"ok","total_cost_usd":0.001,"usage":{"input_tokens":1,"output_tokens":1}}\\n\'\n'
+        "exit 0\n"
+    )
+    fake.chmod(0o755)
+    runner = ClaudeRunner(claude_bin=str(fake), min_interval_s=0)
+    param = inspect.signature(runner.run).parameters["idle_timeout_s"]
+    assert param.default == float(CLAUDE_IDLE_TIMEOUT_S)
 
 
 def test_run_classifies_api_stream_idle_in_result(tmp_path: Path):

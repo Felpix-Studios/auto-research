@@ -86,6 +86,13 @@ enum StageCatalog {
             loopInvocationPrefixes: []
         ),
         StageInfo(
+            key: "data_resolver",
+            displayName: "Data Access",
+            aliases: ["data_access"],
+            isLoop: false,
+            loopInvocationPrefixes: []
+        ),
+        StageInfo(
             key: "analysis_loop",
             displayName: "Analysis Loop",
             aliases: ["analysis"],
@@ -150,5 +157,97 @@ enum StageCatalog {
     /// the name is not a known stage.
     static func info(for name: String) -> StageInfo? {
         all.first { $0.matches(name) }
+    }
+
+    /// Resolve noisy implementation sub-stages to the logical stage the user
+    /// understands in activity feeds.
+    static func activityInfo(for name: String) -> StageInfo? {
+        if let direct = info(for: name) {
+            return direct
+        }
+        switch name {
+        case _ where name.hasPrefix("ingest:"):
+            return info(for: "ingest")
+        case "data_selection":
+            return info(for: "data_finder")
+        case "r_review_summary":
+            return info(for: "analysis_loop")
+        case "proofread_initial", "revise_proofread":
+            return info(for: "proofread_revise")
+        case "provider_docs_ipums":
+            return info(for: "data_resolver")
+        case "review_triage", "data_finder_backtrack":
+            return info(for: "manuscript_review_loop")
+        default:
+            break
+        }
+        for stage in all where stage.isLoop {
+            if stage.loopInvocationPrefixes.contains(where: { matchesLoopSubRound(name: name, prefix: $0) }) {
+                return stage
+            }
+        }
+        return nil
+    }
+
+    private static func matchesLoopSubRound(name: String, prefix: String) -> Bool {
+        guard name.hasPrefix(prefix) else { return false }
+        let suffix = String(name.dropFirst(prefix.count))
+        if suffix.isEmpty { return true }
+        if suffix.hasPrefix("_backtrack") { return true }
+        if suffix.hasPrefix("_r"), suffix.count > 2 {
+            let digits = suffix.dropFirst(2)
+            return !digits.isEmpty && digits.allSatisfy(\.isNumber)
+        }
+        return false
+    }
+
+    static func displayName(forInvocation name: String?) -> String {
+        guard let name, !name.isEmpty else { return "Unknown stage" }
+        if let round = roundNumber(name, prefix: "analysis_backtrack_r") {
+            return "Analysis backtrack round \(round)"
+        }
+        if let round = roundNumber(name, prefix: "analysis_r") {
+            return "Analysis round \(round)"
+        }
+        if let round = roundNumber(name, prefix: "review_r_r") {
+            return "R review round \(round)"
+        }
+        if let round = roundNumber(name, prefix: "review_paper_r") {
+            return "Manuscript review round \(round)"
+        }
+        if let round = roundNumber(name, prefix: "revise_paper_r") {
+            return "Revision round \(round)"
+        }
+        if let round = roundNumber(name, prefix: "quality_gate_r") {
+            return "Quality gate round \(round)"
+        }
+        if name.hasPrefix("data_finder_backtrack") {
+            return "Data finder backtrack"
+        }
+        switch name {
+        case "data_selection":
+            return "Data selection"
+        case "validate_bib":
+            return "Bibliography validation"
+        default:
+            break
+        }
+        if let stage = activityInfo(for: name) {
+            return stage.displayName
+        }
+        return name
+            .replacingOccurrences(of: "_", with: " ")
+            .split(separator: " ")
+            .map { word in
+                word.prefix(1).uppercased() + String(word.dropFirst())
+            }
+            .joined(separator: " ")
+    }
+
+    private static func roundNumber(_ name: String, prefix: String) -> Int? {
+        guard name.hasPrefix(prefix) else { return nil }
+        let suffix = name.dropFirst(prefix.count)
+        guard !suffix.isEmpty, suffix.allSatisfy(\.isNumber) else { return nil }
+        return Int(suffix)
     }
 }

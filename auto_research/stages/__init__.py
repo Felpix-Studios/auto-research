@@ -7,6 +7,7 @@ handles error catching, persistence, and event emission boilerplate.
 from auto_research.stages import (  # noqa: F401
     analysis,
     data_acquirer,
+    data_resolver,
     draft,
     gap_finder,
     ingest,

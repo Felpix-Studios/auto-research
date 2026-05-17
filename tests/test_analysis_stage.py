@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from auto_research.budget import OPUS_47, SONNET_46
 from auto_research.budget import get as get_budget
 from auto_research.claude_runner import ClaudeRunner
 from auto_research.events import EventEmitter
@@ -60,6 +61,7 @@ def _state_for_workspace(ws: Path) -> RunState:
         data_selection_path="quality_reports/data_selection_test.json",
         data_finder_report_path="quality_reports/data_exploration_test.md",
         data_source="https://example.com/public.csv",
+        real_data_verified=True,
     )
 
 
@@ -85,6 +87,59 @@ def test_data_analysis_verification_fails_without_artifacts(
     assert result.analysis_rounds_run == 0
     unresolved = next(e for e in _events(ws) if e["type"] == "analysis_unresolved")
     assert "no R scripts" in unresolved["last_error"]
+
+
+def test_empirical_non_automatable_data_skips_analysis_with_manifest(tmp_path: Path):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    state = RunState(
+        workspace_path=str(ws),
+        budget_mode="fast-and-dirty",
+        research_track="empirical",
+        used_theoretical_fallback=False,
+        data_automatable=False,
+    )
+
+    class Runner:
+        def run(self, *args, **kwargs):
+            raise AssertionError("analysis plugin should not run")
+
+    result = analysis.run(state, Runner(), get_budget("fast-and-dirty"), _emitter(ws))
+
+    assert result.analysis_rounds_run == 0
+    manifest = ws / "quality_reports" / "sidecars" / "analysis_manifest.json"
+    assert manifest.exists()
+    data = json.loads(manifest.read_text())
+    assert data["status"] == "skipped"
+    assert data["payload"]["execution_status"] == "skipped"
+    events = _events(ws)
+    assert any(e["type"] == "info" and "not automatable" in e.get("message", "") for e in events)
+
+
+def test_data_analysis_uses_analysis_profile_and_review_stays_default_plugin(
+    tmp_path: Path, fake_claude_bin: Path
+):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    state = _state_for_workspace(ws)
+    runner = ClaudeRunner(
+        claude_bin=str(fake_claude_bin),
+        min_interval_s=0,
+        plugin_model=SONNET_46,
+        analysis_model=OPUS_47,
+    )
+
+    result = analysis.run(state, runner, get_budget("caffeinated-post-doc"), _emitter(ws))
+
+    assert result.analysis_rounds_run == 1
+    events = _events(ws)
+    starts = {
+        e["stage"]: e
+        for e in events
+        if e["type"] == "claude_call_started"
+    }
+    assert starts["analysis_r1"]["model"] == OPUS_47
+    assert starts["review_r_r1"]["model"] == SONNET_46
 
 
 def test_host_rscript_runs_when_analysis_writes_scripts_only(

@@ -69,6 +69,15 @@ class RunState:
     r_review_critical_count: int | None = None
     r_review_high_count: int | None = None
     data_backtracks_run: int = 0
+    data_search_redos_run: int = 0
+    data_access_status: str | None = None
+    data_access_manifest_path: str | None = None
+    ipums_extract_id: str | None = None
+    ipums_data_path: str | None = None
+    real_data_verified: bool = False
+    sidecar_paths: dict[str, str] = field(default_factory=dict)
+    validation_status: str | None = None
+    allow_generated_data_collection: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)

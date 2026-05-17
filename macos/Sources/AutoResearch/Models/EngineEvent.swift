@@ -29,6 +29,7 @@ struct EngineEvent: Identifiable, Hashable {
     var suggestedAction: String? { data["suggested_action"]?.asString }
     var retryAttempt: Int? { data["attempt"]?.asInt }
     var backoffSeconds: Double? { data["backoff_s"]?.asDouble }
+    var nextBackoffSeconds: Double? { data["next_backoff_s"]?.asDouble ?? data["backoff_s"]?.asDouble }
     var toolName: String? { data["tool_name"]?.asString }
     var toolInputPreview: String? { data["input_preview"]?.asString }
     var toolOk: Bool? { data["ok"]?.asBool }
@@ -41,11 +42,35 @@ struct EngineEvent: Identifiable, Hashable {
     var promptPreview: String? { data["prompt_preview"]?.asString }
     var model: String? { data["model"]?.asString }
     var exitCode: Int? { data["exit_code"]?.asInt }
+    var timedOut: Bool? { data["timed_out"]?.asBool }
+    var timeoutKind: String? { data["timeout_kind"]?.asString }
+    var silentForSeconds: Double? { data["silent_for_s"]?.asDouble }
+    var lastStreamAt: String? { data["last_stream_at"]?.asString }
+    var lastToolName: String? { data["last_tool_name"]?.asString }
+    var lastToolPreview: String? { data["last_tool_preview"]?.asString }
     var textEventsCount: Int? { data["text_events"]?.asInt }
     var subagentsCount: Int? { data["subagents"]?.asInt }
+    var promptChars: Int? { data["prompt_chars"]?.asInt }
+    var validationStatus: String? { data["validation_status"]?.asString }
+    var issueCount: Int? { data["issue_count"]?.asInt }
+    var sidecarType: String? { data["sidecar_type"]?.asString }
+    var sidecarPath: String? { data["sidecar_path"]?.asString }
+    var artifactSummaryPath: String? { data["summary_path"]?.asString }
     var projectedTotalUSDMid: Double? { data["projected_total_usd_mid"]?.asDouble }
     var projectedRemainingUSDMid: Double? { data["projected_remaining_usd_mid"]?.asDouble }
     var artifactPath: String? { data["path"]?.asString }
+    var createdCount: Int? { data["created_count"]?.asInt }
+    var modifiedCount: Int? { data["modified_count"]?.asInt }
+    var totalCreatedCount: Int? { data["total_created_count"]?.asInt }
+    var totalModifiedCount: Int? { data["total_modified_count"]?.asInt }
+    var latestArtifactPath: String? { data["latest_path"]?.asString ?? artifactPath }
+    var latestArtifactChange: String? { data["latest_change"]?.asString }
+    var recoveryReason: String? {
+        data["reason"]?.asString
+            ?? data["degradation_reason"]?.asString
+            ?? transientClass
+            ?? message
+    }
     var promptPath: String? { data["prompt_path"]?.asString }
     var tracePath: String? { data["trace_path"]?.asString }
     var streamPath: String? { data["stream_path"]?.asString }
@@ -56,6 +81,13 @@ struct EngineEvent: Identifiable, Hashable {
     var outputFiles: [String] {
         guard let raw = data["output_files"]?.value as? [Any] else { return [] }
         return raw.compactMap { $0 as? String }
+    }
+    var recentArtifactPaths: [String] {
+        guard let raw = data["recent_files"]?.value as? [Any] else { return [] }
+        return raw.compactMap { item in
+            guard let dict = item as? [String: Any] else { return nil }
+            return dict["path"] as? String
+        }
     }
     var isMidCallNoise: Bool {
         switch type {
@@ -70,12 +102,16 @@ struct EngineEvent: Identifiable, Hashable {
         switch type {
         case "engine_start", "engine_done",
              "stage_start", "stage_end",
-             "file_created", "file_modified", "files_changed",
+             "artifact_activity", "artifact_summary",
              "error",
              "pause_requested", "pause_acknowledged", "cancel_requested",
              "qa_iteration",
              "analysis_exec_start", "analysis_exec_done",
              "analysis_review_unresolved", "analysis_unresolved",
+             "sidecar_validated", "validation_warning", "stage_degraded",
+             "stage_retrying", "stage_recovered", "artifact_salvaged",
+             "checkpoint_reused", "plugin_prompt_warning",
+             "credential_required",
              "cost_forecast",
              "claude_retry",
              "info":
@@ -90,6 +126,9 @@ struct EngineEvent: Identifiable, Hashable {
             || type == "claude_done"
             || type == "claude_call_started"
             || type == "claude_call_finished"
+            || type == "file_created"
+            || type == "file_modified"
+            || type == "files_changed"
     }
 
     func localTimeString(timeZone: TimeZone = .autoupdatingCurrent) -> String {
@@ -132,15 +171,40 @@ struct EngineEvent: Identifiable, Hashable {
             return "paused at stage boundary"
         case "cancel_requested":
             return "cancel requested"
+        case "credential_required":
+            let name = data["display_name"]?.asString ?? "credential"
+            return "\(name) required"
         case "stage_start":
-            return "▶︎ \(stage ?? "?")"
+            return "Started \(stageDisplayName)"
         case "stage_end":
-            let dur = durationSeconds.map { String(format: "%.1fs", $0) } ?? "?"
-            return "✓ \(stage ?? "?") (\(dur))"
+            let dur = durationSeconds.map { formatStageDuration($0) } ?? "?"
+            return "Completed \(stageDisplayName) (\(dur))"
+        case "artifact_activity":
+            let created = createdCount ?? 0
+            let modified = modifiedCount ?? 0
+            var parts: [String] = []
+            if created > 0 { parts.append("\(created) created") }
+            if modified > 0 { parts.append("\(modified) modified") }
+            if parts.isEmpty { parts.append("files changed") }
+            if let latest = latestArtifactPath, !latest.isEmpty {
+                return "Files updating: \(parts.joined(separator: ", ")) · latest \(latest)"
+            }
+            return "Files updating: \(parts.joined(separator: ", "))"
+        case "artifact_summary":
+            let created = createdCount ?? 0
+            let modified = modifiedCount ?? 0
+            var parts: [String] = []
+            if created > 0 { parts.append("\(created) created") }
+            if modified > 0 { parts.append("\(modified) modified") }
+            if parts.isEmpty { parts.append("files changed") }
+            if let latest = latestArtifactPath, !latest.isEmpty {
+                return "Files written: \(parts.joined(separator: ", ")) · latest \(latest)"
+            }
+            return "Files written: \(parts.joined(separator: ", "))"
         case "file_created":
-            return "created \(artifactPath ?? "")"
+            return "File created: \(artifactPath ?? "")"
         case "file_modified":
-            return "modified \(artifactPath ?? "")"
+            return "File updated: \(artifactPath ?? "")"
         case "input_queued":
             return "input queued"
         case "user_input_applied":
@@ -155,48 +219,88 @@ struct EngineEvent: Identifiable, Hashable {
             return "attachment summary issue: \(message ?? "")"
         case "claude_invocation":
             let preview = promptPreview ?? ""
-            return "→ claude \(stage ?? "?"): \(preview.prefix(80))"
+            return "claude \(stage ?? "?"): \(preview.prefix(80))"
         case "claude_call_started":
             let modelText = model.map { " · \($0)" } ?? ""
-            return "→ claude \(stage ?? "?")\(modelText)"
+            return "Claude attempt started: \(stageDisplayName)\(modelText)"
         case "claude_done", "claude_call_finished":
-            let cost = costUSD.map { String(format: "$%.4f", $0) } ?? "?"
-            let dur = durationSeconds.map { String(format: "%.1fs", $0) } ?? "?"
-            if let toolCalls = toolCallsCount, toolCalls > 0 {
-                return "← claude \(stage ?? "?") (\(dur), \(cost), \(toolCalls) tools)"
+            let failed = (exitCode ?? 0) != 0 || timedOut == true || transientClass != nil
+            let verb = timedOut == true ? "timed out" : (failed ? "failed" : "completed")
+            if timedOut == true, let timeoutDetail = timeoutDetailText {
+                return "Claude attempt \(verb): \(stageDisplayName) (\(timeoutDetail), \(claudeAttemptFacts(failed: failed)))"
             }
-            return "← claude \(stage ?? "?") (\(dur), \(cost))"
+            return "Claude attempt \(verb): \(stageDisplayName) (\(claudeAttemptFacts(failed: failed)))"
+        case "stage_retrying":
+            let reason = recoveryReason ?? "stage issue"
+            let backoff = nextBackoffSeconds.map { formatStageDuration($0) } ?? "soon"
+            return "Retrying \(stageDisplayName) after \(reason) (next attempt in \(backoff))"
+        case "stage_recovered":
+            if recoveryReason == "review_report_missing_using_quality_gate" {
+                return "Review report missing; using quality gate as fallback"
+            }
+            if recoveryReason == "revision_summary_recovered_from_manuscript_changes" {
+                return "Recovered revision summary from manuscript changes"
+            }
+            return "Recovered \(stageDisplayName) from \(recoveryReason ?? "partial artifacts")"
+        case "artifact_salvaged":
+            return "Salvaged missing artifact: \(message ?? recoveryReason ?? "artifact recovered")"
+        case "checkpoint_reused":
+            return "Reused \(stageDisplayName) checkpoint/report"
+        case "plugin_prompt_warning":
+            return "Prompt warning: \(message ?? recoveryReason ?? "plugin prompt warning")"
+        case "claude_retry":
+            let kind = transientClass == "idle_timeout_local" ? "no CLI output" : (transientClass ?? "transient issue")
+            let backoff = nextBackoffSeconds.map { formatStageDuration($0) } ?? "?"
+            return "Retrying Claude attempt for \(stageDisplayName) after \(kind) (\(backoff) backoff)"
+        case "analysis_exec_start":
+            return "Analysis execution started"
+        case "analysis_exec_done":
+            let dur = durationSeconds.map { formatStageDuration($0) } ?? "?"
+            if timedOut == true {
+                return "Analysis execution timed out (\(dur))"
+            }
+            if let exitCode, exitCode != 0 {
+                return "Analysis execution failed with exit \(exitCode) (\(dur))"
+            }
+            return "Analysis execution completed (\(dur))"
         case "cost_forecast":
             let actual = costUSD.map { String(format: "$%.2f", $0) } ?? "$0.00"
             let total = projectedTotalUSDMid.map { String(format: "~$%.2f", $0) } ?? "?"
             let remaining = projectedRemainingUSDMid.map { String(format: "~$%.2f", $0) } ?? "?"
             return "cost forecast \(actual) / \(total) (\(remaining) remaining)"
-        case "claude_retry":
-            let kind = transientClass ?? "transient"
-            let backoff = backoffSeconds.map { String(format: "%.0fs", $0) } ?? "?"
-            return "↻ retrying \(stage ?? "?") (\(kind), backoff \(backoff))"
         case "claude_tool_call":
             let tool = toolName ?? "?"
             let preview = toolInputPreview.map { $0.isEmpty ? "" : " \($0)" } ?? ""
-            return "  · \(tool)\(preview)"
+            return "\(tool)\(preview)"
         case "claude_tool_result":
             let tool = toolName ?? "?"
-            return "  · \(tool) \(toolOk == false ? "✗" : "✓")"
+            return "\(tool) \(toolOk == false ? "failed" : "succeeded")"
         case "claude_subagent":
             let label = subagentLabel ?? "subagent"
             let preview = promptPreview ?? ""
-            return "  ◌ \(label): \(preview.prefix(80))"
+            return "\(label): \(preview.prefix(80))"
         case "claude_progress":
             let el = elapsedSeconds.map { String(format: "%.0fs", $0) } ?? "?"
             let tc = toolCallsCount ?? 0
-            return "  … \(stage ?? "?") (\(el), \(tc) tools)"
+            return "\(stageDisplayName) (\(el), \(tc) tools)"
         case "claude_text":
-            return "  ✎ \(excerpt ?? "")"
+            return excerpt ?? ""
         case "qa_iteration":
             let r = round ?? 0
             let sc = score.map(String.init) ?? "?"
             let ff = fatalFlaws.map(String.init) ?? "?"
             return "QA round \(r): score=\(sc) fatal_flaws=\(ff)"
+        case "sidecar_validated":
+            let status = validationStatus ?? "unchecked"
+            let issues = issueCount ?? 0
+            return "validated \(sidecarType ?? "sidecar") (\(status), \(issues) issues)"
+        case "validation_warning":
+            return "validation \(data["code"]?.asString ?? "warning"): \(message ?? "")"
+        case "stage_degraded":
+            if data["degradation_reason"]?.asString == "missing_revision_source" {
+                return "Review repair source missing; continuing with caveat"
+            }
+            return "stage degraded: \(data["degradation_reason"]?.asString ?? message ?? "")"
         case "info":
             return message ?? "info"
         case "error":
@@ -204,6 +308,44 @@ struct EngineEvent: Identifiable, Hashable {
         default:
             return "\(type) \(message ?? "")"
         }
+    }
+
+    private var stageDisplayName: String {
+        StageCatalog.displayName(forInvocation: stage)
+    }
+
+    private func claudeAttemptFacts(failed: Bool) -> String {
+        let dur = durationSeconds.map { formatStageDuration($0) } ?? "?"
+        let usage: String
+        if failed, (costUSD ?? 0) <= 0 {
+            usage = "usage unavailable"
+        } else {
+            usage = costUSD.map { String(format: "$%.4f", $0) } ?? "usage unavailable"
+        }
+        if let toolCalls = toolCallsCount, toolCalls > 0 {
+            return "\(dur), \(usage), \(toolCalls) tools"
+        }
+        return "\(dur), \(usage)"
+    }
+
+    private var timeoutDetailText: String? {
+        if timeoutKind == "idle_timeout_local", let silentForSeconds {
+            return "no CLI output for \(formatTimeoutDuration(silentForSeconds))"
+        }
+        if timeoutKind == "wall_clock" {
+            return "wall-clock limit reached"
+        }
+        if timeoutKind == "idle_timeout_api" {
+            return "Claude stream idle timeout"
+        }
+        return timeoutKind
+    }
+
+    private func formatTimeoutDuration(_ seconds: Double) -> String {
+        if seconds >= 60, Int(seconds.rounded()) % 60 == 0 {
+            return "\(Int(seconds.rounded()) / 60)m"
+        }
+        return formatStageDuration(seconds)
     }
 
     static func decode(from line: String) -> EngineEvent? {
@@ -245,16 +387,18 @@ enum EventDisplayKind: Equatable {
 
     static func classify(_ event: EngineEvent) -> EventDisplayKind {
         switch event.type {
-        case "stage_start", "stage_end":
+        case "stage_start", "stage_end", "stage_retrying", "stage_recovered",
+             "checkpoint_reused", "plugin_prompt_warning":
             return .stage
         case "error":
             return .error(fatal: event.fatal ?? false)
-        case "pause_requested", "pause_acknowledged", "cancel_requested", "engine_done":
+        case "pause_requested", "pause_acknowledged", "cancel_requested", "credential_required", "engine_done":
             if event.status == ThreadStatus.cancelled.rawValue {
                 return .control
             }
             return event.type == "engine_done" ? .normal : .control
-        case "file_created", "file_modified", "attachment_queued", "attachment_summary_done":
+        case "artifact_activity", "artifact_summary", "file_created", "file_modified", "attachment_queued",
+             "attachment_summary_done", "artifact_salvaged", "sidecar_validated":
             return .artifact
         case "input_queued", "user_input_applied":
             return .userInput

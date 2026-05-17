@@ -13,23 +13,34 @@ struct ContentView: View {
     private let defaultSidebarWidth: Double = 260
     private let minSidebarWidth: Double = 260
     private let maxSidebarWidth: Double = 480
+    private let detailMinWidth: Double = 560
 
     var body: some View {
-        HStack(spacing: 0) {
-            Sidebar(selection: $selection, showingNewThread: $showingNewThread)
-                .frame(width: CGFloat(clampedLiveSidebarWidth))
-                .frame(maxHeight: .infinity)
-                .overlay(alignment: .trailing) {
-                    SidebarResizeDivider(
-                        liveWidth: $liveSidebarWidth,
-                        storedWidth: $sidebarWidth,
-                        minWidth: minSidebarWidth,
-                        maxWidth: maxSidebarWidth
-                    )
-                }
+        GeometryReader { geo in
+            let effectiveMaxSidebarWidth = max(
+                minSidebarWidth,
+                min(maxSidebarWidth, Double(geo.size.width) - detailMinWidth)
+            )
+            HStack(spacing: 0) {
+                Sidebar(selection: $selection, showingNewThread: $showingNewThread)
+                    .frame(width: CGFloat(clampSidebarWidth(liveSidebarWidth, maxWidth: effectiveMaxSidebarWidth)))
+                    .frame(maxHeight: .infinity)
+                    .transaction { transaction in
+                        transaction.animation = nil
+                    }
+                    .overlay(alignment: .trailing) {
+                        SidebarResizeDivider(
+                            liveWidth: $liveSidebarWidth,
+                            storedWidth: $sidebarWidth,
+                            minWidth: minSidebarWidth,
+                            maxWidth: effectiveMaxSidebarWidth
+                        )
+                    }
 
-            detail
-                .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
+                detail
+                    .frame(minWidth: CGFloat(detailMinWidth), maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showingNewThread) {
@@ -43,7 +54,7 @@ struct ContentView: View {
             store.updateSelection(selection)
         }
         .onChange(of: sidebarWidth) { _, newValue in
-            liveSidebarWidth = clampSidebarWidth(newValue)
+            liveSidebarWidth = clampSidebarWidth(newValue, maxWidth: maxSidebarWidth)
         }
         .onChange(of: selection) { _, newValue in
             store.updateSelection(newValue)
@@ -51,15 +62,11 @@ struct ContentView: View {
     }
 
     private var clampedStoredSidebarWidth: Double {
-        clampSidebarWidth(sidebarWidth)
+        clampSidebarWidth(sidebarWidth, maxWidth: maxSidebarWidth)
     }
 
-    private var clampedLiveSidebarWidth: Double {
-        clampSidebarWidth(liveSidebarWidth)
-    }
-
-    private func clampSidebarWidth(_ value: Double) -> Double {
-        min(max(value.isFinite ? value : defaultSidebarWidth, minSidebarWidth), maxSidebarWidth)
+    private func clampSidebarWidth(_ value: Double, maxWidth: Double) -> Double {
+        min(max(value.isFinite ? value : defaultSidebarWidth, minSidebarWidth), maxWidth)
     }
 
     @ViewBuilder
@@ -99,10 +106,14 @@ private struct SidebarResizeDivider: View {
                 .onChanged { value in
                     let start = dragStartWidth ?? liveWidth
                     dragStartWidth = start
-                    liveWidth = clamp(start + value.translation.width)
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        liveWidth = pixelRound(clamp(start + value.translation.width))
+                    }
                 }
                 .onEnded { _ in
-                    liveWidth = clamp(liveWidth)
+                    liveWidth = pixelRound(clamp(liveWidth))
                     storedWidth = liveWidth
                     dragStartWidth = nil
                 }
@@ -125,5 +136,10 @@ private struct SidebarResizeDivider: View {
 
     private func clamp(_ value: Double) -> Double {
         min(max(value.isFinite ? value : minWidth, minWidth), maxWidth)
+    }
+
+    private func pixelRound(_ value: Double) -> Double {
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        return (value * scale).rounded() / scale
     }
 }

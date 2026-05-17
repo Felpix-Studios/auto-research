@@ -82,6 +82,7 @@ _BASE_STAGE_ESTIMATES_SONNET: dict[str, float] = {
     "lit_review": 3.50,
     "research_design": 0.20,
     "data_finder": 2.40,
+    "data_resolver": 0.35,
     "analysis_loop": 4.00,
     "draft": 2.00,
     "proofread_revise": 0.80,
@@ -97,6 +98,7 @@ _STAGE_ORDER = [
     "lit_review",
     "research_design",
     "data_finder",
+    "data_resolver",
     "analysis_loop",
     "draft",
     "proofread_revise",
@@ -205,8 +207,14 @@ def write_cost_forecast(
     payload["schema_version"] = SCHEMA_VERSION
     target = workspace / "control" / "cost_forecast.json"
     target.parent.mkdir(parents=True, exist_ok=True)
+    previous_payload: dict[str, Any] | None = None
+    if target.exists():
+        try:
+            previous_payload = json.loads(target.read_text())
+        except Exception:
+            previous_payload = None
     target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    if emit is not None:
+    if emit is not None and _forecast_event_changed(previous_payload, payload):
         emit.emit(
             "cost_forecast",
             actual_cost_usd=forecast.actual_cost_usd,
@@ -220,6 +228,21 @@ def forecast_to_dict(forecast: CostForecast) -> dict[str, Any]:
     data = asdict(forecast)
     data["stages"] = [asdict(stage) for stage in forecast.stages]
     return data
+
+
+def _forecast_event_changed(previous: dict[str, Any] | None, current: dict[str, Any]) -> bool:
+    if previous is None:
+        return True
+    keys = (
+        "actual_cost_usd",
+        "projected_total_usd_mid",
+        "projected_remaining_usd_mid",
+        "current_stage",
+    )
+    for key in keys:
+        if previous.get(key) != current.get(key):
+            return True
+    return False
 
 
 def _rate_for_model(model: str, rates: dict[str, ModelRate]) -> ModelRate:
@@ -315,7 +338,7 @@ def _remaining_stage_forecasts(
 
 
 def _skip_stage(stage: str, state: RunState) -> bool:
-    if stage in {"data_finder", "analysis_loop"}:
+    if stage in {"data_finder", "data_resolver", "analysis_loop"}:
         return bool(getattr(state, "used_theoretical_fallback", False)) or (
             getattr(state, "research_track", None) == "theoretical"
         )
@@ -327,6 +350,10 @@ def _model_for_stage(stage: str, budget: BudgetConfig) -> str:
         return budget.ingest_model
     if stage == "lit_review":
         return budget.librarian_model
+    if stage == "analysis_loop":
+        return budget.analysis_model
+    if stage == "draft":
+        return budget.writing_model
     if stage in {"topic_seed", "research_design"}:
         return budget.reasoning_model
     return budget.plugin_model

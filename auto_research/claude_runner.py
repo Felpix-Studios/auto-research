@@ -1,8 +1,8 @@
 """Subprocess wrapper around `claude --print --output-format stream-json`.
 
-The runner owns three invocation profiles:
+The runner owns stage-specific invocation profiles:
 - structured stages use schema-backed output with isolated tools/MCPs;
-- plugin stages keep Claude Code plugin support enabled;
+- plugin stages keep Claude Code plugin support enabled, with optional analysis/writing model roles;
 - startup inspection reads the CLI init event before any expensive stage work.
 
 Cost and token accounting are read from Claude Code's own stream-json events.
@@ -31,6 +31,11 @@ from auto_research.claude_profiles import (
 from auto_research.events import EventDetail, utcnow_iso
 from auto_research.json_utils import extract_first_json_object
 from auto_research.runtime import RunCancelled
+from auto_research.stage_policy import (
+    CLAUDE_IDLE_TIMEOUT_S,
+    DEFAULT_CLAUDE_WALL_TIMEOUT_S,
+    STRUCTURED_CLAUDE_WALL_TIMEOUT_S,
+)
 
 if TYPE_CHECKING:
     from auto_research.events import EventEmitter
@@ -60,6 +65,7 @@ class ClaudeResult:
     all_events: list[dict] = field(default_factory=list)
     stderr: str = ""
     transient_class: str | None = None
+    trace_path: str | None = None
 
 
 class ClaudeJSONError(RuntimeError):
@@ -196,6 +202,8 @@ class ClaudeRunner:
         ingest_model: str | None = None,
         reasoning_model: str | None = None,
         plugin_model: str | None = None,
+        analysis_model: str | None = None,
+        writing_model: str | None = None,
         cancellation_requested: Callable[[], bool] | None = None,
         on_child_start: Callable[[int, str | None], None] | None = None,
         on_child_exit: Callable[[], None] | None = None,
@@ -204,6 +212,8 @@ class ClaudeRunner:
         self.ingest_model = ingest_model
         self.reasoning_model = reasoning_model
         self.plugin_model = plugin_model
+        self.analysis_model = analysis_model
+        self.writing_model = writing_model
         self.cancellation_requested = cancellation_requested
         self.on_child_start = on_child_start
         self.on_child_exit = on_child_exit
@@ -220,6 +230,10 @@ class ClaudeRunner:
             return structured_ingest(self.ingest_model)
         if name == "structured_reasoning":
             return structured_reasoning(self.reasoning_model)
+        if name == "plugin_analysis":
+            return plugin_skill(self.analysis_model)
+        if name == "plugin_writing":
+            return plugin_skill(self.writing_model)
         return plugin_skill(self.plugin_model)
 
     @staticmethod
@@ -278,11 +292,23 @@ class ClaudeRunner:
     ) -> Path | None:
         if emit is None:
             return None
-        self._trace_sequence += 1
         run_id = str(getattr(emit, "run_id", None) or "no-run")
         safe_stage = _safe_name(stage or "claude")
         suffix = f"_retry{attempt - 1}" if attempt > 1 else ""
-        trace_dir = workspace / "traces" / run_id / f"{self._trace_sequence:04d}_{safe_stage}{suffix}"
+        root = workspace / "traces" / run_id
+        root.mkdir(parents=True, exist_ok=True)
+        existing: list[int] = []
+        for path in root.iterdir():
+            if not path.is_dir():
+                continue
+            match = re.match(r"^(\d+)_", path.name)
+            if match:
+                existing.append(int(match.group(1)))
+        self._trace_sequence = max([self._trace_sequence, *existing], default=0) + 1
+        trace_dir = root / f"{self._trace_sequence:04d}_{safe_stage}{suffix}"
+        while trace_dir.exists():
+            self._trace_sequence += 1
+            trace_dir = root / f"{self._trace_sequence:04d}_{safe_stage}{suffix}"
         trace_dir.mkdir(parents=True, exist_ok=True)
         return trace_dir
 
@@ -366,12 +392,12 @@ class ClaudeRunner:
         self,
         prompt: str,
         workspace: Path,
-        timeout_s: int = 1800,
+        timeout_s: int | None = DEFAULT_CLAUDE_WALL_TIMEOUT_S,
         emit: EventEmitter | None = None,
         stage: str | None = None,
         profile: str | ClaudeInvocationProfile | None = None,
         json_schema: dict[str, Any] | None = None,
-        idle_timeout_s: float | None = 600.0,
+        idle_timeout_s: float | None = float(CLAUDE_IDLE_TIMEOUT_S),
         max_retries: int = 2,
     ) -> ClaudeResult:
         prompt = self._sanitize_prompt(prompt)
@@ -411,7 +437,7 @@ class ClaudeRunner:
         active_profile: ClaudeInvocationProfile,
         prompt: str,
         workspace: Path,
-        timeout_s: int,
+        timeout_s: int | None,
         emit: EventEmitter | None,
         stage: str | None,
         idle_timeout_s: float | None,
@@ -432,6 +458,7 @@ class ClaudeRunner:
                 profile=active_profile.name,
                 model=active_profile.model,
                 prompt_preview=prompt[:200] + ("…" if len(prompt) > 200 else ""),
+                prompt_chars=len(prompt),
                 prompt_path=prompt_path or None,
                 trace_path=trace_path or None,
                 attempt=attempt if attempt > 1 else None,
@@ -449,6 +476,11 @@ class ClaudeRunner:
             cwd=str(workspace),
             start_new_session=True,
         )
+        child_pid = proc.pid
+        try:
+            child_pgid: int | None = os.getpgid(proc.pid)
+        except Exception:
+            child_pgid = None
         self._notify_child_start(proc, stage)
         if proc.stdin is not None:
             try:
@@ -494,6 +526,8 @@ class ClaudeRunner:
             "last_text_excerpt": "",
             "text_events": 0,
             "subagents": 0,
+            "last_stream_at": started_at_iso,
+            "last_stream_event_type": "",
         }
         attempt_field = attempt if attempt > 1 else None
 
@@ -684,6 +718,8 @@ class ClaudeRunner:
                 ev = json.loads(line)
             except json.JSONDecodeError:
                 return
+            mid_call_state["last_stream_at"] = utcnow_iso()
+            mid_call_state["last_stream_event_type"] = str(ev.get("type") or "")
             all_events.append(ev)
             handle_event(ev)
 
@@ -691,13 +727,15 @@ class ClaudeRunner:
         try:
             assert proc.stdout is not None
             selector.register(proc.stdout, selectors.EVENT_READ)
-            deadline = t0 + timeout_s
+            deadline = None if timeout_s is None else t0 + timeout_s
             last_byte_at = t0
+            termination_signal: int | None = None
+            process_group_killed = False
             while True:
                 self._raise_if_cancelled(proc)
                 now = time.time()
-                remaining = deadline - now
-                if remaining <= 0:
+                remaining = 0.5 if deadline is None else deadline - now
+                if deadline is not None and remaining <= 0:
                     raise subprocess.TimeoutExpired(cmd, timeout_s)
                 if (
                     idle_timeout_s is not None
@@ -728,14 +766,18 @@ class ClaudeRunner:
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
             timed_out = True
+            termination_signal = signal.SIGKILL
             _terminate_process_group(proc, signal.SIGKILL)
+            process_group_killed = True
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 pass
         except _IdleTimeoutInternal:
             idle_timed_out = True
+            termination_signal = signal.SIGKILL
             _terminate_process_group(proc, signal.SIGKILL)
+            process_group_killed = True
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -772,6 +814,19 @@ class ClaudeRunner:
             transient_class = "wall_clock"
         else:
             transient_class = _classify_transient(exit_code, final_text, raw_stream_lines, stderr_text)
+        if idle_timed_out:
+            timeout_kind: str | None = "idle_timeout_local"
+        elif timed_out:
+            timeout_kind = "wall_clock"
+        elif transient_class == "idle_timeout":
+            timeout_kind = "idle_timeout_api"
+        else:
+            timeout_kind = None
+        silent_for_s = (
+            round(time.time() - last_byte_at, 2)
+            if timeout_kind is not None and "last_byte_at" in locals()
+            else None
+        )
 
         result = ClaudeResult(
             exit_code=exit_code,
@@ -796,6 +851,7 @@ class ClaudeRunner:
             all_events=all_events,
             stderr=stderr_text,
             transient_class=transient_class,
+            trace_path=trace_path or None,
         )
 
         if emit is not None:
@@ -816,6 +872,16 @@ class ClaudeRunner:
                 model_usage=result.model_usage,
                 structured_output_seen=result.structured_output is not None,
                 timed_out=timed_out or idle_timed_out,
+                timeout_kind=timeout_kind,
+                silent_for_s=silent_for_s,
+                last_stream_at=mid_call_state.get("last_stream_at") or None,
+                last_stream_event_type=mid_call_state.get("last_stream_event_type") or None,
+                last_tool_name=mid_call_state.get("last_tool_name") or None,
+                last_tool_preview=mid_call_state.get("last_tool_preview") or None,
+                child_pid=child_pid,
+                child_pgid=child_pgid,
+                termination_signal=termination_signal,
+                process_group_killed=process_group_killed,
                 transient_class=transient_class,
                 attempt=attempt if attempt > 1 else None,
                 session_id=result.session_id,
@@ -889,7 +955,7 @@ class ClaudeRunner:
         prompt: str,
         workspace: Path,
         schema: dict[str, Any],
-        timeout_s: int = 1800,
+        timeout_s: int | None = STRUCTURED_CLAUDE_WALL_TIMEOUT_S,
         emit: EventEmitter | None = None,
         stage: str | None = None,
         profile: str | ClaudeInvocationProfile | None = "structured_reasoning",

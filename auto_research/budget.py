@@ -6,17 +6,29 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class LitReviewPlan:
+    total_librarian_agents: int
+    anchor_papers: int
+    discovery_summary: str
+    prompt_instruction: str
+
+
+@dataclass(frozen=True)
 class BudgetConfig:
     key: str
     name: str
     lit_review_fanout: int
+    lit_review_plan: LitReviewPlan
     qa_rounds: int
     analysis_rounds: int
     data_backtracks: int
+    data_search_redos: int
     ingest_model: str
     reasoning_model: str
     plugin_model: str
     librarian_model: str
+    analysis_model: str
+    writing_model: str
     rigor_hint: str
     description: str
 
@@ -25,6 +37,7 @@ SONNET_46 = "claude-sonnet-4-6"
 OPUS_47 = "claude-opus-4-7"
 COMMON_ANALYSIS_REPAIR_ATTEMPTS = 1
 COMMON_DATA_BACKTRACKS = 1
+COMMON_DATA_SEARCH_REDOS = 1
 
 
 # Display names ("Low" / "Medium" / "High") must stay in sync with Swift BudgetMode.displayName.
@@ -32,44 +45,91 @@ BUDGETS: dict[str, BudgetConfig] = {
     "fast-and-dirty": BudgetConfig(
         key="fast-and-dirty",
         name="Low",
-        lit_review_fanout=2,
-        qa_rounds=2,
+        lit_review_fanout=3,
+        lit_review_plan=LitReviewPlan(
+            total_librarian_agents=3,
+            anchor_papers=3,
+            discovery_summary="Top journals, then backward and forward citation chains",
+            prompt_instruction=(
+                "Use 1 librarian agent to browse the angle of top journals. "
+                "Identify roughly the top 3 most relevant papers. "
+                "Run 1 librarian agent on backwards citation chains for these papers and "
+                "1 librarian agent on forwards citation chains for these papers. "
+                "In total, you should deploy 3 librarian agents."
+            ),
+        ),
+        qa_rounds=1,
         analysis_rounds=COMMON_ANALYSIS_REPAIR_ATTEMPTS,
         data_backtracks=COMMON_DATA_BACKTRACKS,
+        data_search_redos=COMMON_DATA_SEARCH_REDOS,
         ingest_model=SONNET_46,
         reasoning_model=SONNET_46,
         plugin_model=SONNET_46,
         librarian_model=SONNET_46,
-        rigor_hint="finish the full manuscript workflow automatically; follow citation chains; preserve honest caveats instead of stopping on fixable issues",
-        description="Low — 2 librarians plus citation chains, 2 review-revise loops, Sonnet 4.6 for every Claude call.",
+        analysis_model=SONNET_46,
+        writing_model=SONNET_46,
+        rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
+        description="Low — 3 lit-review librarian agents, 1 review-revise loop, Sonnet 4.6 for every Claude call.",
     ),
     "caffeinated-post-doc": BudgetConfig(
         key="caffeinated-post-doc",
         name="Medium",
         lit_review_fanout=4,
-        qa_rounds=3,
+        lit_review_plan=LitReviewPlan(
+            total_librarian_agents=4,
+            anchor_papers=5,
+            discovery_summary="Top journals plus NBER/SSRN/IZA-type sources, then citation chains",
+            prompt_instruction=(
+                "Use 1 librarian agent to browse the angle of top journals and "
+                "1 librarian agent to browse NBER + SSRN + IZA type sources. "
+                "From these 2 agents, identify roughly the top 5 most relevant papers. "
+                "Run 1 librarian agent on backwards citation chains for these papers and "
+                "1 librarian agent on forwards citation chains for these papers. "
+                "In total, you should deploy 4 librarian agents."
+            ),
+        ),
+        qa_rounds=2,
         analysis_rounds=COMMON_ANALYSIS_REPAIR_ATTEMPTS,
         data_backtracks=COMMON_DATA_BACKTRACKS,
+        data_search_redos=COMMON_DATA_SEARCH_REDOS,
         ingest_model=SONNET_46,
-        reasoning_model=OPUS_47,
-        plugin_model=OPUS_47,
+        reasoning_model=SONNET_46,
+        plugin_model=SONNET_46,
         librarian_model=SONNET_46,
-        rigor_hint="finish the full manuscript workflow automatically; follow citation chains; preserve honest caveats instead of stopping on fixable issues",
-        description="Medium — 4 librarians plus citation chains, 3 review-revise loops, Sonnet 4.6 for PDF ingest and librarians, Opus 4.7 elsewhere.",
+        analysis_model=OPUS_47,
+        writing_model=OPUS_47,
+        rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
+        description="Medium — 4 lit-review librarian agents, 2 review-revise loops, Opus 4.7 for data analysis and drafting, Sonnet 4.6 elsewhere.",
     ),
     "tenure-track-professor": BudgetConfig(
         key="tenure-track-professor",
         name="High",
         lit_review_fanout=5,
-        qa_rounds=4,
+        lit_review_plan=LitReviewPlan(
+            total_librarian_agents=5,
+            anchor_papers=7,
+            discovery_summary="Top journals, NBER/SSRN/IZA-type sources, secondary/adjacent journals, then citation chains",
+            prompt_instruction=(
+                "Use default behavior with 1 agent browsing top journals, "
+                "1 agent browsing NBER + SSRN + IZA type sources, and "
+                "1 agent browsing secondary + adjacent journals. "
+                "Identify roughly the top 7 most relevant papers and call "
+                "1 agent doing backwards citation chain and "
+                "1 agent doing forwards citation chain on them."
+            ),
+        ),
+        qa_rounds=3,
         analysis_rounds=COMMON_ANALYSIS_REPAIR_ATTEMPTS,
         data_backtracks=COMMON_DATA_BACKTRACKS,
+        data_search_redos=COMMON_DATA_SEARCH_REDOS,
         ingest_model=OPUS_47,
         reasoning_model=OPUS_47,
         plugin_model=OPUS_47,
         librarian_model=OPUS_47,
-        rigor_hint="finish the full manuscript workflow automatically; follow citation chains; preserve honest caveats instead of stopping on fixable issues",
-        description="High — 5 librarians plus citation chains, 4 review-revise loops, Opus 4.7 for every Claude call.",
+        analysis_model=OPUS_47,
+        writing_model=OPUS_47,
+        rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
+        description="High — 5 lit-review librarian agents, 3 review-revise loops, Opus 4.7 for every Claude call.",
     ),
 }
 

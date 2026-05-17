@@ -8,15 +8,20 @@ import re
 import selectors
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.context_builder import build_context
 from auto_research.events import EventDetail
-from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
+from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX, stage_output_contract
 from auto_research.schemas import R_REVIEW_SUMMARY_SCHEMA
+from auto_research.sidecars import ArtifactRef, SidecarEnvelope
+from auto_research.stage_policy import runner_kwargs
 from auto_research.user_context import append_context_to_prompt
+from auto_research.validators import emit_report_budget_warnings, write_validated_sidecar
 
 _INTERNAL_OUTPUT_FILES = {
     "output/diagnostics/analysis_exec.log",
@@ -41,6 +46,44 @@ def run(
 ) -> RunState:
     if state.used_theoretical_fallback:
         emit.emit("info", stage="analysis_loop", message="skipping /data-analysis: theoretical fallback path")
+        workspace = Path(state.workspace_path)
+        _write_analysis_manifest(
+            state,
+            workspace,
+            emit,
+            status="skipped",
+            caveats=["Theoretical fallback path; no original empirical analysis was run."],
+        )
+        return state
+    if state.research_track == "empirical" and state.data_automatable is False:
+        emit.emit(
+            "info",
+            stage="analysis_loop",
+            message="skipping /data-analysis: empirical data collection is not automatable for this run",
+        )
+        workspace = Path(state.workspace_path)
+        _write_analysis_manifest(
+            state,
+            workspace,
+            emit,
+            status="skipped",
+            caveats=["Empirical data collection was not automatable or not explicitly enabled for this run."],
+        )
+        return state
+    if state.research_track == "empirical" and not state.real_data_verified:
+        emit.emit(
+            "info",
+            stage="analysis_loop",
+            message="skipping /data-analysis: empirical real data access was not verified",
+        )
+        workspace = Path(state.workspace_path)
+        _write_analysis_manifest(
+            state,
+            workspace,
+            emit,
+            status="skipped",
+            caveats=["Empirical real data access was not verified by data_resolver."],
+        )
         return state
 
     workspace = Path(state.workspace_path)
@@ -56,6 +99,8 @@ def run(
             workspace,
             emit=emit,
             stage=f"analysis_r{round_idx}" if not backtrack else f"analysis_backtrack_r{round_idx}",
+            profile="plugin_analysis",
+            **runner_kwargs(f"analysis_backtrack_r{round_idx}" if backtrack else f"analysis_r{round_idx}"),
         )
         if result.exit_code != 0:
             last_error = f"data-analysis exited {result.exit_code}"
@@ -78,6 +123,18 @@ def run(
                 before_outputs,
                 require_regenerated=require_regenerated,
             )
+            synthetic_hits = _synthetic_data_hits(workspace)
+            if synthetic_hits and not state.allow_generated_data_collection:
+                last_error = "synthetic empirical data was generated despite real-data requirement"
+                emit.emit(
+                    "synthetic_data_blocked",
+                    stage="analysis_loop",
+                    message=last_error,
+                    output_files=synthetic_hits,
+                )
+                if round_idx == max_rounds:
+                    break
+                continue
         except RuntimeError as e:
             last_error = str(e)
             emit.emit("info", stage="analysis_loop", message=last_error)
@@ -89,6 +146,7 @@ def run(
         try:
             review_report = _run_r_review(state, runner, budget, emit, workspace, round_idx, extra_context)
             summary = _summarize_r_review(runner, emit, workspace, review_report, budget)
+            _write_r_review_manifest(state, workspace, emit, review_report, summary, round_idx)
         except RuntimeError as e:
             last_error = str(e)
             emit.emit("info", stage="analysis_loop", message=last_error)
@@ -105,6 +163,7 @@ def run(
 
         if state.r_review_critical_count == 0 and state.r_review_high_count == 0:
             emit.emit("info", stage="analysis_loop", message=f"analysis accepted after round {round_idx}")
+            _write_analysis_manifest(state, workspace, emit, status="ok", caveats=[])
             return state
 
         last_error = (
@@ -122,6 +181,13 @@ def run(
                 rounds_run=round_idx,
                 message="analysis review still has severe findings after repair budget; proceeding with caveats",
             )
+            _write_analysis_manifest(
+                state,
+                workspace,
+                emit,
+                status="degraded",
+                caveats=["R review still has severe findings after repair budget."],
+            )
             return state
         extra_context = _read(review_report, 30_000)
 
@@ -133,6 +199,13 @@ def run(
         last_error=last_error or "unknown error",
         message="analysis did not complete cleanly after repair budget; proceeding with caveats",
     )
+    _write_analysis_manifest(
+        state,
+        workspace,
+        emit,
+        status="degraded",
+        caveats=[last_error or "analysis did not complete cleanly after repair budget"],
+    )
     return state
 
 
@@ -143,14 +216,16 @@ def _analysis_prompt(
     round_idx: int,
     extra_context: str | None,
 ) -> str:
-    selection = _read(workspace / state.data_selection_path, 20_000) if state.data_selection_path else ""
-    finder = _read(workspace / state.data_finder_report_path, 40_000) if state.data_finder_report_path else ""
+    selection = _read(workspace / state.data_selection_path, 12_000) if state.data_selection_path else ""
+    finder = _read(workspace / state.data_finder_report_path, 8_000) if state.data_finder_report_path else ""
+    sidecar_context = build_context(workspace, "analysis_loop", markdown_excerpt_chars=1000)
     source = state.data_source or "the dataset recommended by `/data-finder`"
     analysis_goal = _extract_analysis_goal(selection) or state.gap_topic or "the project analysis goal"
     prompt = f"""/data-analysis {source}
 
 Use R. Do not ask language-selection questions.
 Use the `/data-finder` recommended dataset and R ingest recipe.
+Use the verified real-data source from `data_access_manifest` when present.
 Run non-tabular, API, compressed, or remote ingestion when needed.
 Write scripts under `scripts/R/`.
 Write an idempotent run-all script at `scripts/R/99_run_all.R` or `scripts/R/run_all.R`.
@@ -167,10 +242,16 @@ The analysis goal is: {analysis_goal}
 Round: {round_idx}
 Budget guidance: {budget.rigor_hint}
 {ARTIFACT_FIRST_SUFFIX}
+{stage_output_contract('analysis_backtrack' if extra_context else 'analysis_loop')}
 
 DATA SELECTION
 ---
 {selection}
+---
+
+COMPACT SIDECAR CONTEXT
+---
+{sidecar_context}
 ---
 
 DATA-FINDER REPORT
@@ -184,9 +265,11 @@ DATA-FINDER REPORT
             "This is a repair round. Prioritize fixing every Critical and High issue below. "
             "Edit the R scripts, rerun the run-all script, and regenerate outputs. "
             "If an issue cannot be fixed because the needed data or system dependency is unavailable, "
-            "make the limitation explicit in `output/diagnostics/run_status.txt` and keep the "
-            "pipeline runnable with honest caveats.\n\n"
-            + extra_context[:40_000]
+            "make the limitation explicit in `output/diagnostics/run_status.txt`, but do not "
+            "fabricate, simulate, synthesize, mock, or create placeholder empirical data. "
+            "If real data cannot be used, leave the analysis unsupported rather than producing "
+            "synthetic estimates.\n\n"
+            + extra_context[:8_000]
             + "\n---\n"
         )
     return append_context_to_prompt(prompt, workspace)
@@ -207,6 +290,9 @@ def _needs_host_execution(
 
 
 def _run_generated_analysis(workspace: Path, emit: EventEmitter) -> None:
+    lock_path = workspace / "control" / "analysis_execution.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    _acquire_analysis_lock(lock_path, emit)
     run_script = _select_run_script(workspace)
     rscript_cmd = _resolve_rscript_command()
     timeout_s = _rscript_timeout_s()
@@ -225,57 +311,73 @@ def _run_generated_analysis(workspace: Path, emit: EventEmitter) -> None:
         timeout_s=timeout_s,
     )
     started_at = time.time()
-    with log_path.open("w", buffering=1) as log:
-        log.write("$ " + " ".join(shlex.quote(part) for part in cmd) + "\n")
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(workspace),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
-        except OSError as e:
-            raise RuntimeError(f"could not start Rscript: {e}") from e
+    try:
+        with log_path.open("w", buffering=1) as log:
+            log.write("$ " + " ".join(shlex.quote(part) for part in cmd) + "\n")
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(workspace),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+            except OSError as e:
+                raise RuntimeError(f"could not start Rscript: {e}") from e
+            try:
+                pgid = os.getpgid(proc.pid)
+            except Exception:
+                pgid = None
+            lock_path.write_text(json.dumps({"pid": proc.pid, "pgid": pgid, "started_at": started_at}) + "\n")
 
-        selector = selectors.DefaultSelector()
+            selector = selectors.DefaultSelector()
+            try:
+                if proc.stdout is not None:
+                    selector.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+                if proc.stderr is not None:
+                    selector.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+                while selector.get_map():
+                    if time.time() - started_at > timeout_s:
+                        _terminate_analysis_process(proc)
+                        proc.wait(timeout=5)
+                        emit.emit(
+                            "analysis_exec_done",
+                            stage="analysis_loop",
+                            exit_code=None,
+                            duration_s=round(time.time() - started_at, 2),
+                            script_path=rel_script,
+                            log_path=rel_log,
+                            timed_out=True,
+                            child_pid=proc.pid,
+                            child_pgid=pgid,
+                            termination_signal=signal.SIGKILL,
+                            process_group_killed=True,
+                        )
+                        raise RuntimeError(
+                            f"analysis execution timed out after {timeout_s}s; see {rel_log}"
+                        )
+                    events = selector.select(timeout=0.2)
+                    if not events:
+                        if proc.poll() is not None:
+                            _drain_closed_streams(selector, log, emit, rel_log)
+                        continue
+                    for key, _ in events:
+                        stream_name = str(key.data)
+                        line = key.fileobj.readline()
+                        if line:
+                            _record_analysis_exec_line(log, emit, stream_name, line, rel_log)
+                        else:
+                            selector.unregister(key.fileobj)
+                exit_code = proc.wait()
+            finally:
+                selector.close()
+    finally:
         try:
-            if proc.stdout is not None:
-                selector.register(proc.stdout, selectors.EVENT_READ, data="stdout")
-            if proc.stderr is not None:
-                selector.register(proc.stderr, selectors.EVENT_READ, data="stderr")
-            while selector.get_map():
-                if time.time() - started_at > timeout_s:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                    emit.emit(
-                        "analysis_exec_done",
-                        stage="analysis_loop",
-                        exit_code=None,
-                        duration_s=round(time.time() - started_at, 2),
-                        script_path=rel_script,
-                        log_path=rel_log,
-                        timed_out=True,
-                    )
-                    raise RuntimeError(
-                        f"analysis execution timed out after {timeout_s}s; see {rel_log}"
-                    )
-                events = selector.select(timeout=0.2)
-                if not events:
-                    if proc.poll() is not None:
-                        _drain_closed_streams(selector, log, emit, rel_log)
-                    continue
-                for key, _ in events:
-                    stream_name = str(key.data)
-                    line = key.fileobj.readline()
-                    if line:
-                        _record_analysis_exec_line(log, emit, stream_name, line, rel_log)
-                    else:
-                        selector.unregister(key.fileobj)
-            exit_code = proc.wait()
-        finally:
-            selector.close()
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
 
     duration_s = round(time.time() - started_at, 2)
     emit.emit(
@@ -285,9 +387,52 @@ def _run_generated_analysis(workspace: Path, emit: EventEmitter) -> None:
         duration_s=duration_s,
         script_path=rel_script,
         log_path=rel_log,
+        child_pid=proc.pid,
+        child_pgid=pgid,
     )
     if exit_code != 0:
         raise RuntimeError(f"analysis execution exited {exit_code}; see {rel_log}")
+
+
+def _acquire_analysis_lock(lock_path: Path, emit: EventEmitter) -> None:
+    if lock_path.exists():
+        try:
+            data = json.loads(lock_path.read_text(errors="replace"))
+        except json.JSONDecodeError:
+            data = {}
+        pid = data.get("pid") if isinstance(data, dict) else None
+        if isinstance(pid, int) and _pid_is_live(pid):
+            emit.emit(
+                "stage_degraded",
+                stage="analysis_loop",
+                degradation_reason="analysis_execution_lock_active",
+                child_pid=pid,
+                output_files=[lock_path.relative_to(lock_path.parents[1]).as_posix()] if len(lock_path.parents) > 1 else [],
+            )
+            raise RuntimeError(f"analysis execution already active with pid {pid}; see {lock_path}")
+        lock_path.unlink(missing_ok=True)
+    lock_path.write_text(json.dumps({"pid": None, "started_at": time.time()}) + "\n")
+
+
+def _pid_is_live(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _terminate_analysis_process(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except Exception:
+        proc.kill()
 
 
 def _drain_closed_streams(
@@ -385,12 +530,12 @@ def _run_r_review(
         "critical_count, high_count, medium_count, low_count, requires_rerun, issues, and reasoning. "
     )
     prompt += budget.rigor_hint + "."
-    prompt += "\n\n" + ARTIFACT_FIRST_SUFFIX
+    prompt += "\n\n" + ARTIFACT_FIRST_SUFFIX + stage_output_contract("review_r")
     if extra_context:
-        prompt += "\n\nRelevant context:\n---\n" + extra_context[:20_000] + "\n---\n"
+        prompt += "\n\nRelevant context:\n---\n" + extra_context[:8_000] + "\n---\n"
     prompt = append_context_to_prompt(prompt, workspace)
     before = _snapshot(workspace, "quality_reports/*_r_review.md")
-    result = runner.run(prompt, workspace, emit=emit, stage=f"review_r_r{round_idx}")
+    result = runner.run(prompt, workspace, emit=emit, stage=f"review_r_r{round_idx}", **runner_kwargs("review_r"))
     if result.exit_code != 0:
         raise RuntimeError(f"review-r exited {result.exit_code}")
     if (
@@ -401,6 +546,7 @@ def _run_r_review(
     report = _newest_after(workspace, "quality_reports/*_r_review.md", before)
     if report is None:
         raise RuntimeError("review-r produced no *_r_review.md report")
+    emit_report_budget_warnings(workspace, emit, "review_r", report)
     return report
 
 
@@ -482,6 +628,89 @@ def _valid_r_review_summary(data: object) -> bool:
     })
 
 
+def _write_analysis_manifest(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    *,
+    status: str,
+    caveats: list[str],
+) -> None:
+    scripts = sorted((workspace / "scripts" / "R").glob("*.R"))
+    outputs = _output_files(workspace)
+    script_paths = [p.relative_to(workspace).as_posix() for p in scripts]
+    output_paths = [p.relative_to(workspace).as_posix() for p in outputs]
+    artifacts = [
+        *[ArtifactRef(path=path, kind="script", required=True) for path in script_paths],
+        *[ArtifactRef(path=path, kind=_artifact_kind(path), required=status == "ok") for path in output_paths],
+    ]
+    if (workspace / "output" / "diagnostics" / "analysis_exec.log").exists():
+        artifacts.append(ArtifactRef(path="output/diagnostics/analysis_exec.log", kind="log", required=False))
+    sidecar = SidecarEnvelope(
+        sidecar_type="analysis_manifest",
+        stage="analysis_loop",
+        status=status,
+        summary=f"Analysis rounds run: {state.analysis_rounds_run}; outputs: {len(output_paths)}.",
+        artifacts=artifacts,
+        caveats=caveats,
+        metrics={
+            "analysis_rounds_run": state.analysis_rounds_run,
+            "r_review_critical_count": state.r_review_critical_count,
+            "r_review_high_count": state.r_review_high_count,
+            "output_count": len(output_paths),
+        },
+        payload={
+            "language": state.analysis_language,
+            "execution_status": status,
+            "scripts": script_paths,
+            "run_script": _run_script_rel(workspace),
+            "tables": [p for p in output_paths if p.startswith("output/tables/")],
+            "figures": [p for p in output_paths if p.startswith("output/figures/")],
+            "diagnostics": [p for p in output_paths if p.startswith("output/diagnostics/")],
+            "model_files": [p for p in output_paths if p.startswith("output/analysis/")],
+            "r_review_reports": state.r_review_report_paths,
+            "limitations": caveats,
+        },
+    )
+    path = write_validated_sidecar(workspace, sidecar, emit=emit)
+    state.sidecar_paths["analysis_manifest"] = str(path.relative_to(workspace))
+    state.validation_status = sidecar.validation.get("status")
+
+
+def _write_r_review_manifest(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    report: Path,
+    summary: dict,
+    round_idx: int,
+) -> None:
+    rel = report.relative_to(workspace).as_posix()
+    sidecar = SidecarEnvelope(
+        sidecar_type="r_review_manifest",
+        stage="analysis_loop",
+        source_markdown=rel,
+        summary=str(summary.get("reasoning") or summary.get("summary") or "")[:500],
+        artifacts=[ArtifactRef(path=rel, kind="review", required=True)],
+        metrics={
+            "critical_count": int(summary.get("critical_count", 0) or 0),
+            "high_count": int(summary.get("high_count", 0) or 0),
+            "medium_count": int(summary.get("medium_count", 0) or 0),
+            "low_count": int(summary.get("low_count", 0) or 0),
+        },
+        payload={
+            "round": round_idx,
+            "requires_rerun": bool(summary.get("requires_rerun")),
+            "issues": summary.get("issues", []),
+            "reasoning": summary.get("reasoning") or summary.get("summary"),
+            "report_path": rel,
+        },
+    )
+    path = write_validated_sidecar(workspace, sidecar, emit=emit)
+    state.sidecar_paths[f"r_review_manifest_round_{round_idx}"] = str(path.relative_to(workspace))
+    state.validation_status = sidecar.validation.get("status")
+
+
 def _verify_analysis_outputs(
     workspace: Path,
     before_scripts: dict[Path, int],
@@ -502,6 +731,31 @@ def _verify_analysis_outputs(
             raise RuntimeError("data-analysis did not regenerate any R scripts")
         if not changed_outputs:
             raise RuntimeError("data-analysis did not regenerate any output artifacts")
+
+
+def _synthetic_data_hits(workspace: Path) -> list[str]:
+    patterns = (
+        "synthetic",
+        "simulated",
+        "placeholder",
+        "mock data",
+        "fallback panel",
+        "fabricated",
+    )
+    paths: list[str] = []
+    candidates = [
+        *sorted((workspace / "scripts" / "R").glob("*.R")),
+        *sorted((workspace / "output" / "diagnostics").glob("*.txt")),
+        *sorted((workspace / "output" / "diagnostics").glob("*.log")),
+        *sorted((workspace / "output" / "diagnostics").glob("*.md")),
+    ]
+    for path in candidates:
+        if not path.is_file() or path.stat().st_size > 1_000_000:
+            continue
+        text = path.read_text(errors="replace").lower()
+        if any(pattern in text for pattern in patterns):
+            paths.append(path.relative_to(workspace).as_posix())
+    return paths
 
 
 def _heuristic_r_review_summary(text: str) -> dict:
@@ -560,6 +814,25 @@ def _output_files(workspace: Path) -> list[Path]:
                 if p.is_file() and p.relative_to(workspace).as_posix() not in _INTERNAL_OUTPUT_FILES
             )
     return sorted(files)
+
+
+def _artifact_kind(rel_path: str) -> str:
+    if rel_path.startswith("output/tables/"):
+        return "table"
+    if rel_path.startswith("output/figures/"):
+        return "figure"
+    if rel_path.startswith("output/diagnostics/"):
+        return "diagnostic"
+    if rel_path.startswith("output/analysis/"):
+        return "model"
+    return "file"
+
+
+def _run_script_rel(workspace: Path) -> str | None:
+    try:
+        return _select_run_script(workspace).relative_to(workspace).as_posix()
+    except RuntimeError:
+        return None
 
 
 def _changed_after(files: list[Path], before: dict[Path, int]) -> list[Path]:

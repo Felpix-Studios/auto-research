@@ -149,6 +149,7 @@ def test_qa_loop_uses_review_triage_sidecar(tmp_path: Path):
         tmp_path,
         qg,
         review,
+        round_idx=1,
         parsed_score=None,
         parsed_fatal=None,
     )

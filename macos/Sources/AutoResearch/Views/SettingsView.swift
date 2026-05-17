@@ -3,12 +3,16 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
+    @State private var ipumsAPIKey: String = ""
+    @State private var credentialMessage: String? = nil
+    @State private var credentialRevision: Int = 0
 
     var body: some View {
         TabView {
             generalTab
             pathsTab
             defaultsTab
+            dataAccessTab
         }
         .frame(width: 560, height: 540)
         .padding(20)
@@ -64,7 +68,7 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Default budget mode").bold()
+                    Text("Default effort").bold()
                     BudgetPicker(selection: $settings.defaultBudgetMode)
                 }
             }
@@ -79,6 +83,45 @@ struct SettingsView: View {
             }
         }
         .tabItem { Label("Defaults", systemImage: "slider.horizontal.3") }
+    }
+
+    private var dataAccessTab: some View {
+        Form {
+            Section("IPUMS") {
+                HStack {
+                    Text("Status").bold()
+                    Spacer()
+                    Text(ipumsConfigured ? "Configured" : "Missing")
+                        .foregroundStyle(ipumsConfigured ? .green : .secondary)
+                }
+                SecureField("IPUMS API Key", text: $ipumsAPIKey)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Button(ipumsConfigured ? "Replace" : "Set") {
+                        saveCredential(provider: "ipums", secret: ipumsAPIKey)
+                    }
+                    .disabled(ipumsAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Delete") {
+                        deleteCredential(provider: "ipums")
+                    }
+                    .disabled(!ipumsConfigured)
+                    Button("Test") {
+                        credentialMessage = ipumsConfigured ? "IPUMS key is configured." : "IPUMS key is missing."
+                    }
+                    Spacer()
+                }
+                Text("Stored in macOS Keychain and passed to engine runs as IPUMS_API_KEY.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let credentialMessage {
+                    Text(credentialMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .tabItem { Label("Data Access", systemImage: "key") }
     }
 
     @ViewBuilder
@@ -115,5 +158,31 @@ struct SettingsView: View {
     private func revealLibrary() {
         try? settings.ensureLibraryDirectoryExists()
         NSWorkspace.shared.activateFileViewerSelecting([settings.libraryDirectoryURL])
+    }
+
+    private var ipumsConfigured: Bool {
+        _ = credentialRevision
+        return CredentialStore.shared.has("ipums")
+    }
+
+    private func saveCredential(provider: String, secret: String) {
+        do {
+            try CredentialStore.shared.set(secret.trimmingCharacters(in: .whitespacesAndNewlines), for: provider)
+            ipumsAPIKey = ""
+            credentialRevision += 1
+            credentialMessage = "Credential saved."
+        } catch {
+            credentialMessage = error.localizedDescription
+        }
+    }
+
+    private func deleteCredential(provider: String) {
+        do {
+            try CredentialStore.shared.delete(provider)
+            credentialRevision += 1
+            credentialMessage = "Credential deleted."
+        } catch {
+            credentialMessage = error.localizedDescription
+        }
     }
 }

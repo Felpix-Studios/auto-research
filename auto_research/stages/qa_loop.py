@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from auto_research.claude_runner import TransientStageError
-from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
+from auto_research.context_builder import build_context, sidecar_hash
+from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX, stage_output_contract
 from auto_research.schemas import REVIEW_TRIAGE_SCHEMA
-from auto_research.stages import analysis, data_acquirer
+from auto_research.sidecars import ArtifactRef, SidecarEnvelope
+from auto_research.stage_policy import runner_kwargs
+from auto_research.stages import analysis, data_acquirer, data_resolver
 from auto_research.user_context import append_context_to_prompt
+from auto_research.validators import emit_report_budget_warnings, write_validated_sidecar
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -39,15 +44,34 @@ def run(
 
     score: int | None = state.quality_gate_score
     fatal: int | None = state.fatal_flaws_count
+    qa_state = _read_qa_state(workspace)
 
     for round_idx in range(1, budget.qa_rounds + 1):
-        qg_report, parsed_score = _run_quality_gate(runner, emit, workspace, paper_rel, round_idx)
+        current_hashes = _current_hashes(workspace, state)
+        if round_idx > 1 and _unchanged_since_last_review(qa_state, current_hashes):
+            _record_qa_state(workspace, qa_state, round_idx, current_hashes, stop_reason="inputs_unchanged")
+            emit.emit(
+                "info",
+                stage="manuscript_review_loop",
+                message="review inputs unchanged since previous round; skipping remaining review loop",
+            )
+            return state
+
+        qg_result = _run_quality_gate(runner, emit, workspace, paper_rel, round_idx)
+        if len(qg_result) == 2:
+            qg_report, parsed_score = qg_result
+            qg_fatal = _parse_fatal_flaws(qg_report)
+        else:
+            qg_report, parsed_score, qg_fatal = qg_result
         if parsed_score is not None:
             score = parsed_score
+        if qg_fatal is not None:
+            fatal = max(fatal or 0, qg_fatal)
+        quality_gate_requires_revision = _quality_gate_requires_revision(parsed_score, qg_fatal)
 
         review_path, parsed_fatal = _run_review_paper(runner, emit, workspace, paper_rel, round_idx)
         if parsed_fatal is not None:
-            fatal = parsed_fatal
+            fatal = max(fatal or 0, parsed_fatal)
 
         triage = _triage_review(
             runner,
@@ -55,15 +79,24 @@ def run(
             workspace,
             qg_report,
             review_path,
+            round_idx=round_idx,
             parsed_score=score,
             parsed_fatal=fatal,
         )
         score = _valid_score(triage.get("quality_score"), score)
         fatal = _valid_count(triage.get("fatal_flaws_count"), fatal)
+        if quality_gate_requires_revision:
+            triage["revision_needed"] = True
+            if qg_fatal and qg_fatal > 0:
+                triage["fatal_flaws_count"] = max(_valid_count(triage.get("fatal_flaws_count"), 0) or 0, qg_fatal)
+                fatal = _valid_count(triage.get("fatal_flaws_count"), fatal)
+        revision_source = _select_revision_source(qg_report, review_path, triage, parsed_score=parsed_score, qg_fatal=qg_fatal)
 
         state.qa_rounds_run = round_idx
         state.quality_gate_score = score
         state.fatal_flaws_count = fatal
+        current_hashes = _current_hashes(workspace, state)
+        _write_review_manifest(state, workspace, emit, qg_report, review_path, triage, round_idx)
 
         emit.emit(
             "qa_iteration",
@@ -74,8 +107,15 @@ def run(
             requires_new_analysis=bool(triage.get("requires_new_analysis")),
         )
 
-        if score is not None and score >= 90 and fatal == 0:
+        if not quality_gate_requires_revision and score is not None and score >= 90 and fatal == 0:
+            _record_qa_state(workspace, qa_state, round_idx, current_hashes, triage=triage, stop_reason="quality_converged")
             emit.emit("info", stage="manuscript_review_loop", message=f"review loop converged at round {round_idx}")
+            return state
+
+        needs_backtrack = bool(triage.get("requires_new_data")) or bool(triage.get("requires_new_analysis"))
+        if round_idx >= 1 and triage.get("revision_needed") is False and not needs_backtrack:
+            _record_qa_state(workspace, qa_state, round_idx, current_hashes, triage=triage, stop_reason="revision_not_needed")
+            emit.emit("info", stage="manuscript_review_loop", message="review triage says no revision needed; stopping loop")
             return state
 
         state = _maybe_backtrack(
@@ -84,23 +124,94 @@ def run(
             budget,
             emit,
             workspace,
-            review_path,
+            revision_source,
             requires_new_data=bool(triage.get("requires_new_data")),
             requires_new_analysis=bool(triage.get("requires_new_analysis")),
             round_idx=round_idx,
         )
 
-        if review_path is None:
-            emit.emit("info", stage="manuscript_review_loop", message="no paper_review_*.md to feed /revise-paper; stopping loop")
+        if revision_source is None:
+            artifact = _write_missing_revision_source_caveat(workspace, round_idx)
+            _record_qa_state(workspace, qa_state, round_idx, current_hashes, triage=triage, stop_reason="missing_review_report")
+            emit.emit(
+                "stage_degraded",
+                stage="manuscript_review_loop",
+                degradation_reason="missing_revision_source",
+                output_files=[str(artifact.relative_to(workspace))],
+            )
+            emit.emit("info", stage="manuscript_review_loop", message="no paper_review_*.md or quality_gate_*.md to feed /revise-paper; stopping loop")
             return state
 
-        rel = review_path.relative_to(workspace)
-        rev_prompt = append_context_to_prompt(f"/revise-paper {rel}\n\n{REVISE_SUFFIX}", workspace)
-        rev = runner.run(rev_prompt, workspace, emit=emit, stage=f"revise_paper_r{round_idx}")
+        if review_path is None and revision_source == qg_report:
+            emit.emit(
+                "stage_recovered",
+                stage="manuscript_review_loop",
+                reason="review_report_missing_using_quality_gate",
+                output_files=[revision_source.relative_to(workspace).as_posix()],
+            )
+            if quality_gate_requires_revision:
+                emit.emit(
+                    "info",
+                    stage="manuscript_review_loop",
+                    message="Quality gate found fatal flaws or low score; repairing from quality-gate report",
+                    output_files=[revision_source.relative_to(workspace).as_posix()],
+                )
+
+        rel = revision_source.relative_to(workspace)
+        before_revision_hash = _file_hash(workspace / paper_rel)
+        before_revision_reports = _snapshot(workspace, "quality_reports/revision_summary_*.md")
+        rev_prompt = append_context_to_prompt(
+            f"/revise-paper {rel}\n\n{REVISE_SUFFIX}\n\n{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('revise_paper')}",
+            workspace,
+        )
+        rev = runner.run(
+            rev_prompt,
+            workspace,
+            emit=emit,
+            stage=f"revise_paper_r{round_idx}",
+            **runner_kwargs("revise_paper"),
+        )
         if rev.exit_code != 0:
-            emit.emit("info", stage=f"revise_paper_r{round_idx}", message=f"revise_paper exited {rev.exit_code}; continuing")
+            after_revision_hash = _file_hash(workspace / paper_rel)
+            if before_revision_hash and before_revision_hash != after_revision_hash:
+                recovered = _write_recovered_revision_summary(workspace, round_idx, rel.as_posix(), rev)
+                emit.emit(
+                    "stage_recovered",
+                    stage=f"revise_paper_r{round_idx}",
+                    reason="revision_summary_recovered_from_manuscript_changes",
+                    output_files=[str(recovered.relative_to(workspace))],
+                )
+            else:
+                artifact = _write_failed_revision_caveat(workspace, round_idx, rel.as_posix(), rev)
+                emit.emit(
+                    "stage_degraded",
+                    stage=f"revise_paper_r{round_idx}",
+                    degradation_reason="revise_paper_failed_without_manuscript_change",
+                    transient_class=rev.transient_class,
+                    output_files=[str(artifact.relative_to(workspace))],
+                )
+            emit.emit("info", stage=f"revise_paper_r{round_idx}", message=f"revise_paper exited {rev.exit_code}; continuing with recorded caveats")
+        emit_report_budget_warnings(
+            workspace,
+            emit,
+            "revise_paper",
+            _newest_after(workspace, "quality_reports/revision_summary_*.md", before_revision_reports),
+        )
+        after_revision_hash = _file_hash(workspace / paper_rel)
+        if before_revision_hash and before_revision_hash == after_revision_hash:
+            artifact = _write_noop_revision_caveat(workspace, round_idx, rel.as_posix())
+            _record_qa_state(workspace, qa_state, round_idx, _current_hashes(workspace, state), triage=triage, stop_reason="revision_noop")
+            emit.emit(
+                "info",
+                stage="manuscript_review_loop",
+                message="revise-paper did not change the manuscript; stopping review loop with caveat",
+                output_files=[str(artifact.relative_to(workspace))],
+            )
+            return state
+        _record_qa_state(workspace, qa_state, round_idx, _current_hashes(workspace, state), triage=triage)
 
         if round_idx == budget.qa_rounds:
+            _record_qa_state(workspace, qa_state, round_idx, _current_hashes(workspace, state), triage=triage, stop_reason="max_rounds")
             emit.emit(
                 "info",
                 stage="manuscript_review_loop",
@@ -117,17 +228,18 @@ def _run_quality_gate(
     workspace: Path,
     paper_rel: str,
     round_idx: int,
-) -> tuple[Path | None, int | None]:
+) -> tuple[Path | None, int | None, int | None]:
     qg_prompt = append_context_to_prompt(
-        f"/quality-gate {paper_rel}\n\n{ARTIFACT_FIRST_SUFFIX}",
+        f"/quality-gate {paper_rel}\n\n{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('quality_gate')}",
         workspace,
     )
     qg_before = _snapshot(workspace, "quality_reports/quality_gate_*.md")
-    qg = runner.run(qg_prompt, workspace, emit=emit, stage=f"quality_gate_r{round_idx}")
+    qg = runner.run(qg_prompt, workspace, emit=emit, stage=f"quality_gate_r{round_idx}", **runner_kwargs("quality_gate"))
     if qg.exit_code != 0:
         emit.emit("info", stage=f"quality_gate_r{round_idx}", message=f"quality_gate exited {qg.exit_code}; continuing")
     qg_report = _newest_after(workspace, "quality_reports/quality_gate_*.md", qg_before)
-    return qg_report, _parse_score(qg_report)
+    emit_report_budget_warnings(workspace, emit, "quality_gate", qg_report)
+    return qg_report, _parse_score(qg_report), _parse_fatal_flaws(qg_report)
 
 
 def _run_review_paper(
@@ -140,18 +252,27 @@ def _run_review_paper(
     rv_prompt = append_context_to_prompt(
         (
             f"/review-paper {paper_rel}\n\n"
+            "Use the compact sidecar context below as the source of truth for data, analysis outputs, and caveats.\n"
+            f"{build_context(workspace, 'manuscript_review_loop', markdown_excerpt_chars=1000)}\n\n"
             f"Also write `quality_reports/review_triage_round_{round_idx}.json` with keys "
             "quality_score, fatal_flaws_count, requires_new_data, requires_new_analysis, "
             "revision_needed, caveats, and reasoning.\n\n"
-            f"{ARTIFACT_FIRST_SUFFIX}"
+            f"{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('review_paper')}"
         ),
         workspace,
     )
     rv_before = _snapshot(workspace, "quality_reports/paper_review_*.md")
-    rv = runner.run(rv_prompt, workspace, emit=emit, stage=f"review_paper_r{round_idx}")
+    rv = runner.run(
+        rv_prompt,
+        workspace,
+        emit=emit,
+        stage=f"review_paper_r{round_idx}",
+        **runner_kwargs("review_paper"),
+    )
     if rv.exit_code != 0:
         emit.emit("info", stage=f"review_paper_r{round_idx}", message=f"review_paper exited {rv.exit_code}; continuing")
     review_path = _newest_after(workspace, "quality_reports/paper_review_*.md", rv_before)
+    emit_report_budget_warnings(workspace, emit, "review_paper", review_path)
     return review_path, _parse_fatal_flaws(review_path)
 
 
@@ -162,10 +283,11 @@ def _triage_review(
     qg_report: Path | None,
     review_path: Path | None,
     *,
+    round_idx: int,
     parsed_score: int | None,
     parsed_fatal: int | None,
 ) -> dict:
-    sidecar = _newest_review_triage_sidecar(workspace, review_path)
+    sidecar = _newest_review_triage_sidecar(workspace, round_idx, qg_report, review_path)
     if sidecar is not None:
         try:
             data = json.loads(sidecar.read_text(errors="replace"))
@@ -178,8 +300,8 @@ def _triage_review(
                 return data
         except json.JSONDecodeError:
             pass
-    qg_text = _read(qg_report, 30_000)
-    review_text = _read(review_path, 60_000)
+    qg_text = _read(qg_report, 12_000)
+    review_text = _read(review_path, 20_000)
     prompt = f"""Triage this manuscript review round using the structured output schema.
 
 Extract:
@@ -214,17 +336,19 @@ PAPER REVIEW REPORT
         return _heuristic_triage(review_text, parsed_score, parsed_fatal)
 
 
-def _newest_review_triage_sidecar(workspace: Path, review_path: Path | None) -> Path | None:
-    candidates = sorted(
-        (workspace / "quality_reports").glob("review_triage_round_*.json"),
-        key=lambda p: p.stat().st_mtime_ns,
-    )
-    if not candidates:
+def _newest_review_triage_sidecar(
+    workspace: Path,
+    round_idx: int,
+    qg_report: Path | None,
+    review_path: Path | None,
+) -> Path | None:
+    candidate = workspace / "quality_reports" / f"review_triage_round_{round_idx}.json"
+    if not candidate.exists():
         return None
-    if review_path is None:
-        return candidates[-1]
-    after_review = [p for p in candidates if p.stat().st_mtime_ns >= review_path.stat().st_mtime_ns]
-    return after_review[-1] if after_review else None
+    source = review_path or qg_report
+    if source is not None and candidate.stat().st_mtime_ns < source.stat().st_mtime_ns:
+        return None
+    return candidate
 
 
 def _valid_review_triage(data: object) -> bool:
@@ -262,9 +386,17 @@ def _maybe_backtrack(
         return state
 
     allowed = _max_data_backtracks(budget)
-    review_text = _read(review_path, 60_000)
+    review_text = _read(review_path, 8_000)
     if state.data_backtracks_run >= allowed:
-        _write_deferred_backtrack(workspace, round_idx, review_text, allowed)
+        artifact = _write_deferred_backtrack(workspace, round_idx, review_text, allowed)
+        _write_backtrack_outcome(
+            workspace,
+            emit,
+            round_idx,
+            status="deferred",
+            message="budget did not allow another backtrack",
+            artifact=artifact,
+        )
         emit.emit(
             "info",
             stage="manuscript_review_loop",
@@ -279,6 +411,8 @@ def _maybe_backtrack(
         message=f"running data/analysis backtrack {state.data_backtracks_run}/{allowed}",
     )
 
+    before_data_hash = sidecar_hash(workspace, "data_selection_manifest")
+    before_analysis_hash = sidecar_hash(workspace, "analysis_manifest")
     try:
         if requires_new_data:
             state = data_acquirer.run(
@@ -289,6 +423,14 @@ def _maybe_backtrack(
                 extra_context=review_text,
                 backtrack=True,
             )
+            after_data_hash = sidecar_hash(workspace, "data_selection_manifest")
+            if after_data_hash and before_data_hash == after_data_hash:
+                emit.emit(
+                    "info",
+                    stage="manuscript_review_loop",
+                    message="data backtrack produced unchanged data selection",
+                )
+            state = data_resolver.run(state, runner, budget, emit)
         if not state.used_theoretical_fallback and (requires_new_data or requires_new_analysis):
             state = analysis.run(
                 state,
@@ -298,8 +440,31 @@ def _maybe_backtrack(
                 extra_context=review_text,
                 backtrack=True,
             )
+            after_analysis_hash = sidecar_hash(workspace, "analysis_manifest")
+            if after_analysis_hash and before_analysis_hash == after_analysis_hash:
+                emit.emit(
+                    "info",
+                    stage="manuscript_review_loop",
+                    message="analysis backtrack produced unchanged analysis manifest",
+                )
     except TransientStageError as e:
         artifact = _write_failed_backtrack(workspace, round_idx, review_text, allowed, e)
+        _write_backtrack_outcome(
+            workspace,
+            emit,
+            round_idx,
+            status="transient_failed",
+            message=f"{e.stage} failed transiently: {e.transient_class}",
+            artifact=artifact,
+            transient_class=e.transient_class,
+        )
+        emit.emit(
+            "stage_degraded",
+            stage="manuscript_review_loop",
+            degradation_reason="backtrack_transient_failure",
+            transient_class=e.transient_class,
+            output_files=[str(artifact.relative_to(workspace))],
+        )
         emit.emit(
             "info",
             stage="manuscript_review_loop",
@@ -312,8 +477,9 @@ def _maybe_backtrack(
     return state
 
 
-def _write_deferred_backtrack(workspace: Path, round_idx: int, review_text: str, allowed: int) -> None:
+def _write_deferred_backtrack(workspace: Path, round_idx: int, review_text: str, allowed: int) -> Path:
     target = workspace / "quality_reports" / f"backtrack_deferred_round_{round_idx}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
         "\n".join(
             [
@@ -328,6 +494,7 @@ def _write_deferred_backtrack(workspace: Path, round_idx: int, review_text: str,
             ]
         )
     )
+    return target
 
 
 def _write_failed_backtrack(
@@ -362,6 +529,226 @@ def _write_failed_backtrack(
     return target
 
 
+def _write_backtrack_outcome(
+    workspace: Path,
+    emit: EventEmitter,
+    round_idx: int,
+    *,
+    status: str,
+    message: str,
+    artifact: Path,
+    transient_class: str | None = None,
+) -> None:
+    rel = artifact.relative_to(workspace).as_posix()
+    sidecar = SidecarEnvelope(
+        sidecar_type="backtrack_outcome",
+        stage="manuscript_review_loop",
+        status=status,
+        source_markdown=rel,
+        summary=message,
+        artifacts=[ArtifactRef(path=rel, kind="caveat", required=True)],
+        caveats=[message],
+        payload={
+            "round": round_idx,
+            "status": status,
+            "message": message,
+            "transient_class": transient_class,
+        },
+    )
+    write_validated_sidecar(workspace, sidecar, emit=emit)
+
+
+def _write_review_manifest(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    qg_report: Path | None,
+    review_path: Path | None,
+    triage: dict,
+    round_idx: int,
+) -> None:
+    artifacts = []
+    qg_rel = qg_report.relative_to(workspace).as_posix() if qg_report else None
+    review_rel = review_path.relative_to(workspace).as_posix() if review_path else None
+    if qg_rel:
+        artifacts.append(ArtifactRef(path=qg_rel, kind="quality_gate", required=False))
+    if review_rel:
+        artifacts.append(ArtifactRef(path=review_rel, kind="paper_review", required=False))
+    status = "degraded" if qg_rel and not review_rel else "ok"
+    sidecar = SidecarEnvelope(
+        sidecar_type="review_manifest",
+        stage="manuscript_review_loop",
+        status=status,
+        source_markdown=review_rel or qg_rel,
+        summary=str(triage.get("reasoning") or "")[:500],
+        artifacts=artifacts,
+        caveats=[str(c) for c in triage.get("caveats", []) or []],
+        metrics={
+            "quality_score": state.quality_gate_score,
+            "fatal_flaws_count": state.fatal_flaws_count,
+        },
+        payload={
+            "round": round_idx,
+            "quality_score": state.quality_gate_score,
+            "fatal_flaws_count": state.fatal_flaws_count,
+            "revision_needed": bool(triage.get("revision_needed")),
+            "requires_new_data": bool(triage.get("requires_new_data")),
+            "requires_new_analysis": bool(triage.get("requires_new_analysis")),
+            "caveats": triage.get("caveats", []),
+            "reasoning": triage.get("reasoning"),
+            "quality_gate_report": qg_rel,
+            "paper_review_report": review_rel,
+        },
+    )
+    path = write_validated_sidecar(workspace, sidecar, emit=emit)
+    state.sidecar_paths[f"review_manifest_round_{round_idx}"] = str(path.relative_to(workspace))
+    state.validation_status = sidecar.validation.get("status")
+
+
+def _qa_state_path(workspace: Path) -> Path:
+    return workspace / "quality_reports" / "sidecars" / "qa_state.json"
+
+
+def _read_qa_state(workspace: Path) -> dict:
+    path = _qa_state_path(workspace)
+    if not path.exists():
+        return {"schema_version": 1, "rounds": []}
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+    except json.JSONDecodeError:
+        return {"schema_version": 1, "rounds": []}
+    return data if isinstance(data, dict) else {"schema_version": 1, "rounds": []}
+
+
+def _record_qa_state(
+    workspace: Path,
+    qa_state: dict,
+    round_idx: int,
+    hashes: dict,
+    *,
+    triage: dict | None = None,
+    stop_reason: str | None = None,
+) -> None:
+    qa_state.setdefault("schema_version", 1)
+    rounds = qa_state.setdefault("rounds", [])
+    if not isinstance(rounds, list):
+        qa_state["rounds"] = rounds = []
+    record = {
+        "round": round_idx,
+        **hashes,
+        "review_decision": triage or {},
+        "stop_reason": stop_reason,
+    }
+    rounds[:] = [item for item in rounds if not isinstance(item, dict) or item.get("round") != round_idx]
+    rounds.append(record)
+    if stop_reason:
+        qa_state["stop_reason"] = stop_reason
+    target = _qa_state_path(workspace)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(qa_state, indent=2, sort_keys=True) + "\n")
+
+
+def _current_hashes(workspace: Path, state: RunState) -> dict:
+    return {
+        "manuscript_hash": _file_hash(workspace / state.manuscript_path) if state.manuscript_path else "",
+        "analysis_manifest_hash": sidecar_hash(workspace, "analysis_manifest"),
+        "data_selection_manifest_hash": sidecar_hash(workspace, "data_selection_manifest"),
+    }
+
+
+def _unchanged_since_last_review(qa_state: dict, hashes: dict) -> bool:
+    rounds = qa_state.get("rounds")
+    if not isinstance(rounds, list) or not rounds:
+        return False
+    previous = next((item for item in reversed(rounds) if isinstance(item, dict)), None)
+    if previous is None:
+        return False
+    return all(previous.get(key) == hashes.get(key) and hashes.get(key) for key in hashes)
+
+
+def _file_hash(path: Path) -> str:
+    if not path.exists() or not path.is_file():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_noop_revision_caveat(workspace: Path, round_idx: int, review_rel: str) -> Path:
+    target = workspace / "quality_reports" / f"revision_noop_round_{round_idx}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "\n".join(
+            [
+                "# No-op Manuscript Revision",
+                "",
+                f"Review report: `{review_rel}`",
+                "",
+                "The revise-paper step completed but did not change the manuscript. "
+                "The review loop stopped to avoid spending another full round on unchanged inputs.",
+            ]
+        )
+    )
+    return target
+
+
+def _write_missing_revision_source_caveat(workspace: Path, round_idx: int) -> Path:
+    target = workspace / "quality_reports" / f"missing_revision_source_round_{round_idx}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "\n".join(
+            [
+                "# Missing Revision Source",
+                "",
+                "The manuscript review loop could not find a paper review report or an actionable quality-gate report to feed `/revise-paper`.",
+                "The run continued with this caveat instead of treating the QA loop as clean.",
+            ]
+        )
+        + "\n"
+    )
+    return target
+
+
+def _write_recovered_revision_summary(workspace: Path, round_idx: int, source_rel: str, result) -> Path:
+    target = workspace / "quality_reports" / f"revision_summary_recovered_round_{round_idx}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "\n".join(
+            [
+                "# Recovered Revision Summary",
+                "",
+                f"Source report: `{source_rel}`",
+                f"Claude exit code: `{result.exit_code}`",
+                f"Transient class: `{result.transient_class or 'none'}`",
+                "",
+                "Claude changed the manuscript but did not produce the requested revision summary before exiting. "
+                "AutoResearch recovered this summary deterministically from the manuscript hash change.",
+            ]
+        )
+        + "\n"
+    )
+    return target
+
+
+def _write_failed_revision_caveat(workspace: Path, round_idx: int, source_rel: str, result) -> Path:
+    target = workspace / "quality_reports" / f"revision_failed_round_{round_idx}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "\n".join(
+            [
+                "# Failed Manuscript Revision",
+                "",
+                f"Source report: `{source_rel}`",
+                f"Claude exit code: `{result.exit_code}`",
+                f"Transient class: `{result.transient_class or 'none'}`",
+                "",
+                "The revise-paper step failed and did not change the manuscript. "
+                "The unresolved review issues remain caveated.",
+            ]
+        )
+        + "\n"
+    )
+    return target
+
+
 def _max_data_backtracks(budget: BudgetConfig) -> int:
     configured = getattr(budget, "data_backtracks", None)
     if configured is not None:
@@ -388,6 +775,28 @@ def _valid_count(value: object, fallback: int | None) -> int | None:
     except (TypeError, ValueError):
         return fallback
     return count if count >= 0 else fallback
+
+
+def _quality_gate_requires_revision(score: int | None, fatal: int | None) -> bool:
+    return (score is not None and score < 90) or (fatal is not None and fatal > 0)
+
+
+def _select_revision_source(
+    qg_report: Path | None,
+    review_path: Path | None,
+    triage: dict,
+    *,
+    parsed_score: int | None,
+    qg_fatal: int | None,
+) -> Path | None:
+    if review_path is not None:
+        return review_path
+    if qg_report is not None and (
+        _quality_gate_requires_revision(parsed_score, qg_fatal)
+        or bool(triage.get("revision_needed"))
+    ):
+        return qg_report
+    return None
 
 
 def _heuristic_triage(review_text: str, score: int | None, fatal: int | None) -> dict:

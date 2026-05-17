@@ -7,6 +7,7 @@ the workspace as if ingest had already run.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from auto_research import runtime
 from auto_research.budget import OPUS_47, SONNET_46
 from auto_research.budget import get as get_budget
 from auto_research.control import request_cancel, request_pause
+from auto_research.credentials import IPUMS_CREDENTIAL, CredentialRequired
 from auto_research.orchestrator import run as orchestrator_run
 from auto_research.reporters import final_report
 from auto_research.state import RunState, ThreadStatus
@@ -53,8 +55,160 @@ def test_orchestrator_budget_model_defaults_allow_explicit_overrides():
     budget = get_budget("caffeinated-post-doc")
 
     assert orchestrator_module._model_or_budget_default(None, budget.ingest_model) == SONNET_46
-    assert orchestrator_module._model_or_budget_default("", budget.plugin_model) == OPUS_47
+    assert orchestrator_module._model_or_budget_default("", budget.plugin_model) == SONNET_46
+    assert orchestrator_module._model_or_budget_default("", budget.analysis_model) == OPUS_47
+    assert orchestrator_module._model_or_budget_default("", budget.writing_model) == OPUS_47
     assert orchestrator_module._model_or_budget_default("custom-model", budget.plugin_model) == "custom-model"
+
+
+def test_medium_routes_opus_only_to_analysis_and_draft(
+    tmp_path: Path, fake_claude_bin: Path
+):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    _prime_workspace_post_ingest(ws)
+    state = RunState(workspace_path=str(ws), budget_mode="caffeinated-post-doc", stages_completed=["ingest"])
+    state.save(ws / "state.json")
+
+    rc = orchestrator_run(ws, "caffeinated-post-doc", claude_bin=str(fake_claude_bin))
+
+    assert rc == 0
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    models = {
+        e["stage"]: e.get("model")
+        for e in events
+        if e["type"] == "claude_call_started" and e.get("stage") not in {"plugin_health"}
+    }
+    assert models["lit_review"] == SONNET_46
+    assert models["data_finder"] == SONNET_46
+    assert models["analysis_r1"] == OPUS_47
+    assert models["review_r_r1"] == SONNET_46
+    assert models["draft"] == OPUS_47
+    assert models["proofread_initial"] == SONNET_46
+    assert models["revise_proofread"] == SONNET_46
+    assert models["quality_gate_r1"] == SONNET_46
+    assert models["review_paper_r1"] == SONNET_46
+
+
+def test_plugin_model_override_flows_to_analysis_and_writing_by_default(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch
+):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    state = RunState(workspace_path=str(ws), budget_mode="caffeinated-post-doc")
+    state.save(ws / "state.json")
+    captured: dict[str, str | None] = {}
+
+    def capture_stage(state, runner, budget, emit):
+        captured["plugin"] = runner.profile("plugin_skill").model
+        captured["analysis"] = runner.profile("plugin_analysis").model
+        captured["writing"] = runner.profile("plugin_writing").model
+        return state
+
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+    monkeypatch.setattr(orchestrator_module, "STAGES", [("capture", capture_stage)])
+
+    rc = orchestrator_run(
+        ws,
+        "caffeinated-post-doc",
+        claude_bin=str(fake_claude_bin),
+        plugin_model="custom-plugin",
+    )
+
+    assert rc == 0
+    assert captured == {
+        "plugin": "custom-plugin",
+        "analysis": "custom-plugin",
+        "writing": "custom-plugin",
+    }
+
+
+def test_orchestrator_writes_live_artifacts_and_summary(
+    tmp_path: Path,
+    fake_claude_bin: Path,
+    monkeypatch,
+):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    state = RunState(workspace_path=str(ws), budget_mode="fast-and-dirty")
+    state.save(ws / "state.json")
+
+    real_monitor = orchestrator_module.artifacts.LiveArtifactMonitor
+
+    class FastMonitor(real_monitor):
+        def __init__(self, *args, **kwargs):
+            kwargs["poll_interval_s"] = 0.05
+            super().__init__(*args, **kwargs)
+
+    def live_stage(state, runner, budget, emit):
+        path = Path(state.workspace_path) / "quality_reports" / "live-progress.md"
+        path.write_text("created while the stage is still running\n")
+        deadline = time.time() + 2
+        live_path = Path(state.workspace_path) / "control" / "live_artifacts.json"
+        while time.time() < deadline:
+            if live_path.exists():
+                live = json.loads(live_path.read_text())
+                if live.get("latest_path") == "quality_reports/live-progress.md":
+                    break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("live artifact status did not update before stage returned")
+        while time.time() < deadline:
+            if live_path.exists() and json.loads(live_path.read_text()).get("active") is True:
+                break
+            time.sleep(0.05)
+        return state
+
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+    monkeypatch.setattr(orchestrator_module.artifacts, "LiveArtifactMonitor", FastMonitor)
+    monkeypatch.setattr(orchestrator_module, "STAGES", [("analysis_loop", live_stage)])
+
+    rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
+
+    assert rc == 0
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    types = [event["type"] for event in events]
+    assert "artifact_summary" in types
+    assert types.index("artifact_summary") < types.index("stage_end")
+    summary = next(event for event in events if event["type"] == "artifact_summary")
+    assert summary["stage"] == "analysis_loop"
+    assert summary["latest_path"] == "quality_reports/live-progress.md"
+    assert (ws / summary["summary_path"]).exists()
+
+
+def test_specific_analysis_and_writing_overrides_win_over_plugin_model(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch
+):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    state = RunState(workspace_path=str(ws), budget_mode="caffeinated-post-doc")
+    state.save(ws / "state.json")
+    captured: dict[str, str | None] = {}
+
+    def capture_stage(state, runner, budget, emit):
+        captured["plugin"] = runner.profile("plugin_skill").model
+        captured["analysis"] = runner.profile("plugin_analysis").model
+        captured["writing"] = runner.profile("plugin_writing").model
+        return state
+
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+    monkeypatch.setattr(orchestrator_module, "STAGES", [("capture", capture_stage)])
+
+    rc = orchestrator_run(
+        ws,
+        "caffeinated-post-doc",
+        claude_bin=str(fake_claude_bin),
+        plugin_model="custom-plugin",
+        analysis_model="custom-analysis",
+        writing_model="custom-writing",
+    )
+
+    assert rc == 0
+    assert captured == {
+        "plugin": "custom-plugin",
+        "analysis": "custom-analysis",
+        "writing": "custom-writing",
+    }
 
 
 def test_full_orchestrator_skipping_ingest(tmp_path: Path, fake_claude_bin: Path):
@@ -82,28 +236,59 @@ def test_full_orchestrator_skipping_ingest(tmp_path: Path, fake_claude_bin: Path
     assert (ws / "manuscripts").iterdir(), "no manuscripts produced"
     assert (ws / "run-report.md").exists()
     assert (ws / "CAVEATS.md").exists()
+    expected_sidecars = {
+        "topic_manifest.json",
+        "spec_manifest.json",
+        "lit_review_manifest.json",
+        "research_design_manifest.json",
+        "data_selection_manifest.json",
+        "data_access_manifest.json",
+        "analysis_manifest.json",
+        "r_review_manifest_round_1.json",
+        "draft_manifest.json",
+        "proofread_manifest.json",
+        "review_manifest_round_1.json",
+        "final_manifest.json",
+        "qa_state.json",
+    }
+    actual_sidecars = {path.name for path in (ws / "quality_reports" / "sidecars").glob("*.json")}
+    assert expected_sidecars <= actual_sidecars
 
     # Events log
     events = (ws / "events.jsonl").read_text().splitlines()
     assert len(events) > 0
-    types = {json.loads(e)["type"] for e in events}
+    parsed_events = [json.loads(e) for e in events]
+    types = {e["type"] for e in parsed_events}
     assert "engine_start" in types
     assert "engine_done" in types
     assert "stage_start" in types
     assert "claude_call_started" in types
     assert "claude_call_finished" in types
+    assert "artifact_summary" in types
+    assert "sidecar_validated" in types
     assert "cost_forecast" in types
     assert "claude_tool_call" not in types
     assert "claude_tool_result" not in types
     assert "claude_text" not in types
+    assert any(e.get("prompt_chars", 0) > 0 for e in parsed_events if e["type"] == "claude_call_started")
+    assert len(parsed_events) < 500
+    assert "artifact_activity" not in types
+    assert "file_created" not in types
+    assert "file_modified" not in types
     assert (ws / "control" / "cost_forecast.json").exists()
-    stage_starts = [json.loads(e)["stage"] for e in events if json.loads(e)["type"] == "stage_start"]
-    assert stage_starts[:5] == [
+    assert (ws / "control" / "live_artifacts.json").exists()
+    report_text = (ws / "run-report.md").read_text()
+    assert "Prompt chars" in report_text
+    assert "stop_reason: quality_converged" in report_text
+    assert "## Hotspots" in report_text
+    stage_starts = [e["stage"] for e in parsed_events if e["type"] == "stage_start"]
+    assert stage_starts[:6] == [
         "topic_seed",
         "spec_seed",
         "lit_review",
         "research_design",
         "data_finder",
+        "data_resolver",
     ]
 
 
@@ -298,7 +483,7 @@ def test_failed_state_restarts_by_default_and_filters_old_events(
     assert final.status == ThreadStatus.DONE.value
     assert final.run_id != old_run_id
     assert final.error is None
-    assert final.stages_completed == ["dummy", "report"]
+    assert final.stages_completed == ["dummy"]
     report = (ws / "run-report.md").read_text()
     assert "$999" not in report
 
@@ -341,6 +526,31 @@ def test_pause_at_stage_boundary_then_resume(tmp_path: Path, monkeypatch):
     assert final.status == ThreadStatus.DONE.value
     assert final.stages_completed == ["one", "two"]
     assert calls == ["one", "two"]
+
+
+def test_credential_required_pauses_without_completing_stage(tmp_path: Path, monkeypatch):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+
+    def needs_ipums(state, runner, budget, emit):
+        raise CredentialRequired(IPUMS_CREDENTIAL, stage="data_resolver")
+
+    monkeypatch.setattr(orchestrator_module, "STAGES", [("data_resolver", needs_ipums)])
+
+    rc = orchestrator_module.run(ws, "fast-and-dirty", claude_bin="unused")
+
+    final = RunState.load(ws / "state.json")
+    assert rc == 0
+    assert final.status == ThreadStatus.PAUSED.value
+    assert final.stages_completed == []
+    requests = list((ws / "control" / "credential_requests").glob("*.json"))
+    assert len(requests) == 1
+    payload = json.loads(requests[0].read_text())
+    assert payload["provider"] == "ipums"
+    assert payload["env_var"] == "IPUMS_API_KEY"
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    assert any(e["type"] == "credential_required" and e["provider"] == "ipums" for e in events)
 
 
 def test_cancel_mid_stage_marks_cancelled_without_completing_stage(tmp_path: Path, monkeypatch):
@@ -533,7 +743,7 @@ def test_engine_done_includes_last_completed_stage(tmp_path: Path, monkeypatch):
 
     events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
     engine_done = next(e for e in events if e["type"] == "engine_done")
-    assert engine_done["last_completed_stage"] == "report"
+    assert engine_done["last_completed_stage"] == "one"
 
 
 def test_live_running_state_rejects_duplicate_run(tmp_path: Path, monkeypatch):

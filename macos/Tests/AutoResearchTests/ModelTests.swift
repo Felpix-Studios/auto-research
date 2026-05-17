@@ -11,11 +11,15 @@ let _modelTests: Void = {
         try threadStableIDAndEventAggregation()
         try threadReadsForecastLiveActivityAndCounts()
         try threadMapsStaleActiveStateToInterrupted()
+        try threadDisplaySortActiveThenRecent()
         eventDisplayClassification()
         eventLocalTimeFormatting()
         researchFieldCases()
+        budgetModeSummaries()
         stageCatalogResolution()
         stageCatalogOrderMatchesEngine()
+        stageWindowModelDerivation()
+        eventActivityGrouping()
         stageTimelineSubRoundDetection()
         engineEventNewAccessorsRoundTrip()
         engineEventOneLineSummaryForMidCallEvents()
@@ -78,6 +82,7 @@ private func sidecarDecodeModels() throws {
     """.data(using: .utf8)!
     let forecast = try JSONDecoder().decode(CostForecastDisk.self, from: forecastJSON)
     check(forecast.valueText == "$12.34 / ~$20.44", "forecast value text")
+    check(forecast.actualText == "$12.34", "forecast actual-only text")
     check(forecast.remainingText == "~$8.10 remaining", "forecast remaining text")
     check(forecast.modelMixCaption.contains("Opus 4.7"), "forecast model mix labels opus")
 
@@ -101,6 +106,26 @@ private func sidecarDecodeModels() throws {
     check(activity.stage == "lit_review", "live activity stage decoded")
     check(activity.toolCalls == 4, "live activity tool count decoded")
     check(activity.startedAtDate != nil, "live activity start date decoded")
+
+    let artifactsJSON = """
+    {
+      "schema_version": 1,
+      "active": true,
+      "stage": "analysis_loop",
+      "updated_at": "2026-01-01T00:00:10+00:00",
+      "created_count": 2,
+      "modified_count": 5,
+      "latest_path": "output/tables/table_main.tex",
+      "latest_change": "modified",
+      "recent_files": [
+        {"path": "output/tables/table_main.tex", "change": "modified", "size_bytes": 123, "extension": "tex"}
+      ]
+    }
+    """.data(using: .utf8)!
+    let artifacts = try JSONDecoder().decode(LiveArtifactDisk.self, from: artifactsJSON)
+    check(artifacts.stage == "analysis_loop", "live artifacts stage decoded")
+    check(artifacts.createdCount == 2, "live artifacts created count decoded")
+    check(artifacts.recentFiles.first?.path == "output/tables/table_main.tex", "live artifact recent file decoded")
 }
 
 private func threadStableIDAndEventAggregation() throws {
@@ -162,6 +187,10 @@ private func threadReadsForecastLiveActivityAndCounts() throws {
     try """
     {"schema_version":1,"active":true,"run_id":"run-1","stage":"lit_review","started_at":"2026-01-01T00:00:00+00:00","elapsed_s":5,"tool_calls":1,"last_tool_name":"Read","last_tool_preview":"file_path=x","last_text_excerpt":"Reading","attempt":null,"trace_path":"traces/run-1/0001_lit_review"}
     """.write(to: control.appendingPathComponent("live_activity.json"), atomically: true, encoding: .utf8)
+    let liveArtifactUpdatedAt = ISO8601DateFormatter.autoResearch.string(from: Date())
+    try """
+    {"schema_version":1,"active":true,"stage":"lit_review","updated_at":"\(liveArtifactUpdatedAt)","created_count":1,"modified_count":2,"latest_path":"quality_reports/lit_review.md","latest_change":"modified","recent_files":[{"path":"quality_reports/lit_review.md","change":"modified","size_bytes":44,"extension":"md"}]}
+    """.write(to: control.appendingPathComponent("live_artifacts.json"), atomically: true, encoding: .utf8)
 
     MainActor.assumeIsolated {
         let thread = ResearchThread(workspaceURL: workspace)
@@ -169,6 +198,7 @@ private func threadReadsForecastLiveActivityAndCounts() throws {
         check(thread.compactEventCount == 2, "thread compact event count filters mid-call")
         check(thread.costForecast?.projectedTotalUSDMid == 2.0, "thread loads cost forecast")
         check(thread.liveActivity?.lastToolName == "Read", "thread loads live activity")
+        check(thread.liveArtifacts?.latestPath == "quality_reports/lit_review.md", "thread loads live artifacts")
     }
 }
 
@@ -195,6 +225,57 @@ private func threadMapsStaleActiveStateToInterrupted() throws {
     }
 }
 
+private func threadDisplaySortActiveThenRecent() throws {
+    let olderWorkspace = try makeWorkspace()
+    let newerWorkspace = try makeWorkspace()
+    let activeWorkspace = try makeWorkspace()
+    try writeState(
+        olderWorkspace,
+        """
+        {
+          "workspace_path": "\(olderWorkspace.path)",
+          "budget_mode": "fast-and-dirty",
+          "status": "idle",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "stages_completed": []
+        }
+        """
+    )
+    try writeState(
+        newerWorkspace,
+        """
+        {
+          "workspace_path": "\(newerWorkspace.path)",
+          "budget_mode": "fast-and-dirty",
+          "status": "idle",
+          "started_at": "2026-01-03T00:00:00+00:00",
+          "stages_completed": []
+        }
+        """
+    )
+    try writeState(
+        activeWorkspace,
+        """
+        {
+          "workspace_path": "\(activeWorkspace.path)",
+          "budget_mode": "fast-and-dirty",
+          "status": "idle",
+          "started_at": "2026-01-02T00:00:00+00:00",
+          "stages_completed": []
+        }
+        """
+    )
+
+    MainActor.assumeIsolated {
+        let older = ResearchThread(workspaceURL: olderWorkspace)
+        let newer = ResearchThread(workspaceURL: newerWorkspace)
+        let active = ResearchThread(workspaceURL: activeWorkspace)
+        active.status = .running
+        let sorted = ThreadStore.displaySorted([older, newer, active])
+        check(sorted.map(\.id) == [active.id, newer.id, older.id], "sidebar sort active first then newest")
+    }
+}
+
 private func eventDisplayClassification() {
     let fatal = EngineEvent(
         type: "error",
@@ -215,6 +296,8 @@ private func eventDisplayClassification() {
     check(EventDisplayKind.classify(fatal) == .error(fatal: true), "fatal error classified")
     check(EventDisplayKind.classify(artifact) == .artifact, "artifact classified")
     check(EventDisplayKind.classify(input) == .userInput, "user input classified")
+    check(!artifact.isCompactVisible, "individual file rows are hidden from Activity mode")
+    check(artifact.isDetailedVisible, "individual file rows remain visible in Details mode")
 }
 
 private func eventLocalTimeFormatting() {
@@ -234,11 +317,85 @@ private func researchFieldCases() {
     check(ResearchField.creationCases == [.econ, .polisci, .sociology, .other], "creation fields include other")
 }
 
+private func budgetModeSummaries() {
+    let low = BudgetMode.fastAndDirty.summary
+    check(BudgetMode.fastAndDirty.tagline == "Top-journal lit review, shortest review loop", "low effort tagline")
+    check(low.librarians == "3 lit-review librarians", "low effort librarian count")
+    check(
+        low.litReviewPlan == "Top journals, then backward/forward citation chains from ~3 anchor papers",
+        "low effort lit-review plan"
+    )
+    check(low.qaRounds == "1 review-revise round", "low effort review round count")
+    check(low.rigor == "Sonnet 4.6 for all calls", "low effort model summary")
+    check(low.cost == "~$12–$30", "low effort cost estimate")
+
+    let medium = BudgetMode.caffeinatedPostDoc.summary
+    check(BudgetMode.caffeinatedPostDoc.tagline == "Working-paper lit review, Opus analysis/draft", "medium effort tagline")
+    check(medium.librarians == "4 lit-review librarians", "medium effort librarian count")
+    check(
+        medium.litReviewPlan == "Top journals + NBER/SSRN/IZA, then backward/forward citation chains from ~5 anchor papers",
+        "medium effort lit-review plan"
+    )
+    check(medium.qaRounds == "2 review-revise rounds", "medium effort review round count")
+    check(
+        medium.rigor == "Opus 4.7 for data analysis and drafting; Sonnet elsewhere",
+        "medium effort model summary"
+    )
+    check(medium.cost == "~$18–$50", "medium effort cost estimate")
+
+    let high = BudgetMode.tenureTrackProfessor.summary
+    check(BudgetMode.tenureTrackProfessor.tagline == "Full lit review, Opus run", "high effort tagline")
+    check(high.librarians == "5 lit-review librarians", "high effort librarian count")
+    check(
+        high.litReviewPlan == "Top journals + NBER/SSRN/IZA + secondary/adjacent journals, then citation chains from ~7 anchor papers",
+        "high effort lit-review plan"
+    )
+    check(high.qaRounds == "3 review-revise rounds", "high effort review round count")
+    check(high.rigor == "Opus 4.7 for all calls", "high effort model summary")
+    check(high.cost == "~$30–$85+", "high effort cost estimate")
+}
+
 private func stageCatalogResolution() {
     // Canonical name resolves
     let dataFinder = StageCatalog.info(for: "data_finder")
     check(dataFinder?.key == "data_finder", "canonical key resolves")
     check(dataFinder?.displayName == "Data Finder", "data_finder display name")
+    check(
+        StageCatalog.activityInfo(for: "review_paper_r1")?.key == "manuscript_review_loop",
+        "review_paper_r1 maps to manuscript review loop for activity grouping"
+    )
+    check(
+        StageCatalog.activityInfo(for: "proofread_initial")?.key == "proofread_revise",
+        "proofread_initial maps to proofread/revise for activity grouping"
+    )
+    check(
+        StageCatalog.activityInfo(for: "r_review_summary")?.key == "analysis_loop",
+        "r_review_summary maps to analysis loop for activity grouping"
+    )
+    check(
+        StageCatalog.activityInfo(for: "data_selection")?.key == "data_finder",
+        "data_selection maps to data finder for activity grouping"
+    )
+    check(
+        StageCatalog.activityInfo(for: "ingest:batch_1")?.key == "ingest",
+        "ingest batch sub-stage maps to ingest for activity grouping"
+    )
+    check(
+        StageCatalog.displayName(forInvocation: "analysis_r1") == "Analysis round 1",
+        "analysis invocation display name"
+    )
+    check(
+        StageCatalog.displayName(forInvocation: "review_r_r1") == "R review round 1",
+        "R review invocation display name"
+    )
+    check(
+        StageCatalog.displayName(forInvocation: "review_paper_r2") == "Manuscript review round 2",
+        "paper review invocation display name"
+    )
+    check(
+        StageCatalog.displayName(forInvocation: "quality_gate_r2") == "Quality gate round 2",
+        "quality gate invocation display name"
+    )
 
     // Legacy alias resolves to the same stage
     let aliased = StageCatalog.info(for: "data_acquirer")
@@ -269,7 +426,7 @@ private func stageCatalogOrderMatchesEngine() {
     // Source of truth: auto_research/orchestrator.py STAGES.
     let expectedOrder = [
         "ingest", "topic_seed", "spec_seed", "lit_review", "research_design",
-        "data_finder", "analysis_loop", "draft", "proofread_revise",
+        "data_finder", "data_resolver", "analysis_loop", "draft", "proofread_revise",
         "manuscript_review_loop", "final_polish", "report",
     ]
     let actual = StageCatalog.all.map(\.key)
@@ -279,6 +436,197 @@ private func stageCatalogOrderMatchesEngine() {
     let litIdx = StageCatalog.all.firstIndex { $0.key == "lit_review" }!
     let dataIdx = StageCatalog.all.firstIndex { $0.key == "data_finder" }!
     check(litIdx < dataIdx, "lit_review precedes data_finder")
+}
+
+private func stageWindowModelDerivation() {
+    let runningEvents = [
+        EngineEvent(
+            type: "stage_end",
+            ts: "2026-01-01T00:00:10+00:00",
+            data: ["stage": AnyCodable("spec_seed"), "duration_s": AnyCodable(10.0)]
+        ),
+        EngineEvent(
+            type: "stage_start",
+            ts: "2026-01-01T00:01:00+00:00",
+            data: ["stage": AnyCodable("lit_review")]
+        ),
+    ]
+    let fallback = ISO8601DateFormatter.autoResearch.date(fromAutoResearch: "2026-01-01T00:02:00+00:00")
+    let running = StageWindowModel.build(
+        status: .running,
+        currentStage: "lit_review",
+        stagesCompleted: ["ingest", "topic_seed", "spec_seed"],
+        events: runningEvents,
+        fallbackStartedAt: fallback
+    )
+    check(running.previous?.title == "Seed Spec", "stage window previous stage")
+    check(running.current.title == "Lit Review", "stage window current stage")
+    check(running.current.status == .running, "stage window current running")
+    check(
+        running.current.startedAt == ISO8601DateFormatter.autoResearch.date(fromAutoResearch: "2026-01-01T00:01:00+00:00"),
+        "stage window uses stage_start timestamp over fallback"
+    )
+    check(running.next?.title == "Research Design", "stage window next stage")
+
+    let idle = StageWindowModel.build(status: .idle, currentStage: nil, stagesCompleted: [], events: [])
+    check(idle.current.title == "Ready", "idle window current ready")
+    check(idle.next?.title == "Ingest", "idle window next ingest")
+
+    let paused = StageWindowModel.build(status: .paused, currentStage: nil, stagesCompleted: ["ingest"], events: [])
+    check(paused.current.title == "Find Topic", "paused window selects next resumable stage")
+
+    let failed = StageWindowModel.build(status: .failed, currentStage: nil, stagesCompleted: ["ingest"], events: [])
+    check(failed.current.status == .failed, "failed window marks resumable stage failed")
+
+    let done = StageWindowModel.build(
+        status: .done,
+        currentStage: nil,
+        stagesCompleted: StageCatalog.all.map(\.key),
+        events: []
+    )
+    check(done.current.title == "Complete", "done window current complete")
+    check(done.next == nil, "done window has no next stage")
+}
+
+private func eventActivityGrouping() {
+    let events = [
+        EngineEvent(type: "engine_start", ts: "2026-01-01T00:00:00+00:00", data: [:]),
+        EngineEvent(
+            type: "stage_start",
+            ts: "2026-01-01T00:00:01+00:00",
+            data: ["stage": AnyCodable("lit_review")]
+        ),
+        EngineEvent(
+            type: "artifact_summary",
+            ts: "2026-01-01T00:00:02+00:00",
+            data: [
+                "stage": AnyCodable("lit_review"),
+                "created_count": AnyCodable(1),
+                "latest_path": AnyCodable("quality_reports/lit_review.md"),
+                "summary_path": AnyCodable("quality_reports/sidecars/artifact_summary_lit_review.json"),
+            ]
+        ),
+        EngineEvent(
+            type: "file_created",
+            ts: "2026-01-01T00:00:02+00:00",
+            data: ["stage": AnyCodable("lit_review"), "path": AnyCodable("quality_reports/hidden.md")]
+        ),
+        EngineEvent(
+            type: "claude_call_finished",
+            ts: "2026-01-01T00:00:02+00:00",
+            data: [
+                "stage": AnyCodable("lit_review"),
+                "cost_usd": AnyCodable(0.25),
+                "tool_calls": AnyCodable(3),
+            ]
+        ),
+        EngineEvent(
+            type: "cost_forecast",
+            ts: "2026-01-01T00:00:02+00:00",
+            data: [
+                "actual_cost_usd": AnyCodable(12.0),
+                "projected_total_usd_mid": AnyCodable(20.0),
+            ]
+        ),
+        EngineEvent(
+            type: "claude_call_finished",
+            ts: "2026-01-01T00:00:02+00:00",
+            data: [
+                "stage": AnyCodable("review_paper_r1"),
+                "cost_usd": AnyCodable(0.5),
+                "tool_calls": AnyCodable(2),
+            ]
+        ),
+        EngineEvent(
+            type: "claude_call_finished",
+            ts: "2026-01-01T00:00:02+00:00",
+            data: [
+                "stage": AnyCodable("r_review_summary"),
+                "cost_usd": AnyCodable(0.125),
+            ]
+        ),
+        EngineEvent(
+            type: "artifact_summary",
+            ts: "2026-01-01T00:00:02+00:00",
+            data: [
+                "stage": AnyCodable("data_selection"),
+                "created_count": AnyCodable(1),
+                "latest_path": AnyCodable("quality_reports/data_selection_topic.json"),
+                "summary_path": AnyCodable("quality_reports/sidecars/artifact_summary_data_selection.json"),
+            ]
+        ),
+        EngineEvent(
+            type: "stage_end",
+            ts: "2026-01-01T00:00:03+00:00",
+            data: ["stage": AnyCodable("lit_review"), "duration_s": AnyCodable(2.0)]
+        ),
+        EngineEvent(
+            type: "error",
+            ts: "2026-01-01T00:00:04+00:00",
+            data: ["fatal": AnyCodable(true), "message": AnyCodable("boom")]
+        ),
+    ]
+    let groups = EventActivityGroup.build(events: events, currentStage: nil)
+    check(groups.contains(where: { $0.id == "run" }), "activity groups include run")
+    let stage = groups.first { $0.stageKey == "lit_review" }
+    check(stage?.events.count == 4, "activity groups collapse stage rows")
+    check(
+        stage?.artifactPaths == [
+            "quality_reports/sidecars/artifact_summary_lit_review.json",
+        ],
+        "activity groups keep artifact summary sidecars"
+    )
+    check(stage?.facts.contains("1 created") == true, "activity groups summarize live file counts")
+    check(stage?.costUSD == 0.25, "activity groups keep claude costs")
+    check(stage?.toolCalls == 3, "activity groups keep tool counts")
+    let review = groups.first { $0.stageKey == "manuscript_review_loop" }
+    check(review?.costUSD == 0.5, "activity groups map loop sub-stage costs")
+    let analysis = groups.first { $0.stageKey == "analysis_loop" }
+    check(analysis?.costUSD == 0.125, "activity groups map R review summaries")
+    let dataFinder = groups.first { $0.stageKey == "data_finder" }
+    check(
+        dataFinder?.artifactPaths == ["quality_reports/sidecars/artifact_summary_data_selection.json"],
+        "activity groups map data selection artifacts"
+    )
+    let liveArtifacts = LiveArtifactDisk(
+        schemaVersion: 1,
+        active: true,
+        stage: "analysis_loop",
+        updatedAt: ISO8601DateFormatter.autoResearch.string(from: Date()),
+        createdCount: 2,
+        modifiedCount: 4,
+        latestPath: "output/analysis/results.rds",
+        latestChange: "modified",
+        recentFiles: [
+            LiveArtifactFile(
+                path: "output/analysis/results.rds",
+                change: "modified",
+                sizeBytes: 123,
+                extensionName: "rds"
+            ),
+        ]
+    )
+    let liveGroups = EventActivityGroup.build(
+        events: events,
+        currentStage: "analysis_loop",
+        liveArtifacts: liveArtifacts
+    )
+    let liveAnalysis = liveGroups.first { $0.stageKey == "analysis_loop" }
+    check(liveAnalysis?.statusText == "Writing files", "live artifact status marks current stage as writing files")
+    check(liveAnalysis?.facts.contains("2 created · 4 modified") == true, "live artifacts contribute stage facts")
+    let run = groups.first { $0.id == "run" }
+    check(run?.costUSD == 0, "activity groups do not sum forecast snapshots as run cost")
+    check(groups.contains(where: { $0.id == "other" }) == false, "known implementation sub-stages do not create other group")
+    check(groups.contains(where: { if case .error(let fatal) = $0.kind { return fatal } else { return false } }), "fatal error remains standalone")
+    let snapshot = EventListSnapshot.build(
+        events: events,
+        liveArtifacts: liveArtifacts,
+        currentStage: "analysis_loop",
+        workspaceURL: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+    )
+    check(snapshot.activityGroups.count == liveGroups.count, "event list snapshot precomputes activity groups")
+    check(snapshot.countText(for: .compact).contains("groups"), "event list snapshot provides compact count text")
+    check(snapshot.filteredEvents(for: .raw).count == events.count, "event list snapshot filters raw events")
 }
 
 private func stageTimelineSubRoundDetection() {
@@ -373,7 +721,7 @@ private func engineEventOneLineSummaryForMidCallEvents() {
             "tool_calls": AnyCodable(3),
         ]
     )
-    check(progress.oneLineSummary.contains("data_finder"), "progress summary mentions stage")
+    check(progress.oneLineSummary.contains("Data Finder"), "progress summary mentions stage")
     check(progress.oneLineSummary.contains("3"), "progress summary mentions tool count")
 
     let retry = EngineEvent(
@@ -386,12 +734,44 @@ private func engineEventOneLineSummaryForMidCallEvents() {
         ]
     )
     check(retry.oneLineSummary.contains("idle_timeout"), "retry summary mentions transient class")
+    check(retry.oneLineSummary.contains("Data Finder"), "retry summary uses display stage name")
 
     // EventDisplayKind classifies mid-call events distinctly
     check(EventDisplayKind.classify(toolCall) == .midCall, "tool_call classified as midCall")
     check(EventDisplayKind.classify(progress) == .midCall, "progress classified as midCall")
     check(!toolCall.isCompactVisible, "tool_call hidden in compact filter")
     check(!toolCall.isDetailedVisible, "tool_call hidden in detailed filter")
+    check(progress.oneLineSummary.contains("Data Finder"), "progress summary uses display stage name")
+    let activity = EngineEvent(
+        type: "artifact_activity",
+        ts: "2026-01-01T00:00:00+00:00",
+        data: [
+            "stage": AnyCodable("analysis_loop"),
+            "created_count": AnyCodable(2),
+            "modified_count": AnyCodable(1),
+            "latest_path": AnyCodable("scripts/R/01_prepare.R"),
+            "recent_files": AnyCodable([
+                ["path": "scripts/R/01_prepare.R", "change": "created"],
+            ]),
+        ]
+    )
+    check(activity.isCompactVisible, "artifact_activity visible in Activity mode")
+    check(activity.oneLineSummary.contains("2 created"), "artifact_activity summary includes created count")
+    check(activity.oneLineSummary.contains("scripts/R/01_prepare.R"), "artifact_activity summary includes latest path")
+    let artifactSummary = EngineEvent(
+        type: "artifact_summary",
+        ts: "2026-01-01T00:00:00+00:00",
+        data: [
+            "stage": AnyCodable("analysis_loop"),
+            "created_count": AnyCodable(3),
+            "modified_count": AnyCodable(4),
+            "latest_path": AnyCodable("quality_reports/sidecars/analysis_manifest.json"),
+            "summary_path": AnyCodable("quality_reports/sidecars/artifact_summary_analysis_loop.json"),
+        ]
+    )
+    check(artifactSummary.isCompactVisible, "artifact_summary visible in Activity mode")
+    check(artifactSummary.artifactSummaryPath == "quality_reports/sidecars/artifact_summary_analysis_loop.json", "artifact_summary path accessor")
+    check(artifactSummary.oneLineSummary.contains("Files written"), "artifact_summary uses completed wording")
     let finished = EngineEvent(
         type: "claude_call_finished",
         ts: "2026-01-01T00:00:00+00:00",
@@ -404,6 +784,67 @@ private func engineEventOneLineSummaryForMidCallEvents() {
     )
     check(finished.isDetailedVisible, "finished claude call visible in detailed filter")
     check(!finished.isCompactVisible, "finished claude call hidden in compact filter")
+    check(finished.oneLineSummary.contains("completed"), "successful claude finish says completed")
+    let failed = EngineEvent(
+        type: "claude_call_finished",
+        ts: "2026-01-01T00:00:00+00:00",
+        data: [
+            "stage": AnyCodable("analysis_r1"),
+            "duration_s": AnyCodable(740.0),
+            "cost_usd": AnyCodable(0.0),
+            "tool_calls": AnyCodable(8),
+            "exit_code": AnyCodable(-1),
+            "timed_out": AnyCodable(true),
+            "transient_class": AnyCodable("idle_timeout_local"),
+            "timeout_kind": AnyCodable("idle_timeout_local"),
+            "silent_for_s": AnyCodable(1800.0),
+            "last_stream_at": AnyCodable("2026-01-01T00:00:00+00:00"),
+            "last_tool_name": AnyCodable("Task"),
+        ]
+    )
+    check(failed.oneLineSummary.contains("timed out"), "timed out claude finish says timed out")
+    check(failed.oneLineSummary.contains("no CLI output for 30m"), "local idle timeout explains CLI silence")
+    check(!failed.oneLineSummary.contains("finished"), "failed claude finish does not imply success")
+    check(failed.oneLineSummary.contains("Analysis round 1"), "failed claude finish uses invocation label")
+    check(failed.timeoutKind == "idle_timeout_local", "timeout kind accessor")
+    check(failed.silentForSeconds == 1800, "silent duration accessor")
+    let stageRetry = EngineEvent(
+        type: "stage_retrying",
+        ts: "2026-01-01T00:00:00+00:00",
+        data: [
+            "stage": AnyCodable("data_finder"),
+            "reason": AnyCodable("missing_data_artifacts"),
+            "next_backoff_s": AnyCodable(30.0),
+        ]
+    )
+    check(stageRetry.isCompactVisible, "stage_retrying visible in Activity mode")
+    check(stageRetry.oneLineSummary.contains("Retrying Data Finder"), "stage_retrying summary uses stage name")
+    for type in ["stage_recovered", "artifact_salvaged", "checkpoint_reused", "plugin_prompt_warning"] {
+        let event = EngineEvent(
+            type: type,
+            ts: "2026-01-01T00:00:00+00:00",
+            data: ["stage": AnyCodable("lit_review"), "message": AnyCodable("message")]
+        )
+        check(event.isCompactVisible, "\(type) visible in Activity mode")
+    }
+    let recoveredRevision = EngineEvent(
+        type: "stage_recovered",
+        ts: "2026-01-01T00:00:00+00:00",
+        data: [
+            "stage": AnyCodable("revise_paper_r1"),
+            "reason": AnyCodable("revision_summary_recovered_from_manuscript_changes"),
+        ]
+    )
+    check(recoveredRevision.oneLineSummary.contains("Recovered revision summary"), "recovered revision wording")
+    let qualityGateFallback = EngineEvent(
+        type: "stage_recovered",
+        ts: "2026-01-01T00:00:00+00:00",
+        data: [
+            "stage": AnyCodable("manuscript_review_loop"),
+            "reason": AnyCodable("review_report_missing_using_quality_gate"),
+        ]
+    )
+    check(qualityGateFallback.oneLineSummary.contains("using quality gate as fallback"), "quality gate fallback wording")
 }
 
 private func threadStatusFailedIsResumeable() {

@@ -10,6 +10,8 @@ from auto_research.ingest.papers import (
     summarize_papers,
     write_summaries,
 )
+from auto_research.sidecars import ArtifactRef, SidecarEnvelope
+from auto_research.validators import write_validated_sidecar
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -34,6 +36,7 @@ def run(
                 stage="ingest",
                 message="skipping PDF ingest; initial research idea supplied",
             )
+            _write_ingest_manifest(state, workspace, emit, [], [], skipped=True)
             return state
         raise RuntimeError(f"no PDFs in {papers_dir}")
 
@@ -62,4 +65,50 @@ def run(
     n_merged = merge_user_bib_files(workspace)
     if n_merged:
         emit.emit("info", message=f"merged {n_merged} bib entries from user-supplied .bib files")
+    _write_ingest_manifest(state, workspace, emit, successes, failures, skipped=False, merged_bib_entries=n_merged)
     return state
+
+
+def _write_ingest_manifest(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    successes,
+    failures,
+    *,
+    skipped: bool,
+    merged_bib_entries: int = 0,
+) -> None:
+    artifacts = []
+    if state.paper_summaries_path:
+        artifacts.append(ArtifactRef(path=state.paper_summaries_path, kind="report", required=True))
+    if (workspace / "Bibliography_base.bib").exists():
+        artifacts.append(ArtifactRef(path="Bibliography_base.bib", kind="bibliography", required=False))
+    sidecar = SidecarEnvelope(
+        sidecar_type="ingest_manifest",
+        stage="ingest",
+        status="skipped" if skipped else "ok",
+        source_markdown=state.paper_summaries_path,
+        summary=(
+            "PDF ingest skipped because a research idea was supplied."
+            if skipped else f"Summarized {len(successes)} papers with {len(failures)} failures."
+        ),
+        artifacts=artifacts,
+        metrics={
+            "papers_summarized": len(successes),
+            "paper_failures": len(failures),
+            "merged_bib_entries": merged_bib_entries,
+        },
+        payload={
+            "skipped": skipped,
+            "paper_summaries_path": state.paper_summaries_path,
+            "successes": [getattr(s, "filename", "") for s in successes],
+            "failures": [
+                {"filename": getattr(s, "filename", ""), "error": getattr(s, "error", "")}
+                for s in failures
+            ],
+        },
+    )
+    path = write_validated_sidecar(workspace, sidecar, emit=emit)
+    state.sidecar_paths["ingest_manifest"] = str(path.relative_to(workspace))
+    state.validation_status = sidecar.validation.get("status")

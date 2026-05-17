@@ -16,6 +16,7 @@ struct Sidebar: View {
     }
 
     var body: some View {
+        let _ = ViewRenderProbe.mark("Sidebar")
         VStack(spacing: 0) {
             SidebarHeader(showingNewThread: $showingNewThread)
             Divider().opacity(0.6)

@@ -36,8 +36,7 @@ final class ThreadStore: ObservableObject {
             guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { continue }
             loaded.append(ResearchThread(workspaceURL: url))
         }
-        loaded.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        self.threads = loaded
+        self.threads = Self.displaySorted(loaded)
     }
 
     func updateSelection(_ id: ResearchThread.ID?) {
@@ -173,7 +172,8 @@ final class ThreadStore: ObservableObject {
 
         let thread = ResearchThread(workspaceURL: workspaceURL)
         thread.budgetMode = budget
-        threads.insert(thread, at: 0)
+        threads.append(thread)
+        threads = Self.displaySorted(threads)
         keepWorkspace = true
         return thread
     }
@@ -211,6 +211,22 @@ final class ThreadStore: ObservableObject {
         return out
     }
 
+    static func displaySorted(_ threads: [ResearchThread]) -> [ResearchThread] {
+        threads.sorted(by: displayPrecedes)
+    }
+
+    static func displayPrecedes(_ lhs: ResearchThread, _ rhs: ResearchThread) -> Bool {
+        let lhsActive = lhs.status.isActive
+        let rhsActive = rhs.status.isActive
+        if lhsActive != rhsActive {
+            return lhsActive
+        }
+        if lhs.sortDate != rhs.sortDate {
+            return lhs.sortDate > rhs.sortDate
+        }
+        return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    }
+
     private func startMonitoring() {
         monitorTask?.cancel()
         monitorTask = Task { @MainActor [weak self] in
@@ -223,6 +239,7 @@ final class ThreadStore: ObservableObject {
 
     private func pollThreads() {
         let now = Date()
+        var didRefresh = false
         for thread in threads {
             let isSelected = thread.id == selectedThreadID
             let interval: TimeInterval = (thread.status.isActive || isSelected) ? 1 : 10
@@ -230,6 +247,13 @@ final class ThreadStore: ObservableObject {
             guard now.timeIntervalSince(last) >= interval else { continue }
             thread.refreshFromDisk()
             lastPollByThreadID[thread.id] = now
+            didRefresh = true
+        }
+        if didRefresh {
+            let sorted = Self.displaySorted(threads)
+            if sorted.map(\.id) != threads.map(\.id) {
+                threads = sorted
+            }
         }
     }
 }

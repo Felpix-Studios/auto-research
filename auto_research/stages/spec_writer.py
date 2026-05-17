@@ -12,7 +12,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.user_context import context_text
+from auto_research.validators import write_validated_sidecar
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -218,6 +220,35 @@ def write_spec(
     target.write_text(body)
     spec_copy.write_text(body)
     state.project_spec_path = str(target.relative_to(workspace))
+    sidecar = SidecarEnvelope(
+        sidecar_type="spec_manifest",
+        stage="spec_seed" if spec_mode == "seed" else "research_design",
+        source_markdown=state.project_spec_path,
+        summary=f"{spec_mode}: {topic[:240]}",
+        artifacts=[
+            ArtifactRef(path=state.project_spec_path, kind="spec", required=True),
+            ArtifactRef(path=str(spec_copy.relative_to(workspace)), kind="spec", required=True),
+        ],
+        caveats=[fallback_reason] if fallback_reason else [],
+        payload={
+            "spec_mode": spec_mode,
+            "research_question": topic,
+            "research_track": track,
+            "scope_constraints": {
+                "geography": str(design.get("geography") or ""),
+                "time_period": str(design.get("time_period") or ""),
+                "unit_of_analysis": str(design.get("unit_of_analysis") or ""),
+            },
+            "required_outputs": [
+                "lit_review_report",
+                "research_design_manifest",
+                "manuscript",
+            ],
+        },
+    )
+    sidecar_path = write_validated_sidecar(workspace, sidecar, emit=emit)
+    state.sidecar_paths["spec_manifest"] = str(sidecar_path.relative_to(workspace))
+    state.validation_status = sidecar.validation.get("status")
     if emit is not None:
         emit.emit(
             "info",
@@ -283,9 +314,17 @@ def _user_steering_section(workspace: Path) -> str:
 
 
 def _slugify(s: str) -> str:
+    limit = 80
     s = re.sub(r"[^a-z0-9\s-]+", "", s.lower())
-    s = re.sub(r"\s+", "-", s.strip())
-    return s[:40].strip("-")
+    s = re.sub(r"[\s-]+", "-", s.strip())
+    if len(s) <= limit:
+        return s.strip("-")
+    boundary = s.rfind("-", 0, limit + 1)
+    if boundary >= 24:
+        s = s[:boundary]
+    else:
+        s = s[:limit]
+    return s.strip("-")
 
 
 def _track_text(track: str, fallback_reason: str | None) -> str:

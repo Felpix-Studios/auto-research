@@ -238,10 +238,11 @@ def _synth_response(workspace: Path, prompt: str) -> str:
             "data_available": True,
             "automatable": True,
             "best_dataset": "Public Test Dataset",
-            "access_type": "public_download",
-            "source_url_or_path": "https://example.com/public.csv",
+            "access_type": "local_file",
+            "source_url_or_path": "data/raw/public.csv",
             "analysis_goal": "Estimate a descriptive relationship in public test data.",
             "reasoning": "The data are public and scriptable.",
+            "source_kind": "local_file",
         })
 
     # R review summary prompt
@@ -284,6 +285,8 @@ def _synth_response(workspace: Path, prompt: str) -> str:
 
     if p.startswith("/data-finder"):
         restricted = os.environ.get("FAKE_CLAUDE_DATA_SELECTION") == "restricted"
+        if not restricted:
+            write_file(workspace, "data/raw/public.csv", "x,y\n1,2\n")
         write_file(
             workspace,
             "quality_reports/data_exploration_test.md",
@@ -297,8 +300,8 @@ def _synth_response(workspace: Path, prompt: str) -> str:
             else (
                 "# Data Exploration\n\n"
                 "## Recommended Dataset\n\n"
-                "Public Test Dataset. Public download: https://example.com/public.csv\n\n"
-                "R ingest recipe: readr::read_csv('https://example.com/public.csv')\n"
+                "Public Test Dataset. Local file: data/raw/public.csv\n\n"
+                "R ingest recipe: readr::read_csv('data/raw/public.csv')\n"
             ),
         )
         if os.environ.get("FAKE_CLAUDE_SKIP_SIDECARS") != "1":
@@ -310,11 +313,11 @@ def _synth_response(workspace: Path, prompt: str) -> str:
                         "data_available": True,
                         "automatable": not restricted,
                         "best_dataset": "Restricted Test Dataset" if restricted else "Public Test Dataset",
-                        "access_type": "restricted" if restricted else "public_download",
+                        "access_type": "restricted" if restricted else "local_file",
                         "source_url_or_path": (
                             "https://example.com/restricted"
                             if restricted
-                            else "https://example.com/public.csv"
+                            else "data/raw/public.csv"
                         ),
                         "analysis_goal": (
                             "Would analyze restricted test data if accessible."
@@ -326,6 +329,7 @@ def _synth_response(workspace: Path, prompt: str) -> str:
                             if restricted
                             else "The data are public and scriptable."
                         ),
+                        "source_kind": "other" if restricted else "local_file",
                     }
                 ),
             )

@@ -1,4 +1,5 @@
 import io
+import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,6 +76,11 @@ def test_transient_backtrack_failure_writes_caveat_and_does_not_raise(
     assert "Transient class: wall_clock." in text
     assert "Backtrack stage: data_finder." in text
     assert "Need real YRBSS data" in text
+    sidecar = ws / "quality_reports" / "sidecars" / "backtrack_outcome_round_1.json"
+    assert sidecar.exists()
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    assert any(e["type"] == "stage_degraded" for e in events)
+    assert any(e["type"] == "sidecar_validated" and e.get("sidecar_type") == "backtrack_outcome" for e in events)
 
 
 def test_review_loop_runs_revise_after_transient_backtrack_failure(
@@ -125,6 +131,103 @@ def test_review_loop_runs_revise_after_transient_backtrack_failure(
     assert result is state
     assert "revise_paper_r1" in runner.stages
     assert (ws / "quality_reports" / "backtrack_failed_round_1.md").exists()
+
+
+def test_missing_paper_review_uses_quality_gate_as_revision_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ws = tmp_path / "ws"
+    state = _state(ws)
+    manuscript = ws / state.manuscript_path
+    manuscript.parent.mkdir(parents=True, exist_ok=True)
+    manuscript.write_text("\\documentclass{article}\n")
+    qg = ws / "quality_reports" / "quality_gate_test.md"
+    qg.write_text("# Quality Gate\n\nScore: 70\n\n## Fatal Flaws\n- Missing citation.\n")
+
+    monkeypatch.setattr(qa_loop, "_run_quality_gate", lambda *args, **kwargs: (qg, 70, 1))
+    monkeypatch.setattr(qa_loop, "_run_review_paper", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(
+        qa_loop,
+        "_triage_review",
+        lambda *args, **kwargs: {
+            "quality_score": 70,
+            "fatal_flaws_count": 1,
+            "requires_new_data": False,
+            "requires_new_analysis": False,
+            "revision_needed": False,
+            "caveats": [],
+            "reasoning": "Quality gate failed.",
+        },
+    )
+
+    class Runner:
+        prompts: list[str] = []
+
+        def run(self, prompt, workspace, **kwargs):
+            self.prompts.append(prompt)
+            manuscript.write_text("\\documentclass{article}\n% fixed\n")
+            return SimpleNamespace(exit_code=0)
+
+    runner = Runner()
+    qa_loop.run(state, runner, replace(get_budget("fast-and-dirty"), qa_rounds=1), _emitter(ws))
+
+    assert runner.prompts
+    assert "quality_reports/quality_gate_test.md" in runner.prompts[0]
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    assert any(e["type"] == "stage_recovered" and e.get("reason") == "review_report_missing_using_quality_gate" for e in events)
+
+
+def test_failed_revise_with_manuscript_change_writes_recovered_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ws = tmp_path / "ws"
+    state = _state(ws)
+    manuscript = ws / state.manuscript_path
+    manuscript.parent.mkdir(parents=True, exist_ok=True)
+    manuscript.write_text("\\documentclass{article}\n")
+    review = _review(ws, "Please revise the citation.")
+    qg = ws / "quality_reports" / "quality_gate_test.md"
+    qg.write_text("# Quality Gate\n\nScore: 70\n")
+
+    monkeypatch.setattr(qa_loop, "_run_quality_gate", lambda *args, **kwargs: (qg, 70, 0))
+    monkeypatch.setattr(qa_loop, "_run_review_paper", lambda *args, **kwargs: (review, 0))
+    monkeypatch.setattr(
+        qa_loop,
+        "_triage_review",
+        lambda *args, **kwargs: {
+            "quality_score": 70,
+            "fatal_flaws_count": 0,
+            "requires_new_data": False,
+            "requires_new_analysis": False,
+            "revision_needed": True,
+            "caveats": [],
+            "reasoning": "Needs revision.",
+        },
+    )
+
+    class Runner:
+        def run(self, *args, **kwargs):
+            manuscript.write_text("\\documentclass{article}\n% changed before timeout\n")
+            return SimpleNamespace(exit_code=-1, transient_class="idle_timeout_local")
+
+    qa_loop.run(state, Runner(), replace(get_budget("fast-and-dirty"), qa_rounds=1), _emitter(ws))
+
+    recovered = ws / "quality_reports" / "revision_summary_recovered_round_1.md"
+    assert recovered.exists()
+    assert "idle_timeout_local" in recovered.read_text()
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    assert any(e["type"] == "stage_recovered" and e.get("stage") == "revise_paper_r1" for e in events)
+
+
+def test_review_triage_sidecar_must_match_current_round(tmp_path: Path):
+    ws = tmp_path / "ws"
+    quality = ws / "quality_reports"
+    quality.mkdir(parents=True)
+    (quality / "review_triage_round_1.json").write_text("{}")
+    qg = quality / "quality_gate_round_2.md"
+    qg.write_text("# Quality Gate\n")
+
+    assert qa_loop._newest_review_triage_sidecar(ws, 2, qg, None) is None
 
 
 def test_non_transient_backtrack_error_still_propagates(
@@ -184,6 +287,7 @@ def test_backtrack_budget_exhausted_still_writes_deferred_artifact(
     text = artifact.read_text()
     assert "Allowed backtracks for this budget: 1." in text
     assert "Reviewer still wants more data." in text
+    assert (ws / "quality_reports" / "sidecars" / "backtrack_outcome_round_2.json").exists()
 
 
 def test_caveats_include_backtrack_failure_artifact(tmp_path: Path):

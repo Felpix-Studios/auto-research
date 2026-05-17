@@ -24,11 +24,13 @@ from auto_research.control import (
     write_resume_markdown,
 )
 from auto_research.costing import write_cost_forecast
+from auto_research.credentials import CredentialRequired
 from auto_research.events import EventEmitter
 from auto_research.reporters import final_report
 from auto_research.stages import (
     analysis,
     data_acquirer,
+    data_resolver,
     draft,
     gap_finder,
     ingest,
@@ -50,18 +52,19 @@ STAGES: list[tuple[str, StageFn]] = [
     ("lit_review",               lit_review.run),
     ("research_design",          research_design.run),
     ("data_finder",              data_acquirer.run),
+    ("data_resolver",            data_resolver.run),
     ("analysis_loop",            analysis.run),
     ("draft",                    draft.run),
     ("proofread_revise",         polish.proofread_revise),
     ("manuscript_review_loop",   qa_loop.run),
     ("final_polish",             polish.final_polish),
-    ("report",                   final_report.run),
 ]
 
 STAGE_ALIASES: dict[str, set[str]] = {
     "topic_seed": {"gap_finder"},
     "spec_seed": {"spec_writer"},
     "data_finder": {"data_acquirer"},
+    "data_resolver": {"data_access"},
     "analysis_loop": {"analysis"},
     "manuscript_review_loop": {"qa_loop"},
     "final_polish": {"polish"},
@@ -147,6 +150,9 @@ def run(
     ingest_model: str | None = None,
     reasoning_model: str | None = None,
     plugin_model: str | None = None,
+    analysis_model: str | None = None,
+    writing_model: str | None = None,
+    allow_generated_data_collection: bool = False,
 ) -> int:
     workspace = Path(workspace).resolve()
     if not workspace.exists():
@@ -178,6 +184,7 @@ def run(
         clear_pause_request(workspace)
         clear_cancel_request(workspace)
     state.budget_mode = mode  # update in case the user re-ran with a different mode
+    state.allow_generated_data_collection = allow_generated_data_collection
     state_path = workspace / "state.json"
 
     budget: BudgetConfig = get_budget(mode)
@@ -186,9 +193,9 @@ def run(
     def on_engine_event(event: dict) -> None:
         if event.get("type") not in {
             "engine_start",
-            "stage_start",
             "stage_end",
             "claude_call_finished",
+            "engine_done",
         }:
             return
         if event.get("type") == "cost_forecast":
@@ -217,11 +224,18 @@ def run(
     heartbeat_stop = threading.Event()
     runtime.start_heartbeat(workspace, heartbeat_stop)
 
+    plugin_model_effective = _model_or_budget_default(plugin_model, budget.plugin_model)
+    plugin_override = bool((plugin_model or "").strip())
+    analysis_default = plugin_model_effective if plugin_override else budget.analysis_model
+    writing_default = plugin_model_effective if plugin_override else budget.writing_model
+
     runner = ClaudeRunner(
         claude_bin,
         ingest_model=_model_or_budget_default(ingest_model, budget.ingest_model),
         reasoning_model=_model_or_budget_default(reasoning_model, budget.reasoning_model),
-        plugin_model=_model_or_budget_default(plugin_model, budget.plugin_model),
+        plugin_model=plugin_model_effective,
+        analysis_model=_model_or_budget_default(analysis_model, analysis_default),
+        writing_model=_model_or_budget_default(writing_model, writing_default),
         cancellation_requested=lambda: _cancellation_requested(workspace, cancel_event),
         on_child_start=lambda pid, stage: runtime.mark_child_active(workspace, pid, stage),
         on_child_exit=lambda: runtime.clear_child(workspace),
@@ -235,6 +249,7 @@ def run(
             budget=budget.name,
             restart=restart,
             resume=resume,
+            allow_generated_data_collection=allow_generated_data_collection,
         )
         state.status = ThreadStatus.RUNNING.value
         state.save(state_path)
@@ -276,6 +291,7 @@ def run(
                 state.save(state_path)
                 try:
                     final_report.run(state, runner, budget, emit)
+                    state.save(state_path)
                 except Exception as e2:
                     _emit_error(
                         emit,
@@ -295,6 +311,8 @@ def run(
 
         aborted = False
         for idx, (name, fn) in enumerate(STAGES):
+            if name == "report":
+                continue
             _raise_if_cancelled(workspace, cancel_event)
             if _stage_already_completed(name, state.stages_completed):
                 emit.emit("info", message=f"skipping {name} (already completed)")
@@ -314,18 +332,27 @@ def run(
             runtime.update_runtime(workspace, status=ThreadStatus.RUNNING.value, active_stage=name)
             emit.emit("stage_start", stage=name)
             t0 = time.time()
-            before_stage = artifacts.snapshot(workspace)
             try:
-                state = fn(state, runner, budget, emit)
-                _raise_if_cancelled(workspace, cancel_event)
+                with artifacts.LiveArtifactMonitor(workspace, name, emit):
+                    state = fn(state, runner, budget, emit)
+                    _raise_if_cancelled(workspace, cancel_event)
             except runtime.RunCancelled:
-                artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
                 raise
+            except CredentialRequired as e:
+                return _pause_for_credential(
+                    workspace,
+                    state,
+                    state_path,
+                    emit,
+                    stage=name,
+                    credential=e,
+                )
             except Exception as e:
-                artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
                 _emit_error(emit, stage=name, exc=e, state=state, fatal=True)
                 state.status = ThreadStatus.FAILED.value
                 state.error = f"{name}: {e}"
+                state.current_stage = None
+                state.finished_at = utcnow_iso()
                 state.save(state_path)
                 runtime.update_runtime(
                     workspace,
@@ -334,20 +361,8 @@ def run(
                     last_error=state.error,
                 )
                 aborted = True
-                # Still try to emit a final report so the user has *something*.
-                try:
-                    final_report.run(state, runner, budget, emit)
-                except Exception as e2:
-                    _emit_error(
-                        emit,
-                        stage="report",
-                        exc=RuntimeError(f"final_report failed too: {e2}"),
-                        state=state,
-                        fatal=False,
-                    )
                 break
             state.stages_completed.append(name)
-            artifacts.emit_changes(workspace, before_stage, artifacts.snapshot(workspace), name, emit)
             # Claude call costs are aggregated from compact finish events when reports or the UI need them.
             state.save(state_path)
             runtime.update_runtime(workspace, active_stage=None)
@@ -362,6 +377,17 @@ def run(
         state.finished_at = utcnow_iso()
         runtime.update_runtime(workspace, status=state.status, active_stage=None, exit_code=0 if not aborted else 1)
         state.save(state_path)
+        try:
+            final_report.run(state, runner, budget, emit)
+            state.save(state_path)
+        except Exception as e:
+            _emit_error(
+                emit,
+                stage="report",
+                exc=RuntimeError(f"final_report failed: {e}"),
+                state=state,
+                fatal=False,
+            )
         emit.emit(
             "engine_done",
             status=state.status,
@@ -381,6 +407,8 @@ def run(
 
 def _next_stage_after(idx: int, completed: list[str]) -> str | None:
     for name, _ in STAGES[idx + 1 :]:
+        if name == "report":
+            continue
         if not _stage_already_completed(name, completed):
             return name
     return None
@@ -515,6 +543,76 @@ def _pause_at_boundary(
         next_stage=next_stage,
         resume_markdown_path=state.resume_markdown_path,
         output_files=[state.resume_markdown_path],
+    )
+    emit.emit(
+        "engine_done",
+        status=state.status,
+        manuscript_path=state.manuscript_path,
+        error=state.error,
+        last_completed_stage=state.stages_completed[-1] if state.stages_completed else None,
+    )
+    return 0
+
+
+def _pause_for_credential(
+    workspace: Path,
+    state: RunState,
+    state_path: Path,
+    emit: EventEmitter,
+    *,
+    stage: str,
+    credential: CredentialRequired,
+) -> int:
+    request_id = uuid4().hex
+    created_at = utcnow_iso()
+    request_dir = workspace / "control" / "credential_requests"
+    request_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "id": request_id,
+        "provider": credential.provider,
+        "display_name": credential.display_name,
+        "env_var": credential.env_var,
+        "purpose": credential.purpose,
+        "docs_url": credential.docs_url,
+        "stage": stage,
+        "status": "requested",
+        "created_at": created_at,
+    }
+    request_path = request_dir / f"{request_id}.json"
+    request_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+    state.status = ThreadStatus.PAUSED.value
+    state.current_stage = None
+    state.paused_at = created_at
+    state.resume_markdown_path = write_resume_markdown(workspace, state, stage)
+    state.save(state_path)
+    runtime.update_runtime(
+        workspace,
+        status=ThreadStatus.PAUSED.value,
+        active_stage=None,
+        active_child_pid=None,
+        active_child_pgid=None,
+        exit_code=0,
+    )
+    rel_request = request_path.relative_to(workspace).as_posix()
+    emit.emit(
+        "credential_required",
+        stage=stage,
+        provider=credential.provider,
+        display_name=credential.display_name,
+        env_var=credential.env_var,
+        purpose=credential.purpose,
+        docs_url=credential.docs_url,
+        request_id=request_id,
+        request_path=rel_request,
+        output_files=[rel_request],
+    )
+    emit.emit(
+        "pause_acknowledged",
+        next_stage=stage,
+        reason="credential_required",
+        resume_markdown_path=state.resume_markdown_path,
+        output_files=[state.resume_markdown_path, rel_request],
     )
     emit.emit(
         "engine_done",

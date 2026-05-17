@@ -6,9 +6,12 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.context_builder import build_context
 from auto_research.schemas import RESEARCH_DESIGN_SCHEMA
+from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stages import spec_writer
 from auto_research.user_context import append_context_to_prompt, context_text
+from auto_research.validators import write_validated_sidecar
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -62,6 +65,11 @@ USER CONTEXT
 ---
 {user_context}
 ---
+
+COMPACT SIDECAR CONTEXT
+---
+{sidecar_context}
+---
 """
 
 
@@ -87,9 +95,10 @@ def run(
         rigor_hint=budget.rigor_hint,
         topic=state.gap_topic or state.research_idea or "(unspecified)",
         spec=_read(spec_path, 30_000),
-        summaries=_read(workspace / "quality_reports" / "paper_summaries.md", 30_000),
-        lit_review=_read(lit_review_path, 60_000),
+        summaries=_read(workspace / "quality_reports" / "paper_summaries.md", 20_000),
+        lit_review=_read(lit_review_path, 20_000),
         user_context=context_text(workspace)[:20_000],
+        sidecar_context=build_context(workspace, "research_design", markdown_excerpt_chars=2000),
     )
     prompt = append_context_to_prompt(prompt, workspace)
 
@@ -119,6 +128,7 @@ def run(
     target = workspace / "quality_reports" / f"research_design_{state.gap_topic_slug or 'topic'}.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(design, indent=2) + "\n")
+    _write_research_design_manifest(state, workspace, emit, target, design)
 
     state = spec_writer.write_spec(
         state,
@@ -134,6 +144,40 @@ def run(
         output_files=[str(target.relative_to(workspace))],
     )
     return state
+
+
+def _write_research_design_manifest(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    target: Path,
+    design: dict,
+) -> None:
+    rel = target.relative_to(workspace).as_posix()
+    sidecar = SidecarEnvelope(
+        sidecar_type="research_design_manifest",
+        stage="research_design",
+        source_markdown=None,
+        summary=str(design.get("final_research_question") or state.gap_topic or "")[:500],
+        artifacts=[ArtifactRef(path=rel, kind="json", required=True)],
+        payload={
+            "final_research_question": design.get("final_research_question"),
+            "research_track": design.get("research_track"),
+            "proposed_empirical_strategy": design.get("proposed_empirical_strategy"),
+            "treatment": design.get("treatment"),
+            "outcome": design.get("outcome"),
+            "controls": design.get("controls"),
+            "geography": design.get("geography"),
+            "time_period": design.get("time_period"),
+            "unit_of_analysis": design.get("unit_of_analysis"),
+            "data_requirements": design.get("data_requirements"),
+            "theoretical_contribution": design.get("theoretical_contribution"),
+            "reasoning": design.get("reasoning"),
+        },
+    )
+    path = write_validated_sidecar(workspace, sidecar, emit=emit)
+    state.sidecar_paths["research_design_manifest"] = str(path.relative_to(workspace))
+    state.validation_status = sidecar.validation.get("status")
 
 
 def _fallback_design(state: RunState, reason: str) -> dict:

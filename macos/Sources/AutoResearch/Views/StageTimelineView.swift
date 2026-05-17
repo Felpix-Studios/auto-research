@@ -17,7 +17,8 @@ struct StageTimelineView: View {
                     stage: stage,
                     isLastStage: index == StageCatalog.all.count - 1,
                     rowStatus: rowStatus(for: stage),
-                    durationSeconds: durationSeconds(for: stage),
+                    durationSeconds: StageWindowModel.durationSeconds(for: stage, events: events),
+                    startedAt: StageWindowModel.startedAt(for: stage, events: events),
                     subRounds: subRounds(for: stage)
                 )
             }
@@ -38,19 +39,6 @@ struct StageTimelineView: View {
             return .failed
         }
         return base
-    }
-
-    /// Pull the most recent `stage_end` duration for this stage. Loop stages
-    /// also accept the overall loop key (not the per-round sub-stage names).
-    private func durationSeconds(for stage: StageInfo) -> Double? {
-        for event in events.reversed() {
-            guard event.type == "stage_end" else { continue }
-            guard let name = event.stage else { continue }
-            if stage.matches(name) {
-                return event.durationSeconds
-            }
-        }
-        return nil
     }
 
     /// For a loop stage, materialize the sequence of sub-rounds from
@@ -172,6 +160,7 @@ private struct StageTimelineRow: View {
     let isLastStage: Bool
     let rowStatus: StageStatus
     let durationSeconds: Double?
+    let startedAt: Date?
     let subRounds: [LoopSubRound]
 
     @State private var isExpanded: Bool = true
@@ -222,10 +211,10 @@ private struct StageTimelineRow: View {
     private var trailingText: some View {
         switch rowStatus {
         case .running:
-            RunningElapsedLabel()
+            RunningElapsedLabel(startedAt: startedAt)
         case .completed:
             if let seconds = durationSeconds {
-                Text(formatDuration(seconds))
+                Text(formatStageDuration(seconds))
             } else {
                 Text("done")
             }
@@ -275,7 +264,7 @@ private struct LoopSubRoundRow: View {
                 .foregroundStyle(.secondary)
             Spacer(minLength: 6)
             if let seconds = round.durationSeconds {
-                Text(formatDuration(seconds))
+                Text(formatStageDuration(seconds))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -286,10 +275,8 @@ private struct LoopSubRoundRow: View {
 
 // MARK: - Status icon
 
-private struct StageStatusIcon: View {
+struct StageStatusIcon: View {
     let status: StageStatus
-
-    @State private var spin: Double = 0
 
     var body: some View {
         switch status {
@@ -299,13 +286,6 @@ private struct StageStatusIcon: View {
         case .running:
             Image(systemName: "arrow.triangle.2.circlepath")
                 .foregroundStyle(Color.accentColor)
-                .rotationEffect(.degrees(spin))
-                .onAppear {
-                    spin = 0
-                    withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) {
-                        spin = 360
-                    }
-                }
         case .failed:
             Image(systemName: "xmark.circle.fill")
                 .foregroundStyle(.red)
@@ -324,28 +304,18 @@ private struct StageStatusIcon: View {
 /// Ticking "running 2m 17s" label that updates every second without forcing
 /// a parent rerender.
 private struct RunningElapsedLabel: View {
-    let startedAt: Date = Date()
+    let startedAt: Date?
 
     var body: some View {
-        TimelineView(.periodic(from: startedAt, by: 1)) { context in
-            let elapsed = max(0, context.date.timeIntervalSince(startedAt))
-            Text("running \(formatDuration(elapsed))")
+        if let startedAt {
+            TimelineView(.periodic(from: startedAt, by: 1)) { context in
+                let elapsed = max(0, context.date.timeIntervalSince(startedAt))
+                Text("running \(formatStageDuration(elapsed))")
+                    .foregroundStyle(Color.accentColor)
+            }
+        } else {
+            Text("running")
                 .foregroundStyle(Color.accentColor)
         }
     }
-}
-
-// MARK: - Duration formatting
-
-private func formatDuration(_ seconds: Double) -> String {
-    if seconds.isNaN || seconds.isInfinite || seconds < 0 {
-        return "—"
-    }
-    if seconds < 60 {
-        return "\(Int(seconds.rounded()))s"
-    }
-    let total = Int(seconds.rounded())
-    let minutes = total / 60
-    let secs = total % 60
-    return "\(minutes)m \(secs)s"
 }

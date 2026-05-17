@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 
 from auto_research.json_utils import extract_first_json_object
 from auto_research.schemas import GAP_SCHEMA
+from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.user_context import append_context_to_prompt
+from auto_research.validators import write_validated_sidecar
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -97,6 +99,7 @@ def run(
 
     target = workspace / "quality_reports" / "identified_gaps.md"
     target.write_text(_render(data, chosen_index))
+    _write_topic_manifest(state, workspace, emit, target, data, chosen_index, source_mode="papers")
     emit.emit("info", message=f"chose gap #{chosen_index}: {topic[:80]}")
     return state
 
@@ -147,8 +150,49 @@ def _use_research_idea_as_topic(
             ]
         )
     )
+    _write_topic_manifest(
+        state,
+        workspace,
+        emit,
+        target,
+        {"gaps": [{"gap_description": idea, "suggested_method": "User-supplied research idea."}], "chosen_index": 0},
+        0,
+        source_mode="research_idea",
+    )
     emit.emit("info", message=f"using initial research idea: {idea[:80]}")
     return state
+
+
+def _write_topic_manifest(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    report: Path,
+    data: dict,
+    chosen_index: int,
+    *,
+    source_mode: str,
+) -> None:
+    gaps = data.get("gaps", []) or []
+    chosen = gaps[chosen_index] if 0 <= chosen_index < len(gaps) else {}
+    rel = report.relative_to(workspace).as_posix()
+    sidecar = SidecarEnvelope(
+        sidecar_type="topic_manifest",
+        stage="topic_seed",
+        source_markdown=rel,
+        summary=str(chosen.get("gap_description") or state.gap_topic or "")[:500],
+        artifacts=[ArtifactRef(path=rel, kind="report", required=True)],
+        payload={
+            "selected_topic": state.gap_topic,
+            "selected_slug": state.gap_topic_slug,
+            "source_mode": source_mode,
+            "chosen_index": chosen_index,
+            "alternatives": gaps,
+        },
+    )
+    path = write_validated_sidecar(workspace, sidecar, emit=emit)
+    state.sidecar_paths["topic_manifest"] = str(path.relative_to(workspace))
+    state.validation_status = sidecar.validation.get("status")
 
 
 def _parse_json(text: str) -> dict:
