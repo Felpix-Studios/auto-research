@@ -6,7 +6,12 @@ import SwiftUI
 @MainActor
 final class AppSettings: ObservableObject {
     @Published var claudePath: String { didSet { defaults.set(claudePath, forKey: Keys.claudePath) } }
-    @Published var pythonPath: String { didSet { defaults.set(pythonPath, forKey: Keys.pythonPath) } }
+    @Published var pythonPath: String {
+        didSet {
+            defaults.set(pythonPath, forKey: Keys.pythonPath)
+            budgetCostEstimates = Self.loadBudgetCostEstimates(pythonPath: pythonPath)
+        }
+    }
     @Published var libraryDirectoryPath: String { didSet { defaults.set(libraryDirectoryPath, forKey: Keys.libraryDirectory) } }
     @Published var defaultBudgetMode: BudgetMode { didSet { defaults.set(defaultBudgetMode.rawValue, forKey: Keys.defaultBudget) } }
     @Published var defaultField: ResearchField { didSet { defaults.set(defaultField.rawValue, forKey: Keys.defaultField) } }
@@ -15,6 +20,7 @@ final class AppSettings: ObservableObject {
     @Published var ingestModel: String { didSet { defaults.set(ingestModel, forKey: Keys.ingestModel) } }
     @Published var reasoningModel: String { didSet { defaults.set(reasoningModel, forKey: Keys.reasoningModel) } }
     @Published var pluginModel: String { didSet { defaults.set(pluginModel, forKey: Keys.pluginModel) } }
+    @Published var budgetCostEstimates: [BudgetMode: String] = [:]
 
     private let defaults: UserDefaults
 
@@ -59,6 +65,7 @@ final class AppSettings: ObservableObject {
         self.ingestModel = defaults.string(forKey: Keys.ingestModel) ?? ""
         self.reasoningModel = defaults.string(forKey: Keys.reasoningModel) ?? ""
         self.pluginModel = defaults.string(forKey: Keys.pluginModel) ?? ""
+        self.budgetCostEstimates = Self.loadBudgetCostEstimates(pythonPath: self.pythonPath)
     }
 
     var libraryDirectoryURL: URL {
@@ -138,6 +145,50 @@ final class AppSettings: ObservableObject {
             }
         }
         return nil
+    }
+
+    static func loadBudgetCostEstimates(pythonPath: String) -> [BudgetMode: String] {
+        guard !pythonPath.isEmpty, FileManager.default.isExecutableFile(atPath: pythonPath) else {
+            return [:]
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonPath)
+        proc.arguments = [
+            "-m", "auto_research.engine",
+            "cost-estimates",
+            "--mode", "all",
+            "--format", "json",
+        ]
+        let stdout = Pipe()
+        proc.standardOutput = stdout
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+        } catch {
+            return [:]
+        }
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            return [:]
+        }
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let modes = object["modes"] as? [String: Any]
+        else {
+            return [:]
+        }
+        var out: [BudgetMode: String] = [:]
+        for (rawMode, rawEstimate) in modes {
+            guard let mode = BudgetMode(rawValue: rawMode),
+                  let estimate = rawEstimate as? [String: Any],
+                  let label = estimate["cost_label"] as? String,
+                  !label.isEmpty
+            else {
+                continue
+            }
+            out[mode] = label
+        }
+        return out
     }
 
     /// Search common install locations for an executable.

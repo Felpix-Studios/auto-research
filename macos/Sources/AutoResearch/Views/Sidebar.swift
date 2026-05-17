@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct Sidebar: View {
@@ -74,6 +75,7 @@ struct Sidebar: View {
 
 fileprivate struct SidebarHeader: View {
     @Binding var showingNewThread: Bool
+    private let headerHeight: CGFloat = 52
 
     var body: some View {
         HStack(spacing: 10) {
@@ -94,10 +96,11 @@ fileprivate struct SidebarHeader: View {
         }
         .padding(.leading, 78)
         .padding(.trailing, 10)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
-        .frame(height: 52)
+        .frame(height: headerHeight, alignment: .center)
         .background(.bar)
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            NSApp.keyWindow?.performZoom(nil)
+        })
     }
 }
 

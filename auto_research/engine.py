@@ -15,6 +15,7 @@ from pathlib import Path
 from auto_research import __version__, runtime
 from auto_research.budget import BUDGETS
 from auto_research.control import queue_input, request_cancel, request_pause
+from auto_research.costing import budget_estimates, budget_estimates_for_all
 from auto_research.orchestrator import run as orchestrator_run
 from auto_research.state import RunState
 from auto_research.workspace import create_workspace, write_state_initial
@@ -91,6 +92,22 @@ def cmd_queue_input(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cost_estimates(args: argparse.Namespace) -> int:
+    if args.mode == "all":
+        payload = budget_estimates_for_all(research_track=args.research_track)
+    else:
+        payload = budget_estimates(args.mode, research_track=args.research_track)
+    if args.format == "json":
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        if args.mode == "all":
+            for mode, estimate in payload["modes"].items():
+                print(f"{mode}: {estimate['cost_label']}")
+        else:
+            print(payload["cost_label"])
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="auto-research-engine")
     parser.add_argument("--version", action="version", version=f"auto-research {__version__}")
@@ -138,6 +155,12 @@ def main(argv: list[str] | None = None) -> int:
     p_queue.add_argument("--message", default="")
     p_queue.add_argument("--attachment", action="append", default=[])
     p_queue.set_defaults(func=cmd_queue_input)
+
+    p_cost = sub.add_parser("cost-estimates", help="print static budget cost estimates")
+    p_cost.add_argument("--mode", choices=[*sorted(BUDGETS), "all"], required=True)
+    p_cost.add_argument("--research-track", choices=["empirical", "theoretical"], default="empirical")
+    p_cost.add_argument("--format", choices=["json", "text"], default="json")
+    p_cost.set_defaults(func=cmd_cost_estimates)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

@@ -69,7 +69,10 @@ struct SettingsView: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Default effort").bold()
-                    BudgetPicker(selection: $settings.defaultBudgetMode)
+                    BudgetPicker(
+                        selection: $settings.defaultBudgetMode,
+                        costEstimates: settings.budgetCostEstimates
+                    )
                 }
             }
 

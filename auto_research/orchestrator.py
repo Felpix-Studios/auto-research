@@ -23,7 +23,13 @@ from auto_research.control import (
     process_pending_inputs,
     write_resume_markdown,
 )
-from auto_research.costing import write_cost_forecast
+from auto_research.costing import (
+    ActiveCallEstimate,
+    ModelRoles,
+    append_cost_history,
+    effective_model_roles,
+    write_cost_forecast,
+)
 from auto_research.credentials import CredentialRequired
 from auto_research.events import EventEmitter
 from auto_research.reporters import final_report
@@ -189,21 +195,77 @@ def run(
 
     budget: BudgetConfig = get_budget(mode)
     emit_ref: dict[str, EventEmitter] = {}
+    model_roles_ref: dict[str, ModelRoles] = {}
+    active_call_ref: dict[str, ActiveCallEstimate | None] = {"active": None}
+    history_appended = False
 
     def on_engine_event(event: dict) -> None:
-        if event.get("type") not in {
+        nonlocal history_appended
+        event_type = event.get("type")
+        if event_type == "cost_forecast":
+            return
+        if event_type == "claude_call_started":
+            active_call_ref["active"] = ActiveCallEstimate(
+                stage=str(event.get("stage") or state.current_stage or ""),
+                model=event.get("model"),
+                prompt_chars=int(event.get("prompt_chars") or 0),
+                attempt=event.get("attempt"),
+            )
+        elif event_type == "claude_progress" and active_call_ref.get("active") is not None:
+            active = active_call_ref["active"]
+            assert active is not None
+            active_call_ref["active"] = ActiveCallEstimate(
+                stage=active.stage,
+                model=active.model,
+                prompt_chars=active.prompt_chars,
+                elapsed_s=float(event.get("elapsed_s") or active.elapsed_s or 0.0),
+                tool_calls=int(event.get("tool_calls") or active.tool_calls or 0),
+                text_chars=int(event.get("text_chars") or active.text_chars or 0),
+                subagents=active.subagents,
+                attempt=active.attempt,
+            )
+        elif event_type == "claude_subagent" and active_call_ref.get("active") is not None:
+            active = active_call_ref["active"]
+            assert active is not None
+            active_call_ref["active"] = replace_active_call(active, subagents=active.subagents + 1)
+        elif event_type == "claude_tool_call" and active_call_ref.get("active") is not None:
+            active = active_call_ref["active"]
+            assert active is not None
+            active_call_ref["active"] = replace_active_call(active, tool_calls=active.tool_calls + 1)
+        elif event_type == "claude_call_finished":
+            active_call_ref["active"] = None
+
+        if event_type not in {
             "engine_start",
+            "stage_start",
+            "claude_call_started",
+            "claude_progress",
+            "claude_tool_call",
+            "claude_subagent",
             "stage_end",
             "claude_call_finished",
             "engine_done",
         }:
             return
-        if event.get("type") == "cost_forecast":
-            return
         active_emit = emit_ref.get("emit")
         if active_emit is None:
             return
-        _safe_write_cost_forecast(workspace, state, budget, active_emit)
+        _safe_write_cost_forecast(
+            workspace,
+            state,
+            budget,
+            None if event_type == "engine_done" else active_emit,
+            model_roles=model_roles_ref.get("roles"),
+            active_call=active_call_ref.get("active"),
+        )
+        if event_type == "engine_done" and not history_appended:
+            append_cost_history(
+                workspace,
+                state,
+                budget,
+                model_roles=model_roles_ref.get("roles"),
+            )
+            history_appended = True
 
     emit = EventEmitter(workspace / "events.jsonl", run_id=state.run_id, on_event=on_engine_event)
     emit_ref["emit"] = emit
@@ -240,6 +302,7 @@ def run(
         on_child_start=lambda pid, stage: runtime.mark_child_active(workspace, pid, stage),
         on_child_exit=lambda: runtime.clear_child(workspace),
     )
+    model_roles_ref["roles"] = effective_model_roles(budget, runner)
 
     try:
         emit.emit(
@@ -424,11 +487,29 @@ def _model_or_budget_default(configured: str | None, default: str) -> str:
     return configured or default
 
 
+def replace_active_call(active: ActiveCallEstimate, **updates) -> ActiveCallEstimate:
+    data = {
+        "stage": active.stage,
+        "model": active.model,
+        "prompt_chars": active.prompt_chars,
+        "elapsed_s": active.elapsed_s,
+        "tool_calls": active.tool_calls,
+        "text_chars": active.text_chars,
+        "subagents": active.subagents,
+        "attempt": active.attempt,
+    }
+    data.update(updates)
+    return ActiveCallEstimate(**data)
+
+
 def _safe_write_cost_forecast(
     workspace: Path,
     state: RunState,
     budget: BudgetConfig,
-    emit: EventEmitter,
+    emit: EventEmitter | None,
+    *,
+    model_roles: ModelRoles | None = None,
+    active_call: ActiveCallEstimate | None = None,
 ) -> None:
     try:
         write_cost_forecast(
@@ -437,13 +518,16 @@ def _safe_write_cost_forecast(
             budget,
             emit=emit,
             current_stage=state.current_stage,
+            model_roles=model_roles,
+            active_call=active_call,
         )
     except Exception as e:
-        emit.emit(
-            "info",
-            stage="cost_forecast",
-            message=f"cost forecast unavailable: {e}",
-        )
+        if emit is not None:
+            emit.emit(
+                "info",
+                stage="cost_forecast",
+                message=f"cost forecast unavailable: {e}",
+            )
 
 
 def _install_cancel_handlers(cancel_event: threading.Event) -> Callable[[], None]:

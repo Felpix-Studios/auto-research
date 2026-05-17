@@ -38,7 +38,7 @@ struct NewThreadSheet: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("Effort").bold()
-                BudgetPicker(selection: $budget)
+                BudgetPicker(selection: $budget, costEstimates: settings.budgetCostEstimates)
             }
 
             VStack(alignment: .leading, spacing: 8) {

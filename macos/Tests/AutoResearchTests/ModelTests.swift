@@ -81,10 +81,39 @@ private func sidecarDecodeModels() throws {
     }
     """.data(using: .utf8)!
     let forecast = try JSONDecoder().decode(CostForecastDisk.self, from: forecastJSON)
-    check(forecast.valueText == "$12.34 / ~$20.44", "forecast value text")
+    check(forecast.valueText == "$12.34 spent · ~$20.44 total", "forecast value text")
     check(forecast.actualText == "$12.34", "forecast actual-only text")
     check(forecast.remainingText == "~$8.10 remaining", "forecast remaining text")
     check(forecast.modelMixCaption.contains("Opus 4.7"), "forecast model mix labels opus")
+    check(forecast.tooltipText.contains("Forecast total range"), "forecast tooltip keeps range")
+
+    let forecastV2JSON = """
+    {
+      "schema_version": 2,
+      "actual_cost_usd": 12.34,
+      "estimated_inflight_usd_mid": 0.44,
+      "display_spend_usd_mid": 12.78,
+      "projected_remaining_usd_low": 4.2,
+      "projected_remaining_usd_mid": 8.1,
+      "projected_remaining_usd_high": 15.9,
+      "projected_total_usd_low": 16.98,
+      "projected_total_usd_mid": 20.88,
+      "projected_total_usd_high": 28.68,
+      "current_stage": "analysis_loop",
+      "active_call_stage": "analysis_r1",
+      "confidence": "low",
+      "basis": "active call estimate",
+      "model_mix": {"claude-sonnet-4-6": 0.31, "claude-opus-4-7": 0.69},
+      "price_source": "Anthropic pricing docs; bundled rates overrideable",
+      "price_source_url": "https://docs.anthropic.com/en/docs/about-claude/pricing",
+      "price_checked_at": "2026-05-17",
+      "pricing_stale": false
+    }
+    """.data(using: .utf8)!
+    let forecastV2 = try JSONDecoder().decode(CostForecastDisk.self, from: forecastV2JSON)
+    check(forecastV2.schemaVersion == 2, "forecast v2 schema decoded")
+    check(forecastV2.estimatedInflightUSDMid == 0.44, "forecast v2 in-flight estimate decoded")
+    check(forecastV2.tooltipText.contains("In-flight estimate"), "forecast v2 tooltip shows in-flight estimate")
 
     let activityJSON = """
     {

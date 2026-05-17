@@ -8,6 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.costing import canonical_stage_for_cost
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.validators import write_validated_sidecar
 
@@ -74,7 +75,7 @@ def _aggregate_by_stage(events: list[dict]) -> dict[str, dict]:
         }
     )
     for ev in events:
-        stage = ev.get("stage")
+        stage = canonical_stage_for_cost(ev.get("stage"))
         if not stage:
             continue
         # claude_done is the legacy event name; claude_call_finished is the compact event.

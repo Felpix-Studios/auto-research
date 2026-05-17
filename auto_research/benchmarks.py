@@ -9,6 +9,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from auto_research.costing import canonical_stage_for_cost
+
 CLAUDE_FINISH_EVENTS = {"claude_done", "claude_call_finished"}
 MID_CALL_EVENTS = {
     "claude_progress",
@@ -94,21 +96,24 @@ def summarize_events(events_path: Path) -> dict[str, Any]:
     artifact_files_modified_by_stage = Counter()
     for ev in events:
         if ev.get("type") in {"artifact_activity", "artifact_summary"}:
-            stage = str(ev.get("stage") or "unknown")
+            stage = canonical_stage_for_cost(str(ev.get("stage") or "unknown")) or "unknown"
             artifact_activity_batches_by_stage[stage] += 1
             artifact_files_created_by_stage[stage] += int(ev.get("created_count") or 0)
             artifact_files_modified_by_stage[stage] += int(ev.get("modified_count") or 0)
         if ev.get("type") == "claude_call_started":
-            prompt_chars_by_stage[str(ev.get("stage") or "unknown")] += int(ev.get("prompt_chars") or 0)
+            stage = canonical_stage_for_cost(str(ev.get("stage") or "unknown")) or "unknown"
+            prompt_chars_by_stage[stage] += int(ev.get("prompt_chars") or 0)
         if ev.get("type") == "validation_warning":
-            validation_issues_by_stage[str(ev.get("stage") or "unknown")] += 1
+            stage = canonical_stage_for_cost(str(ev.get("stage") or "unknown")) or "unknown"
+            validation_issues_by_stage[stage] += 1
         if ev.get("type") == "sidecar_validated":
-            validation_issues_by_stage[str(ev.get("stage") or "unknown")] += int(ev.get("issue_count") or 0)
+            stage = canonical_stage_for_cost(str(ev.get("stage") or "unknown")) or "unknown"
+            validation_issues_by_stage[stage] += int(ev.get("issue_count") or 0)
         if ev.get("type") == "stage_degraded":
             backtrack_outcomes[str(ev.get("degradation_reason") or "degraded")] += 1
         if ev.get("type") not in CLAUDE_FINISH_EVENTS:
             continue
-        stage = str(ev.get("stage") or "unknown")
+        stage = canonical_stage_for_cost(str(ev.get("stage") or "unknown")) or "unknown"
         calls_by_stage[stage] += 1
         costs_by_stage[stage] += float(ev.get("cost_usd") or 0.0)
         duration_by_stage[stage] += float(ev.get("duration_s") or 0.0)

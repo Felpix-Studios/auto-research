@@ -34,6 +34,11 @@ def fake_claude_bin(tmp_path: Path) -> Path:
     return shim
 
 
+@pytest.fixture(autouse=True)
+def isolate_cost_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUTO_RESEARCH_COST_HISTORY_PATH", str(tmp_path / "cost-history.jsonl"))
+
+
 def _prime_workspace_post_ingest(ws: Path) -> None:
     # Pretend ingest already ran by writing paper_summaries.md
     (ws / "quality_reports" / "paper_summaries.md").write_text(

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct ThreadDetail: View {
@@ -103,7 +104,7 @@ struct ThreadDetail: View {
     // MARK: - Header
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .center) {
             Text(thread.name).font(.title2).bold()
             Spacer()
             Button {
@@ -118,8 +119,10 @@ struct ThreadDetail: View {
             Text(thread.status.label).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 10)
+        .frame(height: 52, alignment: .center)
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            NSApp.keyWindow?.performZoom(nil)
+        })
     }
 
     // MARK: - Run card
@@ -202,7 +205,7 @@ struct ThreadDetail: View {
 
     private var costValue: String {
         if let forecast = thread.costForecast {
-            return forecast.actualText
+            return forecast.valueText
         }
         return String(format: "$%.2f", thread.costUSD)
     }

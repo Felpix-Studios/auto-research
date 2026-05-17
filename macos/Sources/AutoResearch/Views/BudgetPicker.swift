@@ -2,6 +2,7 @@ import SwiftUI
 
 struct BudgetPicker: View {
     @Binding var selection: BudgetMode
+    var costEstimates: [BudgetMode: String] = [:]
 
     var body: some View {
         VStack(spacing: 8) {
@@ -14,6 +15,7 @@ struct BudgetPicker: View {
 
     private func row(_ mode: BudgetMode) -> some View {
         let isSelected = selection == mode
+        let cost = costEstimates[mode] ?? mode.summary.cost
         return Button(action: { selection = mode }) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -29,7 +31,7 @@ struct BudgetPicker: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Text("\(mode.summary.librarians) · \(mode.summary.qaRounds) · \(mode.summary.wallTime) · \(mode.summary.cost)")
+                    Text("\(mode.summary.librarians) · \(mode.summary.qaRounds) · \(mode.summary.wallTime) · \(cost)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

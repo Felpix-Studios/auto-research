@@ -10,8 +10,16 @@ struct CostForecastDisk: Decodable, Equatable {
     let projectedTotalUSDMid: Double
     let projectedTotalUSDHigh: Double
     let currentStage: String?
+    let activeCallStage: String?
+    let estimatedInflightUSDMid: Double?
+    let displaySpendUSDMid: Double?
+    let confidence: String?
+    let basis: String?
     let modelMix: [String: Double]
     let priceSource: String?
+    let priceSourceURL: String?
+    let priceCheckedAt: String?
+    let pricingStale: Bool?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -23,8 +31,16 @@ struct CostForecastDisk: Decodable, Equatable {
         case projectedTotalUSDMid = "projected_total_usd_mid"
         case projectedTotalUSDHigh = "projected_total_usd_high"
         case currentStage = "current_stage"
+        case activeCallStage = "active_call_stage"
+        case estimatedInflightUSDMid = "estimated_inflight_usd_mid"
+        case displaySpendUSDMid = "display_spend_usd_mid"
+        case confidence
+        case basis
         case modelMix = "model_mix"
         case priceSource = "price_source"
+        case priceSourceURL = "price_source_url"
+        case priceCheckedAt = "price_checked_at"
+        case pricingStale = "pricing_stale"
     }
 
     static func load(from workspaceURL: URL) -> CostForecastDisk? {
@@ -34,7 +50,7 @@ struct CostForecastDisk: Decodable, Equatable {
     }
 
     var valueText: String {
-        "\(Self.money(actualCostUSD)) / ~\(Self.money(projectedTotalUSDMid))"
+        "\(Self.money(actualCostUSD)) spent · ~\(Self.money(projectedTotalUSDMid)) total"
     }
 
     var actualText: String {
@@ -48,7 +64,27 @@ struct CostForecastDisk: Decodable, Equatable {
     var tooltipText: String {
         let range = "\(Self.money(projectedTotalUSDLow)) - \(Self.money(projectedTotalUSDHigh))"
         let mix = modelMixCaption.isEmpty ? "Model mix unavailable" : modelMixCaption
-        return "Forecast total range: \(range). \(mix). \(priceSource ?? "Pricing overrideable.")"
+        var parts = ["Forecast total range: \(range)."]
+        if let estimatedInflightUSDMid, estimatedInflightUSDMid > 0 {
+            let stage = activeCallStage.map { " in \($0)" } ?? ""
+            parts.append("In-flight estimate\(stage): \(Self.money(estimatedInflightUSDMid)).")
+        }
+        if let confidence {
+            parts.append("Confidence: \(confidence).")
+        }
+        if let basis, !basis.isEmpty {
+            parts.append("Basis: \(basis).")
+        }
+        parts.append(mix + ".")
+        if let priceCheckedAt {
+            let stale = pricingStale == true ? " stale" : ""
+            parts.append("Pricing checked \(priceCheckedAt)\(stale).")
+        }
+        parts.append(priceSource ?? "Pricing overrideable.")
+        if let priceSourceURL, !priceSourceURL.isEmpty {
+            parts.append(priceSourceURL)
+        }
+        return parts.joined(separator: " ")
     }
 
     var modelMixCaption: String {
