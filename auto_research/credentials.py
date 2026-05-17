@@ -37,6 +37,22 @@ IPUMS_CREDENTIAL = CredentialSpec(
     docs_url="https://developer.ipums.org/docs/v2/workflows/create_extracts/microdata/",
 )
 
+ANTHROPIC_CREDENTIAL = CredentialSpec(
+    provider="anthropic",
+    env_var="ANTHROPIC_API_KEY",
+    display_name="Anthropic API Key",
+    purpose="Run AutoResearch through the Anthropic API provider mode",
+    docs_url="https://docs.anthropic.com/en/api/admin-api/apikeys/get-api-key",
+)
+
+OPENAI_CREDENTIAL = CredentialSpec(
+    provider="openai",
+    env_var="OPENAI_API_KEY",
+    display_name="OpenAI API Key",
+    purpose="Run AutoResearch through the OpenAI API provider mode",
+    docs_url="https://platform.openai.com/api-keys",
+)
+
 
 def get_env_credential(spec: CredentialSpec) -> str | None:
     value = os.environ.get(spec.env_var, "").strip()

@@ -4,6 +4,8 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @State private var ipumsAPIKey: String = ""
+    @State private var anthropicAPIKey: String = ""
+    @State private var openAIAPIKey: String = ""
     @State private var credentialMessage: String? = nil
     @State private var credentialRevision: Int = 0
 
@@ -12,9 +14,10 @@ struct SettingsView: View {
             generalTab
             pathsTab
             defaultsTab
+            providersTab
             dataAccessTab
         }
-        .frame(width: 560, height: 540)
+        .frame(width: 640, height: 620)
         .padding(20)
     }
 
@@ -37,9 +40,19 @@ struct SettingsView: View {
                     helper: "Used to launch each plugin invocation."
                 )
                 pathRow(
+                    label: "codex binary",
+                    text: $settings.codexPath,
+                    helper: "Used for Codex CLI provider mode."
+                )
+                pathRow(
                     label: "Python binary",
                     text: $settings.pythonPath,
                     helper: "Must have auto_research installed (pip install -e ...)."
+                )
+                pathRow(
+                    label: "Codex plugin source",
+                    text: $settings.codexPluginSourcePath,
+                    helper: "Path to social-science-research-codex."
                 )
             }
             Section("Library") {
@@ -76,7 +89,7 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Model overrides") {
+            Section("Claude model overrides") {
                 TextField("Ingest model", text: $settings.ingestModel)
                 TextField("Reasoning model", text: $settings.reasoningModel)
                 TextField("Plugin model", text: $settings.pluginModel)
@@ -86,6 +99,48 @@ struct SettingsView: View {
             }
         }
         .tabItem { Label("Defaults", systemImage: "slider.horizontal.3") }
+    }
+
+    private var providersTab: some View {
+        Form {
+            Section("Provider Credentials") {
+                credentialRow(
+                    title: "Anthropic",
+                    provider: "anthropic",
+                    envVar: "ANTHROPIC_API_KEY",
+                    secret: $anthropicAPIKey
+                )
+                credentialRow(
+                    title: "OpenAI",
+                    provider: "openai",
+                    envVar: "OPENAI_API_KEY",
+                    secret: $openAIAPIKey
+                )
+            }
+
+            Section("Codex") {
+                TextField("Codex model override", text: $settings.codexModel)
+                Text("Leave blank to use Codex CLI configuration.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Anthropic API models") {
+                TextField("Ingest model", text: $settings.anthropicIngestModel)
+                TextField("Reasoning model", text: $settings.anthropicReasoningModel)
+                TextField("Plugin model", text: $settings.anthropicPluginModel)
+            }
+
+            Section("OpenAI API models") {
+                TextField("Ingest model", text: $settings.openAIIngestModel)
+                TextField("Reasoning model", text: $settings.openAIReasoningModel)
+                TextField("Plugin model", text: $settings.openAIPluginModel)
+                Text("Leave blank to use gpt-5.5 with effort based on selected budget.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .tabItem { Label("Providers", systemImage: "network") }
     }
 
     private var dataAccessTab: some View {
@@ -142,6 +197,39 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder
+    private func credentialRow(
+        title: String,
+        provider: String,
+        envVar: String,
+        secret: Binding<String>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title).bold()
+                Spacer()
+                Text(CredentialStore.shared.has(provider) ? "Configured" : "Missing")
+                    .foregroundStyle(CredentialStore.shared.has(provider) ? .green : .secondary)
+            }
+            SecureField("\(title) API Key", text: secret)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Button(CredentialStore.shared.has(provider) ? "Replace" : "Set") {
+                    saveCredential(provider: provider, secret: secret.wrappedValue)
+                }
+                .disabled(secret.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Delete") {
+                    deleteCredential(provider: provider)
+                }
+                .disabled(!CredentialStore.shared.has(provider))
+                Spacer()
+            }
+            Text("Stored in macOS Keychain and passed to engine runs as \(envVar).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private func browseFor(_ binding: Binding<String>) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
@@ -171,7 +259,9 @@ struct SettingsView: View {
     private func saveCredential(provider: String, secret: String) {
         do {
             try CredentialStore.shared.set(secret.trimmingCharacters(in: .whitespacesAndNewlines), for: provider)
-            ipumsAPIKey = ""
+            if provider == "ipums" { ipumsAPIKey = "" }
+            if provider == "anthropic" { anthropicAPIKey = "" }
+            if provider == "openai" { openAIAPIKey = "" }
             credentialRevision += 1
             credentialMessage = "Credential saved."
         } catch {

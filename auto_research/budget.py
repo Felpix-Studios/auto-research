@@ -69,7 +69,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         analysis_model=SONNET_46,
         writing_model=SONNET_46,
         rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
-        description="Low — 3 lit-review librarian agents, 1 review-revise loop, Sonnet 4.6 for every Claude call.",
+        description="Low - 3 lit-review librarian agents, 1 review-revise loop, lean reasoning profile for all workflow calls.",
     ),
     "caffeinated-post-doc": BudgetConfig(
         key="caffeinated-post-doc",
@@ -99,7 +99,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         analysis_model=OPUS_47,
         writing_model=OPUS_47,
         rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
-        description="Medium — 4 lit-review librarian agents, 2 review-revise loops, Opus 4.7 for data analysis and drafting, Sonnet 4.6 elsewhere.",
+        description="Medium - 4 lit-review librarian agents, 2 review-revise loops, deeper reasoning for data analysis and drafting; standard profile elsewhere.",
     ),
     "tenure-track-professor": BudgetConfig(
         key="tenure-track-professor",
@@ -129,7 +129,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         analysis_model=OPUS_47,
         writing_model=OPUS_47,
         rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
-        description="High — 5 lit-review librarian agents, 3 review-revise loops, Opus 4.7 for every Claude call.",
+        description="High - 5 lit-review librarian agents, 3 review-revise loops, deeper reasoning profile for all workflow calls.",
     ),
 }
 

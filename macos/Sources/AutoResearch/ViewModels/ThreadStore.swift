@@ -51,6 +51,7 @@ final class ThreadStore: ObservableObject {
         field: ResearchField,
         fieldLabel: String?,
         budget: BudgetMode,
+        providerMode: ProviderMode,
         researchIdea: String,
         pdfURLs: [URL]
     ) throws -> ResearchThread {
@@ -135,6 +136,8 @@ final class ThreadStore: ObservableObject {
             "--project-name", name,
             "--institution", settings.defaultInstitution,
             "--mode", budget.rawValue,
+            "--provider-mode", providerMode.rawValue,
+            "--codex-plugin-source-path", settings.codexPluginSourceURL.path,
         ]
         if field == .other {
             arguments.append(contentsOf: ["--field-label", trimmedFieldLabel])

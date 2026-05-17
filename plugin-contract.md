@@ -4,7 +4,18 @@ Distilled reference for the plugin auto-research orchestrates. The plugin lives 
 
 ---
 
-## How auto-research invokes the plugin
+## How auto-research invokes the plugin and skill ports
+
+AutoResearch now has four provider modes. The original Claude Code mode remains
+the default and continues to use Claude slash commands. Codex CLI mode uses the
+Social Science Research Codex plugin. Direct API modes load the Codex plugin's
+skill/rule/agent Markdown and execute the same file-based workflow through
+provider-neutral workspace tools.
+
+See `provider-contract.md` for runner result fields, events, credentials, and
+tool sandbox policy.
+
+## Claude Code invocation
 
 ```bash
 claude -p "<prompt>" \

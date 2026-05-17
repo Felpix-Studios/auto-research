@@ -17,6 +17,8 @@ from auto_research.budget import BUDGETS
 from auto_research.control import queue_input, request_cancel, request_pause
 from auto_research.costing import budget_estimates, budget_estimates_for_all
 from auto_research.orchestrator import run as orchestrator_run
+from auto_research.runners.base import ProviderMode
+from auto_research.runners.factory import provider_availability
 from auto_research.state import RunState
 from auto_research.workspace import create_workspace, write_state_initial
 
@@ -31,8 +33,14 @@ def cmd_init(args: argparse.Namespace) -> int:
         institution=args.institution,
         field_label=args.field_label,
         research_idea=args.research_idea,
+        codex_plugin_source_path=args.codex_plugin_source_path,
     )
-    write_state_initial(workspace, args.mode, research_idea=args.research_idea)
+    write_state_initial(
+        workspace,
+        args.mode,
+        research_idea=args.research_idea,
+        provider_mode=args.provider_mode,
+    )
     print(f"initialized workspace at {workspace}", file=sys.stderr)
     return 0
 
@@ -41,7 +49,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     return orchestrator_run(
         Path(args.workspace).resolve(),
         args.mode,
+        provider_mode=args.provider_mode,
         claude_bin=args.claude_bin,
+        codex_bin=args.codex_bin,
         restart=args.restart,
         resume=args.resume,
         ingest_model=args.ingest_model,
@@ -49,6 +59,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         plugin_model=args.plugin_model,
         analysis_model=args.analysis_model,
         writing_model=args.writing_model,
+        codex_model=args.codex_model,
+        codex_plugin_source_path=args.codex_plugin_source_path,
+        python_path=sys.executable,
         allow_generated_data_collection=args.allow_generated_data_collection,
     )
 
@@ -108,6 +121,21 @@ def cmd_cost_estimates(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_providers(args: argparse.Namespace) -> int:
+    payload = provider_availability(
+        claude_bin=args.claude_bin,
+        codex_bin=args.codex_bin,
+        codex_plugin_source_path=args.codex_plugin_source_path,
+    )
+    if args.format == "json":
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        for row in payload["providers"]:
+            status = "enabled" if row["enabled"] else f"disabled: {row['reason']}"
+            print(f"{row['mode']}: {status}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="auto-research-engine")
     parser.add_argument("--version", action="version", version=f"auto-research {__version__}")
@@ -122,12 +150,24 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--research-idea", default="")
     p_init.add_argument("--institution", default="")
     p_init.add_argument("--mode", choices=sorted(BUDGETS), default="caffeinated-post-doc")
+    p_init.add_argument(
+        "--provider-mode",
+        choices=[mode.value for mode in ProviderMode],
+        default=ProviderMode.CLAUDE_CODE_CLI.value,
+    )
+    p_init.add_argument("--codex-plugin-source-path", default=None)
     p_init.set_defaults(func=cmd_init)
 
     p_run = sub.add_parser("run", help="drive a configured workspace")
     p_run.add_argument("--workspace", required=True)
     p_run.add_argument("--mode", choices=sorted(BUDGETS), required=True)
+    p_run.add_argument(
+        "--provider-mode",
+        choices=[mode.value for mode in ProviderMode],
+        default=None,
+    )
     p_run.add_argument("--claude-bin", default="claude")
+    p_run.add_argument("--codex-bin", default="codex")
     p_run.add_argument("--restart", action="store_true")
     p_run.add_argument("--resume", action="store_true")
     p_run.add_argument("--ingest-model", default=None)
@@ -135,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--plugin-model", default=None)
     p_run.add_argument("--analysis-model", default=None)
     p_run.add_argument("--writing-model", default=None)
+    p_run.add_argument("--codex-model", default=None)
+    p_run.add_argument("--codex-plugin-source-path", default=None)
     p_run.add_argument("--allow-generated-data-collection", action="store_true")
     p_run.set_defaults(func=cmd_run)
 
@@ -161,6 +203,13 @@ def main(argv: list[str] | None = None) -> int:
     p_cost.add_argument("--research-track", choices=["empirical", "theoretical"], default="empirical")
     p_cost.add_argument("--format", choices=["json", "text"], default="json")
     p_cost.set_defaults(func=cmd_cost_estimates)
+
+    p_providers = sub.add_parser("providers", help="print provider availability")
+    p_providers.add_argument("--format", choices=["json", "text"], default="json")
+    p_providers.add_argument("--claude-bin", default="claude")
+    p_providers.add_argument("--codex-bin", default="codex")
+    p_providers.add_argument("--codex-plugin-source-path", default=None)
+    p_providers.set_defaults(func=cmd_providers)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

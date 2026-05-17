@@ -8,8 +8,10 @@ and is referenced by the canonical `CLAUDE.md`.
 
 ## 0. Product overview
 
-A native macOS app that automates social-science research paper generation by
-driving the `social-science-research` plugin through the `claude` CLI.
+A native macOS app that automates social-science research paper generation using
+one of several model providers. The default remains the existing Claude Code CLI
+path driving the `social-science-research` plugin, with additional support for
+Codex CLI, the Anthropic API, and the OpenAI API.
 
 The user creates "threads" — each thread is one research project. They name it,
 provide PDFs, a research idea, or both, pick a budget mode, and hit Start. The
@@ -28,7 +30,7 @@ opens its workspace folder in the macOS Finder.
 
 **Non-goals (explicitly out of scope for v0):**
 - Dataset-only mode (cut)
-- Anthropic API direct access (uses claude CLI only)
+- Provider-specific cloud billing controls beyond model selection and credential storage
 - Cross-platform support (macOS 14+ only)
 - Hand-tuned high-quality papers (success = end-to-end run completes cleanly)
 
@@ -50,7 +52,7 @@ opens its workspace folder in the macOS Finder.
 │  Python engine  (auto_research.*)                        │
 │  ├─ orchestrator.py  (state machine: stage → stage)     │
 │  ├─ stages/*.py      (one module per workflow stage)    │
-│  ├─ claude_runner.py (wraps `claude -p` subprocess)     │
+│  ├─ runners/       (Claude Code, Codex CLI, API runners)│
 │  ├─ state.py         (RunState, persisted to state.json)│
 │  ├─ budget.py        (3 preset modes)                   │
 │  ├─ events.py        (EventEmitter → stdout + jsonl)    │
@@ -58,17 +60,27 @@ opens its workspace folder in the macOS Finder.
 │  ├─ ingest/papers.py (PDF → structured summary)         │
 │  └─ reporters/       (final_report.md + CAVEATS.md)     │
 └─────────────────────────┬────────────────────────────────┘
-                          │ subprocess: per-stage
-                          │   claude --print
-                          │          --output-format stream-json
-                          │          --permission-mode acceptEdits
-                          │          --add-dir <workspace>
-                          │          "<prompt or /slash-command>"
+                          │ per-stage provider call
+                          │   claude --print ...                  (default)
+                          │   codex exec --json ...
+                          │   Anthropic Messages API + tools
+                          │   OpenAI Responses API + tools
 ┌─────────────────────────▼────────────────────────────────┐
-│  claude CLI + social-science-research plugin             │
-│  (installed and authenticated on the user's machine)     │
+│  selected model provider + Social Science Research skills│
 └──────────────────────────────────────────────────────────┘
 ```
+
+### Provider modes
+
+| Key | Label | Requirements |
+|---|---|---|
+| `claude_code_cli` | Claude Code CLI | Executable `claude`; Claude plugin enabled. |
+| `codex_cli` | Codex CLI | Executable `codex`; Social Science Research Codex plugin source configured. |
+| `anthropic_api` | Anthropic API | `ANTHROPIC_API_KEY` in macOS Keychain or process environment. |
+| `openai_api` | OpenAI API | `OPENAI_API_KEY` in macOS Keychain or process environment. |
+
+The provider is persisted per workspace in `state.json` as `provider_mode`.
+Existing workspaces without this field load as `claude_code_cli`.
 
 ### Process model
 - One `AutoResearch.app` process (Swift).

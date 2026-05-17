@@ -18,9 +18,9 @@ enum BudgetMode: String, CaseIterable, Identifiable, Codable {
     /// One-line tagline shown under the title in pickers.
     var tagline: String {
         switch self {
-        case .fastAndDirty: return "Top-journal lit review, shortest review loop"
-        case .caffeinatedPostDoc: return "Working-paper lit review, Opus analysis/draft"
-        case .tenureTrackProfessor: return "Full lit review, Opus run"
+        case .fastAndDirty: return "Focused lit review, shortest review loop"
+        case .caffeinatedPostDoc: return "Working-paper run with deeper analysis and drafting"
+        case .tenureTrackProfessor: return "Full research run with deeper reasoning throughout"
         }
     }
 
@@ -34,7 +34,7 @@ enum BudgetMode: String, CaseIterable, Identifiable, Codable {
                 librarians: "3 lit-review librarians",
                 litReviewPlan: "Top journals, then backward/forward citation chains from ~3 anchor papers",
                 qaRounds: "1 review-revise round",
-                rigor: "Sonnet 4.6 for all calls",
+                rigor: "Lean reasoning profile for all workflow calls",
                 wallTime: "~5–10 min",
                 cost: "~$12–$30"
             )
@@ -43,7 +43,7 @@ enum BudgetMode: String, CaseIterable, Identifiable, Codable {
                 librarians: "4 lit-review librarians",
                 litReviewPlan: "Top journals + NBER/SSRN/IZA, then backward/forward citation chains from ~5 anchor papers",
                 qaRounds: "2 review-revise rounds",
-                rigor: "Opus 4.7 for data analysis and drafting; Sonnet elsewhere",
+                rigor: "Deeper reasoning for data analysis and drafting; standard profile elsewhere",
                 wallTime: "~15–30 min",
                 cost: "~$18–$50"
             )
@@ -52,7 +52,7 @@ enum BudgetMode: String, CaseIterable, Identifiable, Codable {
                 librarians: "5 lit-review librarians",
                 litReviewPlan: "Top journals + NBER/SSRN/IZA + secondary/adjacent journals, then citation chains from ~7 anchor papers",
                 qaRounds: "3 review-revise rounds",
-                rigor: "Opus 4.7 for all calls",
+                rigor: "Deeper reasoning profile for all workflow calls",
                 wallTime: "~45–90 min",
                 cost: "~$30–$85+"
             )

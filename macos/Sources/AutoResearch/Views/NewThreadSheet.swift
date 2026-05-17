@@ -10,6 +10,7 @@ struct NewThreadSheet: View {
     @State private var field: ResearchField = .econ
     @State private var otherFieldText: String = ""
     @State private var budget: BudgetMode = .caffeinatedPostDoc
+    @State private var providerMode: ProviderMode = .claudeCodeCLI
     @State private var researchIdea: String = ""
     @State private var pdfURLs: [URL] = []
     @State private var errorMessage: String? = nil
@@ -39,6 +40,16 @@ struct NewThreadSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Effort").bold()
                 BudgetPicker(selection: $budget, costEstimates: settings.budgetCostEstimates)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Provider").bold()
+                providerPicker
+                if let reason = providerMode.availability(settings: settings).reason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -77,11 +88,60 @@ struct NewThreadSheet: View {
                     .disabled(!canCreate)
             }
         }
-        .frame(minWidth: 680, minHeight: 680)
+        .frame(minWidth: 720, minHeight: 760)
         .padding(20)
         .onAppear {
             field = settings.defaultField
             budget = settings.defaultBudgetMode
+            if ProviderMode.claudeCodeCLI.availability(settings: settings).enabled {
+                providerMode = .claudeCodeCLI
+            } else if let firstEnabled = ProviderMode.allCases.first(where: { $0.availability(settings: settings).enabled }) {
+                providerMode = firstEnabled
+            } else {
+                providerMode = .claudeCodeCLI
+            }
+        }
+    }
+
+    private var providerPicker: some View {
+        HStack(spacing: 8) {
+            ForEach(ProviderMode.allCases) { mode in
+                let availability = mode.availability(settings: settings)
+                Button {
+                    if availability.enabled {
+                        providerMode = mode
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(mode.displayName)
+                            .font(.callout.weight(.medium))
+                        if let reason = availability.reason {
+                            Text(reason)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(width: 145, alignment: .leading)
+                    .frame(minHeight: 54)
+                }
+                .buttonStyle(.plain)
+                .opacity(availability.enabled ? 1 : 0.45)
+                .disabled(!availability.enabled)
+                .background(
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(providerMode == mode ? Color.accentColor.opacity(0.12) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(
+                            providerMode == mode ? Color.accentColor : Color.secondary.opacity(0.35),
+                            lineWidth: providerMode == mode ? 1.5 : 1
+                        )
+                )
+            }
         }
     }
 
@@ -108,6 +168,7 @@ struct NewThreadSheet: View {
                     field: field,
                     fieldLabel: field == .other ? trimmedOtherField : nil,
                     budget: budget,
+                    providerMode: providerMode,
                     researchIdea: trimmedResearchIdea,
                     pdfURLs: pdfURLs
                 )
@@ -143,6 +204,7 @@ struct NewThreadSheet: View {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && fieldIsValid
             && hasKickstart
+            && providerMode.availability(settings: settings).enabled
             && !isCreating
     }
 }

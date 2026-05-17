@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from typing import Any
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_ROOT.parent
 TEMPLATES_DIR = REPO_ROOT / "templates"
+DEFAULT_CODEX_PLUGIN_SOURCE = Path("/Users/kevin/Developer/2026/social-science-research-codex")
 
 # Per-workspace settings that enable the social-science-research plugin scoped to that folder.
 PLUGIN_SETTINGS = {
@@ -39,6 +41,7 @@ def create_workspace(
     institution: str = "",
     field_label: str = "",
     research_idea: str = "",
+    codex_plugin_source_path: str | Path | None = None,
 ) -> None:
     """Create a workspace directory ready to be driven by the plugin.
 
@@ -108,6 +111,7 @@ def create_workspace(
 
     # Plugin enablement scoped to this workspace
     ensure_plugin_settings(path)
+    ensure_codex_plugin_settings(path, codex_plugin_source_path)
 
 
 def ensure_plugin_settings(path: Path) -> None:
@@ -145,7 +149,68 @@ def ensure_plugin_settings(path: Path) -> None:
     settings_path.write_text(json.dumps(data, indent=2))
 
 
-def write_state_initial(path: Path, budget_mode: str, research_idea: str | None = None) -> None:
+def ensure_codex_plugin_settings(
+    path: Path,
+    codex_plugin_source_path: str | Path | None = None,
+) -> None:
+    """Create repo-scoped Codex plugin wiring for the Social Science Research plugin."""
+    path = Path(path)
+    source = Path(codex_plugin_source_path or DEFAULT_CODEX_PLUGIN_SOURCE).expanduser()
+    plugin_link = path / "plugins" / "social-science-research"
+    plugin_link.parent.mkdir(parents=True, exist_ok=True)
+    if not plugin_link.exists():
+        try:
+            plugin_link.symlink_to(source, target_is_directory=True)
+        except OSError:
+            # Filesystems that disallow symlinks can still use the marketplace path
+            # if the user has placed the plugin directory manually.
+            pass
+
+    marketplace_path = path / ".agents" / "plugins" / "marketplace.json"
+    marketplace_path.parent.mkdir(parents=True, exist_ok=True)
+    marketplace = _read_json_object(marketplace_path) or {
+        "name": "felpix-research-repo",
+        "interface": {"displayName": "Felpix Research (Project)"},
+        "plugins": [],
+    }
+    marketplace.setdefault("name", "felpix-research-repo")
+    interface = marketplace.get("interface")
+    if not isinstance(interface, dict):
+        interface = {}
+    interface.setdefault("displayName", "Felpix Research (Project)")
+    marketplace["interface"] = interface
+    plugins = marketplace.get("plugins")
+    if not isinstance(plugins, list):
+        plugins = []
+    entry = {
+        "name": "social-science-research",
+        "source": {"source": "local", "path": "./plugins/social-science-research"},
+        "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+        "category": "Productivity",
+    }
+    plugins = [p for p in plugins if not (isinstance(p, dict) and p.get("name") == entry["name"])]
+    plugins.append(entry)
+    marketplace["plugins"] = plugins
+    marketplace_path.write_text(json.dumps(marketplace, indent=2, sort_keys=True) + "\n")
+
+    hooks_src = source / ".codex" / "hooks.json"
+    hooks_dst = path / ".codex" / "hooks.json"
+    hooks_dst.parent.mkdir(parents=True, exist_ok=True)
+    if hooks_src.exists():
+        src = _read_json_object(hooks_src)
+        dst = _read_json_object(hooks_dst) or {}
+        merged = _merge_hooks(dst, src or {})
+        hooks_dst.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n")
+    elif not hooks_dst.exists():
+        hooks_dst.write_text(json.dumps({"hooks": {}}, indent=2, sort_keys=True) + "\n")
+
+
+def write_state_initial(
+    path: Path,
+    budget_mode: str,
+    research_idea: str | None = None,
+    provider_mode: str = "claude_code_cli",
+) -> None:
     """Convenience for the engine init step — defer to RunState if available."""
     from auto_research.state import RunState  # local import to avoid cycle
 
@@ -153,6 +218,7 @@ def write_state_initial(path: Path, budget_mode: str, research_idea: str | None 
         workspace_path=str(path),
         budget_mode=budget_mode,
         research_idea=(research_idea or "").strip() or None,
+        provider_mode=provider_mode,
     )
     state.save(path / "state.json")
 
@@ -196,3 +262,38 @@ def _append_once(path: Path, heading: str, body: str, prefix: str = "") -> None:
         return
     sep = "\n\n" if existing.strip() else ""
     path.write_text(existing.rstrip() + sep + heading + "\n\n" + body.strip() + "\n")
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _merge_hooks(dst: dict[str, Any], src: dict[str, Any]) -> dict[str, Any]:
+    out = dict(dst)
+    src_hooks = src.get("hooks")
+    if not isinstance(src_hooks, dict):
+        return out
+    dst_hooks = out.get("hooks")
+    if not isinstance(dst_hooks, dict):
+        dst_hooks = {}
+    for hook_name, src_entries in src_hooks.items():
+        if not isinstance(src_entries, list):
+            continue
+        current = dst_hooks.get(hook_name)
+        if not isinstance(current, list):
+            current = []
+        current_text = {json.dumps(item, sort_keys=True) for item in current if isinstance(item, dict)}
+        for entry in src_entries:
+            if not isinstance(entry, dict):
+                continue
+            key = json.dumps(entry, sort_keys=True)
+            if key not in current_text:
+                current.append(entry)
+                current_text.add(key)
+        dst_hooks[hook_name] = current
+    out["hooks"] = dst_hooks
+    return out

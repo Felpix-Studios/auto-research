@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 final class AppSettings: ObservableObject {
     @Published var claudePath: String { didSet { defaults.set(claudePath, forKey: Keys.claudePath) } }
+    @Published var codexPath: String { didSet { defaults.set(codexPath, forKey: Keys.codexPath) } }
     @Published var pythonPath: String {
         didSet {
             defaults.set(pythonPath, forKey: Keys.pythonPath)
@@ -20,12 +21,21 @@ final class AppSettings: ObservableObject {
     @Published var ingestModel: String { didSet { defaults.set(ingestModel, forKey: Keys.ingestModel) } }
     @Published var reasoningModel: String { didSet { defaults.set(reasoningModel, forKey: Keys.reasoningModel) } }
     @Published var pluginModel: String { didSet { defaults.set(pluginModel, forKey: Keys.pluginModel) } }
+    @Published var codexPluginSourcePath: String { didSet { defaults.set(codexPluginSourcePath, forKey: Keys.codexPluginSourcePath) } }
+    @Published var codexModel: String { didSet { defaults.set(codexModel, forKey: Keys.codexModel) } }
+    @Published var anthropicIngestModel: String { didSet { defaults.set(anthropicIngestModel, forKey: Keys.anthropicIngestModel) } }
+    @Published var anthropicReasoningModel: String { didSet { defaults.set(anthropicReasoningModel, forKey: Keys.anthropicReasoningModel) } }
+    @Published var anthropicPluginModel: String { didSet { defaults.set(anthropicPluginModel, forKey: Keys.anthropicPluginModel) } }
+    @Published var openAIIngestModel: String { didSet { defaults.set(openAIIngestModel, forKey: Keys.openAIIngestModel) } }
+    @Published var openAIReasoningModel: String { didSet { defaults.set(openAIReasoningModel, forKey: Keys.openAIReasoningModel) } }
+    @Published var openAIPluginModel: String { didSet { defaults.set(openAIPluginModel, forKey: Keys.openAIPluginModel) } }
     @Published var budgetCostEstimates: [BudgetMode: String] = [:]
 
     private let defaults: UserDefaults
 
     private enum Keys {
         static let claudePath = "auto_research.claudePath"
+        static let codexPath = "auto_research.codexPath"
         static let pythonPath = "auto_research.pythonPath"
         static let libraryDirectory = "auto_research.libraryDirectory"
         static let defaultBudget = "auto_research.defaultBudget"
@@ -35,11 +45,20 @@ final class AppSettings: ObservableObject {
         static let ingestModel = "auto_research.ingestModel"
         static let reasoningModel = "auto_research.reasoningModel"
         static let pluginModel = "auto_research.pluginModel"
+        static let codexPluginSourcePath = "auto_research.codexPluginSourcePath"
+        static let codexModel = "auto_research.codexModel"
+        static let anthropicIngestModel = "auto_research.anthropicIngestModel"
+        static let anthropicReasoningModel = "auto_research.anthropicReasoningModel"
+        static let anthropicPluginModel = "auto_research.anthropicPluginModel"
+        static let openAIIngestModel = "auto_research.openAIIngestModel"
+        static let openAIReasoningModel = "auto_research.openAIReasoningModel"
+        static let openAIPluginModel = "auto_research.openAIPluginModel"
     }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.claudePath = defaults.string(forKey: Keys.claudePath) ?? Self.discoverBinary("claude")
+        self.codexPath = defaults.string(forKey: Keys.codexPath) ?? Self.discoverBinary("codex")
         if let saved = defaults.string(forKey: Keys.pythonPath), Self.pythonCanImportAutoResearch(pythonPath: saved) {
             self.pythonPath = saved
         } else {
@@ -60,16 +79,35 @@ final class AppSettings: ObservableObject {
         } else {
             self.defaultField = .econ
         }
-        self.defaultAuthor = defaults.string(forKey: Keys.defaultAuthor) ?? NSFullUserName()
-        self.defaultInstitution = defaults.string(forKey: Keys.defaultInstitution) ?? ""
+        self.defaultAuthor = defaults.string(forKey: Keys.defaultAuthor) ?? "auto-research agent"
+        self.defaultInstitution = defaults.string(forKey: Keys.defaultInstitution) ?? "auto-research"
         self.ingestModel = defaults.string(forKey: Keys.ingestModel) ?? ""
         self.reasoningModel = defaults.string(forKey: Keys.reasoningModel) ?? ""
         self.pluginModel = defaults.string(forKey: Keys.pluginModel) ?? ""
+        self.codexPluginSourcePath = defaults.string(forKey: Keys.codexPluginSourcePath)
+            ?? "\(NSHomeDirectory())/Developer/2026/social-science-research-codex"
+        self.codexModel = defaults.string(forKey: Keys.codexModel) ?? ""
+        self.anthropicIngestModel = defaults.string(forKey: Keys.anthropicIngestModel) ?? ""
+        self.anthropicReasoningModel = defaults.string(forKey: Keys.anthropicReasoningModel) ?? ""
+        self.anthropicPluginModel = defaults.string(forKey: Keys.anthropicPluginModel) ?? ""
+        self.openAIIngestModel = defaults.string(forKey: Keys.openAIIngestModel) ?? ""
+        self.openAIReasoningModel = defaults.string(forKey: Keys.openAIReasoningModel) ?? ""
+        self.openAIPluginModel = defaults.string(forKey: Keys.openAIPluginModel) ?? ""
         self.budgetCostEstimates = Self.loadBudgetCostEstimates(pythonPath: self.pythonPath)
     }
 
     var libraryDirectoryURL: URL {
         URL(fileURLWithPath: (libraryDirectoryPath as NSString).expandingTildeInPath, isDirectory: true)
+    }
+
+    var codexPluginSourceURL: URL {
+        URL(fileURLWithPath: (codexPluginSourcePath as NSString).expandingTildeInPath, isDirectory: true)
+    }
+
+    var codexPluginSourceExists: Bool {
+        FileManager.default.fileExists(
+            atPath: codexPluginSourceURL.appendingPathComponent(".codex-plugin/plugin.json").path
+        )
     }
 
     func ensureLibraryDirectoryExists() throws {

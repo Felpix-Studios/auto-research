@@ -15,6 +15,7 @@ let _modelTests: Void = {
         eventDisplayClassification()
         eventLocalTimeFormatting()
         researchFieldCases()
+        try appSettingsFirstLaunchDefaults()
         budgetModeSummaries()
         stageCatalogResolution()
         stageCatalogOrderMatchesEngine()
@@ -23,6 +24,7 @@ let _modelTests: Void = {
         stageTimelineSubRoundDetection()
         engineEventNewAccessorsRoundTrip()
         engineEventOneLineSummaryForMidCallEvents()
+        try providerModeDecodingAndEventLabels()
         threadStatusFailedIsResumeable()
     } catch {
         fatalError("AutoResearch model tests failed: \(error)")
@@ -346,20 +348,38 @@ private func researchFieldCases() {
     check(ResearchField.creationCases == [.econ, .polisci, .sociology, .other], "creation fields include other")
 }
 
+private func appSettingsFirstLaunchDefaults() throws {
+    let suiteName = "AutoResearchTests.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suiteName) else {
+        throw NSError(domain: "AutoResearchTests", code: 1)
+    }
+    defaults.removePersistentDomain(forName: suiteName)
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    MainActor.assumeIsolated {
+        let settings = AppSettings(defaults: defaults)
+        check(settings.defaultAuthor == "auto-research agent", "first-launch author default")
+        check(settings.defaultInstitution == "auto-research", "first-launch institution default")
+    }
+}
+
 private func budgetModeSummaries() {
     let low = BudgetMode.fastAndDirty.summary
-    check(BudgetMode.fastAndDirty.tagline == "Top-journal lit review, shortest review loop", "low effort tagline")
+    check(BudgetMode.fastAndDirty.tagline == "Focused lit review, shortest review loop", "low effort tagline")
     check(low.librarians == "3 lit-review librarians", "low effort librarian count")
     check(
         low.litReviewPlan == "Top journals, then backward/forward citation chains from ~3 anchor papers",
         "low effort lit-review plan"
     )
     check(low.qaRounds == "1 review-revise round", "low effort review round count")
-    check(low.rigor == "Sonnet 4.6 for all calls", "low effort model summary")
+    check(low.rigor == "Lean reasoning profile for all workflow calls", "low effort model summary")
     check(low.cost == "~$12–$30", "low effort cost estimate")
 
     let medium = BudgetMode.caffeinatedPostDoc.summary
-    check(BudgetMode.caffeinatedPostDoc.tagline == "Working-paper lit review, Opus analysis/draft", "medium effort tagline")
+    check(
+        BudgetMode.caffeinatedPostDoc.tagline == "Working-paper run with deeper analysis and drafting",
+        "medium effort tagline"
+    )
     check(medium.librarians == "4 lit-review librarians", "medium effort librarian count")
     check(
         medium.litReviewPlan == "Top journals + NBER/SSRN/IZA, then backward/forward citation chains from ~5 anchor papers",
@@ -367,21 +387,32 @@ private func budgetModeSummaries() {
     )
     check(medium.qaRounds == "2 review-revise rounds", "medium effort review round count")
     check(
-        medium.rigor == "Opus 4.7 for data analysis and drafting; Sonnet elsewhere",
+        medium.rigor == "Deeper reasoning for data analysis and drafting; standard profile elsewhere",
         "medium effort model summary"
     )
     check(medium.cost == "~$18–$50", "medium effort cost estimate")
 
     let high = BudgetMode.tenureTrackProfessor.summary
-    check(BudgetMode.tenureTrackProfessor.tagline == "Full lit review, Opus run", "high effort tagline")
+    check(
+        BudgetMode.tenureTrackProfessor.tagline == "Full research run with deeper reasoning throughout",
+        "high effort tagline"
+    )
     check(high.librarians == "5 lit-review librarians", "high effort librarian count")
     check(
         high.litReviewPlan == "Top journals + NBER/SSRN/IZA + secondary/adjacent journals, then citation chains from ~7 anchor papers",
         "high effort lit-review plan"
     )
     check(high.qaRounds == "3 review-revise rounds", "high effort review round count")
-    check(high.rigor == "Opus 4.7 for all calls", "high effort model summary")
+    check(high.rigor == "Deeper reasoning profile for all workflow calls", "high effort model summary")
     check(high.cost == "~$30–$85+", "high effort cost estimate")
+
+    let forbidden = ["Sonnet", "Opus", "Claude", "OpenAI", "Codex", "Anthropic"]
+    for mode in BudgetMode.allCases {
+        for term in forbidden {
+            check(!mode.tagline.contains(term), "\(mode.rawValue) tagline is provider agnostic")
+            check(!mode.summary.rigor.contains(term), "\(mode.rawValue) rigor is provider agnostic")
+        }
+    }
 }
 
 private func stageCatalogResolution() {
@@ -884,6 +915,41 @@ private func threadStatusFailedIsResumeable() {
     check(ThreadStatus.paused.isResumeable, "paused threads are resumeable")
     check(!ThreadStatus.running.isResumeable, "running threads are not resumeable")
     check(!ThreadStatus.done.isResumeable, "done threads are not resumeable")
+}
+
+private func providerModeDecodingAndEventLabels() throws {
+    let workspace = try makeWorkspace()
+    try writeState(
+        workspace,
+        """
+        {
+          "workspace_path": "\(workspace.path)",
+          "budget_mode": "fast-and-dirty",
+          "provider_mode": "openai_api",
+          "status": "idle",
+          "stages_completed": []
+        }
+        """
+    )
+    let disk = ThreadDiskState.load(from: workspace)
+    check(disk?.providerMode == .openAIAPI, "provider mode decodes from state")
+
+    MainActor.assumeIsolated {
+        let thread = ResearchThread(workspaceURL: workspace)
+        check(thread.providerMode == .openAIAPI, "thread applies provider mode")
+    }
+
+    let event = EngineEvent(
+        type: "claude_call_started",
+        ts: "2026-01-01T00:00:00+00:00",
+        data: [
+            "stage": AnyCodable("lit_review"),
+            "provider_label": AnyCodable("OpenAI API"),
+            "model": AnyCodable("gpt-5.5"),
+        ]
+    )
+    check(event.providerLabel == "OpenAI API", "provider label accessor")
+    check(event.oneLineSummary.contains("OpenAI API attempt started"), "event summary uses provider label")
 }
 
 private func makeWorkspace() throws -> URL {

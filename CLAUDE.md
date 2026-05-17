@@ -1,7 +1,7 @@
 # auto-research
 
 **Author:** Kevin Li
-**Purpose:** Native macOS app + Python engine that drives the `social-science-research` Claude Code plugin to auto-generate political-science / economics research papers from a directory of PDFs, end-to-end, with no human in the loop.
+**Purpose:** Native macOS app + Python engine that drives Social Science Research workflows through Claude Code CLI, Codex CLI, Anthropic API, or OpenAI API to auto-generate social-science research papers end-to-end.
 
 ---
 
@@ -9,14 +9,15 @@
 
 A SwiftUI macOS app (`AutoResearch.app`) that wraps a Python orchestration engine. Each "thread" in the app is one research project. The user names it, supplies PDFs, a research idea, or both, picks a budget mode, and hits Start. The engine identifies or seeds a topic, runs `/lit-review`, designs an empirical or theoretical track, runs `/data-finder` and R `/data-analysis` when public automatable data exist, drafts via `/write-paper`, runs proofread/review loops, and emits a `.tex` + `CAVEATS.md` + `run-report.md`.
 
-The app spawns one Python subprocess per running thread. Multiple threads can run concurrently. Python shells out to the `claude` CLI (no Anthropic API access; auth is handled by the user's existing claude installation).
+The app spawns one Python subprocess per running thread. Multiple threads can run concurrently. Python uses the per-workspace `provider_mode`: Claude Code CLI by default, Codex CLI when selected, or direct Anthropic/OpenAI API runners with a workspace-scoped tool harness.
 
 ---
 
 ## Where to look
 
 - **`SPEC.md`** — the implementation source of truth. Read this first for any code change.
-- **`plugin-contract.md`** — distilled reference for the social-science-research plugin (inputs, outputs, hooks, file conventions). Authoritative for plugin behavior.
+- **`plugin-contract.md`** — distilled reference for the social-science-research plugin and Codex skill port.
+- **`provider-contract.md`** — provider modes, runner result schema, credentials, events, and direct API tool policy.
 - **`/Users/kevin/Developer/2026/social-science-research/`** — the plugin being driven. Its own `CLAUDE.md` is canonical for plugin internals; `plugin-contract.md` is the operational subset auto-research needs.
 
 ---
@@ -24,12 +25,12 @@ The app spawns one Python subprocess per running thread. Multiple threads can ru
 ## Architecture invariants (locked)
 
 1. **Workspace-per-thread.** Each thread = one folder under `~/Documents/auto-research/`. Self-contained, reproducible, deletable.
-2. **State on disk.** Every `claude -p` is a fresh session. The orchestrator owns state in `state.json` + `events.jsonl` inside the workspace.
+2. **State on disk.** Every provider call is stage-scoped. The orchestrator owns state in `state.json` + `events.jsonl` inside the workspace.
 3. **Bypass only truly interactive setup skills.** `/research-setup` and `/new-project` are wizards, so the engine writes their artifacts directly (`references/domain-profile.md`, `quality_reports/project_spec_*.md`). The current plugin supports `/data-finder from spec`, and the engine invokes it non-interactively.
 4. **Prose-track bypass via prompting.** `/write-paper` and `/revise-paper` are designed to wait for human approval. The engine adds a prompt suffix instructing them to apply changes without asking. (Validated empirically in Phase 0 dry-run.)
 5. **Fire-and-forget per thread.** Once a thread starts, it runs to completion, failure, or budget cap with no checkpoints.
 6. **Honest fallbacks.** If a clean empirical claim isn't supported by public, automatable data, degrade to a theoretical/literature-synthesis paper. Never produce a confidently-wrong empirical claim.
-7. **`claude` CLI only.** No direct Anthropic API. The user's claude install handles auth.
+7. **Provider mode is per thread.** Old workspaces default to `claude_code_cli`; new workspaces store the selected mode in `state.json`.
 8. **macOS 14+ only.** No cross-platform support in v0.
 
 ---
@@ -62,7 +63,8 @@ auto-research/
 │   ├── state.py                    # RunState dataclass
 │   ├── budget.py                   # 3 preset modes
 │   ├── events.py                   # EventEmitter (stdout + jsonl)
-│   ├── claude_runner.py            # claude -p subprocess wrapper, stream-json parser
+│   ├── claude_runner.py            # compatibility re-export for legacy imports
+│   ├── runners/                    # Claude Code, Codex CLI, Anthropic/OpenAI API runners
 │   ├── workspace.py                # workspace setup from templates
 │   ├── ingest/papers.py            # PDF → structured summary
 │   ├── stages/*.py                 # one file per workflow stage
@@ -102,7 +104,7 @@ auto-research/
 
 ## Plugin interaction reminders
 
-The engine calls `claude` like this:
+In Claude Code mode, the engine calls `claude` like this:
 
 ```bash
 claude --print "<prompt or /slash-command>" \
@@ -112,7 +114,7 @@ claude --print "<prompt or /slash-command>" \
   --add-dir <workspace>
 ```
 
-No `--model`, no `--max-budget-usd`, no `--effort`. The user's own claude configuration controls model selection and cost. Budget modes shape **prompt content** (lit-review fanout, QA loop iterations, rigor hints) — not CLI flags.
+Codex CLI mode uses `codex exec --json`. Direct API modes load the Social Science Research Codex skill Markdown and use the local workspace tool harness. Budget modes still shape prompt content and review loop counts; provider model overrides are optional settings.
 
 **Skills the engine invokes (non-interactive):** `/lit-review`, `/data-finder from spec`, `/data-analysis`, `/review-r all`, `/write-paper`, `/quality-gate`, `/review-paper`, `/revise-paper`, `/proofread`, `/validate-bib`.
 

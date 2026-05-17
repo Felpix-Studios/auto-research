@@ -328,6 +328,8 @@ def build_forecast(
     remaining_low = remaining_mid * low_factor
     remaining_high = remaining_mid * high_factor
     basis = _forecast_basis(history, active_call)
+    if any("pricing unavailable" in stage.basis for stage in remaining):
+        basis += "; pricing unavailable for at least one selected provider model"
     return CostForecast(
         actual_cost_usd=round(actual, 4),
         estimated_inflight_usd_low=round(inflight_low, 4),
@@ -593,6 +595,16 @@ def _rate_for_model(model: str, rates: dict[str, ModelRate]) -> ModelRate:
     return rates.get(SONNET_46) or rates["sonnet"]
 
 
+def _rate_known_for_model(model: str, rates: dict[str, ModelRate]) -> bool:
+    if model in rates:
+        return True
+    lowered = model.lower()
+    normalized = lowered.replace("_", "-")
+    if normalized in rates:
+        return True
+    return any(token in lowered for token in ("haiku", "opus", "sonnet"))
+
+
 def _read_events(path: Path, run_id: str | None) -> list[dict[str, Any]]:
     if not path.exists():
         return []
@@ -719,6 +731,8 @@ def _stage_estimate(
     if stage == "manuscript_review_loop":
         base *= max(1, int(getattr(budget, "qa_rounds", 1) or 1))
     rates = load_rates()
+    if not _rate_known_for_model(model, rates):
+        return 0.0, len(samples), f"pricing unavailable for model {model}"
     rate = _rate_for_model(model, rates)
     sonnet = _rate_for_model(SONNET_46, rates)
     multiplier = (rate.input_per_mtok + rate.output_per_mtok) / (
@@ -767,6 +781,8 @@ def _estimate_active_call(
 ) -> tuple[float, float, float]:
     canonical = canonical_stage_for_cost(active.stage)
     model = active.model or _model_for_stage(canonical, roles)
+    if not _rate_known_for_model(model, rates):
+        return 0.0, 0.0, 0.0
     rate = _rate_for_model(model, rates)
     prompt_tokens = max(0, int(active.prompt_chars / 4 * rate.tokenizer_multiplier))
     observed_output_tokens = max(0, int(active.text_chars / 4 * rate.tokenizer_multiplier))

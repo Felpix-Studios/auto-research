@@ -3,6 +3,7 @@ import Foundation
 struct ThreadDiskState: Decodable, Equatable {
     let workspacePath: String?
     let budgetMode: BudgetMode?
+    let providerMode: ProviderMode?
     let status: ThreadStatus?
     let currentStage: String?
     let stagesCompleted: [String]?
@@ -25,6 +26,7 @@ struct ThreadDiskState: Decodable, Equatable {
     enum CodingKeys: String, CodingKey {
         case workspacePath = "workspace_path"
         case budgetMode = "budget_mode"
+        case providerMode = "provider_mode"
         case status
         case currentStage = "current_stage"
         case stagesCompleted = "stages_completed"

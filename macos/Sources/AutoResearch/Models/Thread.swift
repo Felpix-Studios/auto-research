@@ -12,6 +12,7 @@ final class ResearchThread: ObservableObject, Identifiable {
     @Published var name: String
     @Published var status: ThreadStatus = .idle
     @Published var budgetMode: BudgetMode = .caffeinatedPostDoc
+    @Published var providerMode: ProviderMode = .claudeCodeCLI
     @Published var currentStage: String? = nil
     @Published var events: [EngineEvent] = []
     @Published var costUSD: Double = 0.0
@@ -102,6 +103,7 @@ final class ResearchThread: ObservableObject, Identifiable {
         if let bm = diskState.budgetMode {
             assignIfChanged(\.budgetMode, bm)
         }
+        assignIfChanged(\.providerMode, diskState.providerMode ?? .claudeCodeCLI)
         let fallbackStage = runtime?.isLive() == true ? runtime?.activeStage : nil
         assignIfChanged(\.currentStage, effective == .interrupted ? nil : (diskState.currentStage ?? fallbackStage))
         assignIfChanged(\.costUSD, diskState.costUSD ?? 0.0)
@@ -239,6 +241,7 @@ final class ResearchThread: ObservableObject, Identifiable {
         let proc = EngineProcess(
             workspaceURL: workspaceURL,
             mode: budgetMode,
+            providerMode: providerMode,
             settings: settings,
             resume: resume,
             restart: restart

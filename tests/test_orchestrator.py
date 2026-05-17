@@ -20,6 +20,7 @@ from auto_research.control import request_cancel, request_pause
 from auto_research.credentials import IPUMS_CREDENTIAL, CredentialRequired
 from auto_research.orchestrator import run as orchestrator_run
 from auto_research.reporters import final_report
+from auto_research.runners.base import ProviderMode
 from auto_research.state import RunState, ThreadStatus
 from auto_research.workspace import create_workspace
 
@@ -64,6 +65,53 @@ def test_orchestrator_budget_model_defaults_allow_explicit_overrides():
     assert orchestrator_module._model_or_budget_default("", budget.analysis_model) == OPUS_47
     assert orchestrator_module._model_or_budget_default("", budget.writing_model) == OPUS_47
     assert orchestrator_module._model_or_budget_default("custom-model", budget.plugin_model) == "custom-model"
+
+
+def test_provider_model_defaults_match_effort_shape():
+    budget = get_budget("caffeinated-post-doc")
+
+    claude_defaults = orchestrator_module._provider_model_defaults(ProviderMode.CLAUDE_CODE_CLI, budget)
+    anthropic_defaults = orchestrator_module._provider_model_defaults(ProviderMode.ANTHROPIC_API, budget)
+    openai_defaults = orchestrator_module._provider_model_defaults(ProviderMode.OPENAI_API, budget)
+    codex_defaults = orchestrator_module._provider_model_defaults(ProviderMode.CODEX_CLI, budget)
+    codex_override = orchestrator_module._provider_model_defaults(
+        ProviderMode.CODEX_CLI,
+        budget,
+        codex_model="custom-codex-model",
+    )
+
+    expected_claude = {
+        "ingest_model": SONNET_46,
+        "reasoning_model": SONNET_46,
+        "plugin_model": SONNET_46,
+        "analysis_model": OPUS_47,
+        "writing_model": OPUS_47,
+    }
+    assert claude_defaults == expected_claude
+    assert anthropic_defaults == expected_claude
+    assert set(openai_defaults.values()) == {"gpt-5.5"}
+    assert set(codex_defaults.values()) == {"gpt-5.5"}
+    assert set(codex_override.values()) == {"custom-codex-model"}
+
+
+def test_provider_reasoning_efforts_are_role_aware_for_openai_family():
+    assert orchestrator_module._provider_reasoning_efforts(
+        ProviderMode.CLAUDE_CODE_CLI,
+        "caffeinated-post-doc",
+    ) == {}
+
+    low = orchestrator_module._provider_reasoning_efforts(ProviderMode.OPENAI_API, "fast-and-dirty")
+    assert set(low.values()) == {"low"}
+
+    medium = orchestrator_module._provider_reasoning_efforts(ProviderMode.CODEX_CLI, "caffeinated-post-doc")
+    assert medium["structured_ingest"] == "medium"
+    assert medium["structured_reasoning"] == "medium"
+    assert medium["plugin_skill"] == "medium"
+    assert medium["plugin_analysis"] == "high"
+    assert medium["plugin_writing"] == "high"
+
+    high = orchestrator_module._provider_reasoning_efforts(ProviderMode.OPENAI_API, "tenure-track-professor")
+    assert set(high.values()) == {"high"}
 
 
 def test_medium_routes_opus_only_to_analysis_and_draft(

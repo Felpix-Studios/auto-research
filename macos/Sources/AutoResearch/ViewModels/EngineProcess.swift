@@ -3,11 +3,15 @@ import Foundation
 final class EngineProcess {
     private let workspaceURL: URL
     private let mode: BudgetMode
+    private let providerMode: ProviderMode
     private let pythonPath: String
     private let claudePath: String
+    private let codexPath: String
+    private let codexPluginSourcePath: String
     private let ingestModel: String
     private let reasoningModel: String
     private let pluginModel: String
+    private let codexModel: String
     private let resume: Bool
     private let restart: Bool
 
@@ -23,17 +27,40 @@ final class EngineProcess {
     init(
         workspaceURL: URL,
         mode: BudgetMode,
+        providerMode: ProviderMode,
         settings: AppSettings,
         resume: Bool = false,
         restart: Bool = false
     ) {
         self.workspaceURL = workspaceURL
         self.mode = mode
+        self.providerMode = providerMode
         self.pythonPath = settings.pythonPath
         self.claudePath = settings.claudePath
-        self.ingestModel = settings.ingestModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.reasoningModel = settings.reasoningModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.pluginModel = settings.pluginModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.codexPath = settings.codexPath
+        self.codexPluginSourcePath = settings.codexPluginSourceURL.path
+        switch providerMode {
+        case .claudeCodeCLI:
+            self.ingestModel = settings.ingestModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.reasoningModel = settings.reasoningModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.pluginModel = settings.pluginModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.codexModel = ""
+        case .codexCLI:
+            self.ingestModel = ""
+            self.reasoningModel = ""
+            self.pluginModel = ""
+            self.codexModel = settings.codexModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .anthropicAPI:
+            self.ingestModel = settings.anthropicIngestModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.reasoningModel = settings.anthropicReasoningModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.pluginModel = settings.anthropicPluginModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.codexModel = ""
+        case .openAIAPI:
+            self.ingestModel = settings.openAIIngestModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.reasoningModel = settings.openAIReasoningModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.pluginModel = settings.openAIPluginModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.codexModel = ""
+        }
         self.resume = resume
         self.restart = restart
     }
@@ -47,7 +74,10 @@ final class EngineProcess {
             "-m", "auto_research.engine", "run",
             "--workspace", workspaceURL.path,
             "--mode", mode.rawValue,
+            "--provider-mode", providerMode.rawValue,
             "--claude-bin", claudePath,
+            "--codex-bin", codexPath,
+            "--codex-plugin-source-path", codexPluginSourcePath,
         ]
         if !ingestModel.isEmpty {
             arguments.append(contentsOf: ["--ingest-model", ingestModel])
@@ -57,6 +87,9 @@ final class EngineProcess {
         }
         if !pluginModel.isEmpty {
             arguments.append(contentsOf: ["--plugin-model", pluginModel])
+        }
+        if !codexModel.isEmpty {
+            arguments.append(contentsOf: ["--codex-model", codexModel])
         }
         if resume {
             arguments.append("--resume")
@@ -69,6 +102,13 @@ final class EngineProcess {
         var environment = ProcessInfo.processInfo.environment
         if let ipumsKey = CredentialStore.shared.get("ipums") {
             environment["IPUMS_API_KEY"] = ipumsKey
+        }
+        if providerMode == .anthropicAPI, let anthropicKey = CredentialStore.shared.get("anthropic") {
+            environment["ANTHROPIC_API_KEY"] = anthropicKey
+        }
+        if providerMode == .openAIAPI || providerMode == .codexCLI,
+           let openAIKey = CredentialStore.shared.get("openai") {
+            environment["OPENAI_API_KEY"] = openAIKey
         }
         process.environment = environment
 

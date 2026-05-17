@@ -41,6 +41,7 @@ struct EngineEvent: Identifiable, Hashable {
     var manuscriptPath: String? { data["manuscript_path"]?.asString }
     var promptPreview: String? { data["prompt_preview"]?.asString }
     var model: String? { data["model"]?.asString }
+    var providerLabel: String { data["provider_label"]?.asString ?? "Claude" }
     var exitCode: Int? { data["exit_code"]?.asInt }
     var timedOut: Bool? { data["timed_out"]?.asBool }
     var timeoutKind: String? { data["timeout_kind"]?.asString }
@@ -219,17 +220,17 @@ struct EngineEvent: Identifiable, Hashable {
             return "attachment summary issue: \(message ?? "")"
         case "claude_invocation":
             let preview = promptPreview ?? ""
-            return "claude \(stage ?? "?"): \(preview.prefix(80))"
+            return "\(providerLabel) \(stage ?? "?"): \(preview.prefix(80))"
         case "claude_call_started":
             let modelText = model.map { " · \($0)" } ?? ""
-            return "Claude attempt started: \(stageDisplayName)\(modelText)"
+            return "\(providerLabel) attempt started: \(stageDisplayName)\(modelText)"
         case "claude_done", "claude_call_finished":
             let failed = (exitCode ?? 0) != 0 || timedOut == true || transientClass != nil
             let verb = timedOut == true ? "timed out" : (failed ? "failed" : "completed")
             if timedOut == true, let timeoutDetail = timeoutDetailText {
-                return "Claude attempt \(verb): \(stageDisplayName) (\(timeoutDetail), \(claudeAttemptFacts(failed: failed)))"
+                return "\(providerLabel) attempt \(verb): \(stageDisplayName) (\(timeoutDetail), \(claudeAttemptFacts(failed: failed)))"
             }
-            return "Claude attempt \(verb): \(stageDisplayName) (\(claudeAttemptFacts(failed: failed)))"
+            return "\(providerLabel) attempt \(verb): \(stageDisplayName) (\(claudeAttemptFacts(failed: failed)))"
         case "stage_retrying":
             let reason = recoveryReason ?? "stage issue"
             let backoff = nextBackoffSeconds.map { formatStageDuration($0) } ?? "soon"
@@ -251,7 +252,7 @@ struct EngineEvent: Identifiable, Hashable {
         case "claude_retry":
             let kind = transientClass == "idle_timeout_local" ? "no CLI output" : (transientClass ?? "transient issue")
             let backoff = nextBackoffSeconds.map { formatStageDuration($0) } ?? "?"
-            return "Retrying Claude attempt for \(stageDisplayName) after \(kind) (\(backoff) backoff)"
+            return "Retrying \(providerLabel) attempt for \(stageDisplayName) after \(kind) (\(backoff) backoff)"
         case "analysis_exec_start":
             return "Analysis execution started"
         case "analysis_exec_done":
@@ -336,7 +337,7 @@ struct EngineEvent: Identifiable, Hashable {
             return "wall-clock limit reached"
         }
         if timeoutKind == "idle_timeout_api" {
-            return "Claude stream idle timeout"
+            return "\(providerLabel) stream idle timeout"
         }
         return timeoutKind
     }

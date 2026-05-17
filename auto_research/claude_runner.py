@@ -30,6 +30,7 @@ from auto_research.claude_profiles import (
 )
 from auto_research.events import EventDetail, utcnow_iso
 from auto_research.json_utils import extract_first_json_object
+from auto_research.runners.base import ProviderMode, provider_label
 from auto_research.runtime import RunCancelled
 from auto_research.stage_policy import (
     CLAUDE_IDLE_TIMEOUT_S,
@@ -66,6 +67,9 @@ class ClaudeResult:
     stderr: str = ""
     transient_class: str | None = None
     trace_path: str | None = None
+    provider: str = ProviderMode.CLAUDE_CODE_CLI.value
+    provider_label: str = provider_label(ProviderMode.CLAUDE_CODE_CLI)
+    model: str | None = None
 
 
 class ClaudeJSONError(RuntimeError):
@@ -214,6 +218,8 @@ class ClaudeRunner:
         self.plugin_model = plugin_model
         self.analysis_model = analysis_model
         self.writing_model = writing_model
+        self.provider = ProviderMode.CLAUDE_CODE_CLI.value
+        self.provider_label = provider_label(self.provider)
         self.cancellation_requested = cancellation_requested
         self.on_child_start = on_child_start
         self.on_child_exit = on_child_exit
@@ -386,6 +392,9 @@ class ClaudeRunner:
             plugins=plugins,
             all_events=all_events,
             stderr=stderr_text,
+            provider=self.provider,
+            provider_label=self.provider_label,
+            model=active_profile.model,
         )
 
     def run(
@@ -456,6 +465,8 @@ class ClaudeRunner:
                 "claude_call_started",
                 stage=stage,
                 profile=active_profile.name,
+                provider=self.provider,
+                provider_label=self.provider_label,
                 model=active_profile.model,
                 prompt_preview=prompt[:200] + ("…" if len(prompt) > 200 else ""),
                 prompt_chars=len(prompt),
@@ -852,6 +863,9 @@ class ClaudeRunner:
             stderr=stderr_text,
             transient_class=transient_class,
             trace_path=trace_path or None,
+            provider=self.provider,
+            provider_label=self.provider_label,
+            model=active_profile.model,
         )
 
         if emit is not None:
@@ -867,6 +881,8 @@ class ClaudeRunner:
                 cache_read_tokens=result.cache_read_tokens,
                 cache_creation_tokens=result.cache_creation_tokens,
                 profile=result.profile,
+                provider=result.provider,
+                provider_label=result.provider_label,
                 model=active_profile.model,
                 claude_version=result.claude_version,
                 model_usage=result.model_usage,

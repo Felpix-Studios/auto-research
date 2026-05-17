@@ -14,7 +14,7 @@ from uuid import uuid4
 from auto_research import artifacts, runtime
 from auto_research.budget import BudgetConfig
 from auto_research.budget import get as get_budget
-from auto_research.claude_runner import ClaudeRunner, TransientStageError
+from auto_research.claude_runner import TransientStageError
 from auto_research.control import (
     cancel_requested,
     clear_cancel_request,
@@ -33,6 +33,8 @@ from auto_research.costing import (
 from auto_research.credentials import CredentialRequired
 from auto_research.events import EventEmitter
 from auto_research.reporters import final_report
+from auto_research.runners.base import ModelRunner, ProviderMode, normalize_provider_mode
+from auto_research.runners.factory import create_runner
 from auto_research.stages import (
     analysis,
     data_acquirer,
@@ -47,9 +49,9 @@ from auto_research.stages import (
     spec_writer,
 )
 from auto_research.state import RunState, ThreadStatus, utcnow_iso
-from auto_research.workspace import ensure_plugin_settings
+from auto_research.workspace import ensure_codex_plugin_settings, ensure_plugin_settings
 
-StageFn = Callable[[RunState, ClaudeRunner, BudgetConfig, EventEmitter], RunState]
+StageFn = Callable[[RunState, ModelRunner, BudgetConfig, EventEmitter], RunState]
 
 STAGES: list[tuple[str, StageFn]] = [
     ("ingest",                   ingest.run),
@@ -150,7 +152,9 @@ REQUIRED_SLASH_COMMANDS = {
 def run(
     workspace: Path,
     mode: str,
+    provider_mode: str | None = None,
     claude_bin: str = "claude",
+    codex_bin: str = "codex",
     restart: bool = False,
     resume: bool = False,
     ingest_model: str | None = None,
@@ -158,12 +162,16 @@ def run(
     plugin_model: str | None = None,
     analysis_model: str | None = None,
     writing_model: str | None = None,
+    codex_model: str | None = None,
+    codex_plugin_source_path: str | None = None,
+    python_path: str | None = None,
     allow_generated_data_collection: bool = False,
 ) -> int:
     workspace = Path(workspace).resolve()
     if not workspace.exists():
         raise FileNotFoundError(f"workspace not found: {workspace}")
     ensure_plugin_settings(workspace)
+    ensure_codex_plugin_settings(workspace, codex_plugin_source_path)
 
     state = RunState.load_or_create(workspace, mode)
     state, _ = runtime.reconcile_stale_state(workspace, state)
@@ -186,10 +194,24 @@ def run(
         raise RuntimeError(f"workspace is {state.status}; use --resume or --restart: {workspace}")
     elif not state.run_id:
         state.run_id = uuid4().hex
+    active_provider = normalize_provider_mode(provider_mode or state.provider_mode)
     if resume:
         clear_pause_request(workspace)
         clear_cancel_request(workspace)
     state.budget_mode = mode  # update in case the user re-ran with a different mode
+    state.provider_mode = active_provider.value
+    state.provider_model_overrides = {
+        key: value
+        for key, value in {
+            "ingest_model": ingest_model,
+            "reasoning_model": reasoning_model,
+            "plugin_model": plugin_model,
+            "analysis_model": analysis_model,
+            "writing_model": writing_model,
+            "codex_model": codex_model,
+        }.items()
+        if (value or "").strip()
+    }
     state.allow_generated_data_collection = allow_generated_data_collection
     state_path = workspace / "state.json"
 
@@ -286,18 +308,25 @@ def run(
     heartbeat_stop = threading.Event()
     runtime.start_heartbeat(workspace, heartbeat_stop)
 
-    plugin_model_effective = _model_or_budget_default(plugin_model, budget.plugin_model)
+    defaults = _provider_model_defaults(active_provider, budget, codex_model=codex_model)
+    plugin_model_effective = _model_or_budget_default(plugin_model, defaults["plugin_model"])
     plugin_override = bool((plugin_model or "").strip())
-    analysis_default = plugin_model_effective if plugin_override else budget.analysis_model
-    writing_default = plugin_model_effective if plugin_override else budget.writing_model
+    analysis_default = plugin_model_effective if plugin_override else defaults["analysis_model"]
+    writing_default = plugin_model_effective if plugin_override else defaults["writing_model"]
 
-    runner = ClaudeRunner(
-        claude_bin,
-        ingest_model=_model_or_budget_default(ingest_model, budget.ingest_model),
-        reasoning_model=_model_or_budget_default(reasoning_model, budget.reasoning_model),
+    runner = create_runner(
+        active_provider,
+        claude_bin=claude_bin,
+        codex_bin=codex_bin,
+        ingest_model=_model_or_budget_default(ingest_model, defaults["ingest_model"]),
+        reasoning_model=_model_or_budget_default(reasoning_model, defaults["reasoning_model"]),
         plugin_model=plugin_model_effective,
         analysis_model=_model_or_budget_default(analysis_model, analysis_default),
         writing_model=_model_or_budget_default(writing_model, writing_default),
+        codex_model=codex_model,
+        reasoning_efforts=_provider_reasoning_efforts(active_provider, mode),
+        codex_plugin_source_path=codex_plugin_source_path,
+        python_path=python_path,
         cancellation_requested=lambda: _cancellation_requested(workspace, cancel_event),
         on_child_start=lambda pid, stage: runtime.mark_child_active(workspace, pid, stage),
         on_child_exit=lambda: runtime.clear_child(workspace),
@@ -310,6 +339,8 @@ def run(
             workspace=str(workspace),
             mode=mode,
             budget=budget.name,
+            provider_mode=active_provider.value,
+            provider_label=getattr(runner, "provider_label", active_provider.value),
             restart=restart,
             resume=resume,
             allow_generated_data_collection=allow_generated_data_collection,
@@ -322,18 +353,30 @@ def run(
             try:
                 _raise_if_cancelled(workspace, cancel_event)
                 health = runner.inspect_startup(workspace, profile="plugin_skill")
-                if health.slash_commands is None:
-                    raise RuntimeError(f"could not inspect Claude Code startup: {health.stderr.strip()}")
-                missing = sorted(REQUIRED_SLASH_COMMANDS - set(health.slash_commands))
-                if missing:
-                    raise RuntimeError(
-                        "social-science-research plugin missing slash commands: "
-                        + ", ".join(missing)
-                    )
+                if active_provider == ProviderMode.CLAUDE_CODE_CLI:
+                    if health.slash_commands is None:
+                        raise RuntimeError(f"could not inspect Claude Code startup: {health.stderr.strip()}")
+                    missing = sorted(REQUIRED_SLASH_COMMANDS - set(health.slash_commands))
+                    if missing:
+                        raise RuntimeError(
+                            "social-science-research plugin missing slash commands: "
+                            + ", ".join(missing)
+                        )
+                    message = "social-science-research plugin loaded with required workflow commands"
+                elif active_provider == ProviderMode.CODEX_CLI:
+                    if health.exit_code != 0:
+                        raise RuntimeError(f"Codex plugin health failed: {health.stderr.strip()}")
+                    message = "social-science-research Codex plugin workspace wiring is available"
+                else:
+                    if health.exit_code != 0:
+                        raise RuntimeError(f"direct API tool harness unavailable: {health.stderr.strip()}")
+                    message = "direct API tool harness and Social Science Research skill library are available"
                 emit.emit(
                     "info",
                     stage="plugin_health",
-                    message="social-science-research plugin loaded with required workflow commands",
+                    message=message,
+                    provider=active_provider.value,
+                    provider_label=getattr(runner, "provider_label", active_provider.value),
                     claude_version=health.claude_version,
                     profile=health.profile,
                 )
@@ -482,9 +525,80 @@ def _stage_already_completed(name: str, completed: list[str]) -> bool:
     return name in completed_set or bool(STAGE_ALIASES.get(name, set()) & completed_set)
 
 
-def _model_or_budget_default(configured: str | None, default: str) -> str:
+def _model_or_budget_default(configured: str | None, default: str | None) -> str:
     configured = (configured or "").strip()
-    return configured or default
+    return configured or (default or "")
+
+
+def _provider_model_defaults(
+    provider: ProviderMode,
+    budget: BudgetConfig,
+    *,
+    codex_model: str | None = None,
+) -> dict[str, str]:
+    if provider == ProviderMode.CODEX_CLI:
+        model = (codex_model or "").strip() or "gpt-5.5"
+        return {
+            "ingest_model": model,
+            "reasoning_model": model,
+            "plugin_model": model,
+            "analysis_model": model,
+            "writing_model": model,
+        }
+    if provider == ProviderMode.OPENAI_API:
+        model = "gpt-5.5"
+        return {
+            "ingest_model": model,
+            "reasoning_model": model,
+            "plugin_model": model,
+            "analysis_model": model,
+            "writing_model": model,
+        }
+    return {
+        "ingest_model": budget.ingest_model,
+        "reasoning_model": budget.reasoning_model,
+        "plugin_model": budget.plugin_model,
+        "analysis_model": budget.analysis_model,
+        "writing_model": budget.writing_model,
+    }
+
+
+def _provider_reasoning_efforts(provider: ProviderMode, mode: str) -> dict[str, str]:
+    if provider not in {ProviderMode.CODEX_CLI, ProviderMode.OPENAI_API}:
+        return {}
+    if mode == "fast-and-dirty":
+        effort = "low"
+        return {
+            "structured_ingest": effort,
+            "structured_reasoning": effort,
+            "plugin_skill": effort,
+            "plugin_analysis": effort,
+            "plugin_writing": effort,
+        }
+    if mode == "tenure-track-professor":
+        effort = "high"
+        return {
+            "structured_ingest": effort,
+            "structured_reasoning": effort,
+            "plugin_skill": effort,
+            "plugin_analysis": effort,
+            "plugin_writing": effort,
+        }
+    return {
+        "structured_ingest": "medium",
+        "structured_reasoning": "medium",
+        "plugin_skill": "medium",
+        "plugin_analysis": "high",
+        "plugin_writing": "high",
+    }
+
+
+def _openai_effort_for_mode(mode: str) -> str:
+    if mode == "fast-and-dirty":
+        return "low"
+    if mode == "tenure-track-professor":
+        return "high"
+    return "medium"
 
 
 def replace_active_call(active: ActiveCallEstimate, **updates) -> ActiveCallEstimate:
