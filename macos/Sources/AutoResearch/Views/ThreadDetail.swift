@@ -105,7 +105,11 @@ struct ThreadDetail: View {
 
     private var header: some View {
         HStack(alignment: .center) {
-            Text(thread.name).font(.title2).bold()
+            Text(thread.name)
+                .font(.title2)
+                .bold()
+                .lineLimit(1)
+                .truncationMode(.tail)
             Spacer()
             Button {
                 thread.showInFinder()

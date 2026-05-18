@@ -121,7 +121,11 @@ final class ThreadStore: ObservableObject {
         try fm.createDirectory(at: papersDir, withIntermediateDirectories: true)
 
         for pdf in pdfURLs {
-            let dest = papersDir.appendingPathComponent(pdf.lastPathComponent)
+            let dest = Self.uniqueDestination(
+                for: pdf.lastPathComponent,
+                in: papersDir,
+                fileManager: fm
+            )
             try fm.copyItem(at: pdf, to: dest)
         }
 
@@ -212,6 +216,30 @@ final class ThreadStore: ObservableObject {
         while out.hasPrefix("-") { out.removeFirst() }
         while out.hasSuffix("-") { out.removeLast() }
         return out
+    }
+
+    nonisolated static func uniqueDestination(
+        for fileName: String,
+        in directory: URL,
+        fileManager: FileManager = .default
+    ) -> URL {
+        let original = directory.appendingPathComponent(fileName)
+        if !fileManager.fileExists(atPath: original.path) {
+            return original
+        }
+
+        let nsName = fileName as NSString
+        let base = nsName.deletingPathExtension.isEmpty ? "paper" : nsName.deletingPathExtension
+        let ext = nsName.pathExtension
+        var suffix = 2
+        while true {
+            let candidateName = ext.isEmpty ? "\(base)-\(suffix)" : "\(base)-\(suffix).\(ext)"
+            let candidate = directory.appendingPathComponent(candidateName)
+            if !fileManager.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            suffix += 1
+        }
     }
 
     static func displaySorted(_ threads: [ResearchThread]) -> [ResearchThread] {

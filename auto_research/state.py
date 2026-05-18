@@ -41,6 +41,8 @@ class RunState:
     cost_usd: float = 0.0
     tokens_in: int = 0
     tokens_out: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
     qa_rounds_run: int = 0
     quality_gate_score: int | None = None
     fatal_flaws_count: int | None = None
@@ -52,6 +54,7 @@ class RunState:
     resume_markdown_path: str | None = None
     user_context_revision: int = 0
     manuscript_path: str | None = None
+    manuscript_pdf_path: str | None = None
     gap_topic: str | None = None
     gap_topic_slug: str | None = None
     research_idea: str | None = None
@@ -72,6 +75,8 @@ class RunState:
     r_review_high_count: int | None = None
     data_backtracks_run: int = 0
     data_search_redos_run: int = 0
+    data_acquisition_attempts: int = 0
+    data_urls_attempted: list[str] = field(default_factory=list)
     data_access_status: str | None = None
     data_access_manifest_path: str | None = None
     ipums_extract_id: str | None = None

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from collections import Counter
 import json
 import threading
 import time
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Literal
@@ -203,7 +203,7 @@ class LiveArtifactMonitor:
         self._modified_detail_at: dict[str, float] = {}
         self._pending_modified_detail: dict[str, ArtifactChange] = {}
 
-    def __enter__(self) -> "LiveArtifactMonitor":
+    def __enter__(self) -> LiveArtifactMonitor:
         self.start()
         return self
 

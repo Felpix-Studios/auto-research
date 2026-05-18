@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -106,12 +107,89 @@ def final_polish(
         emit.emit("info", stage="final_polish", message="no manuscript_path; skipping final polish")
         return state
 
-    _run_proofread(state, runner, emit, workspace, stage="proofread_final")
+    report = _run_proofread(state, runner, emit, workspace, stage="proofread_final")
+    if report is not None and _proofread_report_has_actionable_issues(report):
+        # Apply the proofread fixes to the manuscript. Previously this stage
+        # only generated a report and never acted on it, so the final .tex was
+        # missing fixes the proofreader had explicitly flagged. Now we run
+        # /revise-paper with the report as input.
+        prompt = append_context_to_prompt(
+            (
+                f"/revise-paper {report.relative_to(workspace)}\n\n"
+                f"{REVISE_PROOFREAD_SUFFIX}\n\n{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('revise_paper')}"
+            ),
+            workspace,
+        )
+        before_hash = _file_hash(workspace / state.manuscript_path)
+        before_revision_reports = _snapshot_revision_summaries(workspace)
+        result = runner.run(prompt, workspace, emit=emit, stage="revise_proofread_final", **runner_kwargs("revise_paper"))
+        revision_summary = _newest_revision_summary_after(workspace, before_revision_reports)
+        after_hash = _file_hash(workspace / state.manuscript_path)
+        manuscript_changed = bool(before_hash and before_hash != after_hash)
+        if result.exit_code != 0:
+            if manuscript_changed:
+                revision_summary = _write_recovered_revision_summary(
+                    workspace,
+                    source_report=report,
+                    stage="revise_proofread_final",
+                    result=result,
+                    manuscript_changed=True,
+                )
+                emit.emit(
+                    "stage_recovered",
+                    stage="revise_proofread_final",
+                    reason="revision_summary_recovered_from_manuscript_changes",
+                    output_files=[revision_summary.relative_to(workspace).as_posix()],
+                )
+            else:
+                emit.emit(
+                    "stage_degraded",
+                    stage="revise_proofread_final",
+                    degradation_reason="revise_paper_failed_without_manuscript_change",
+                    transient_class=result.transient_class,
+                )
+            emit.emit(
+                "info",
+                stage="revise_proofread_final",
+                message=f"revise-paper exited {result.exit_code}; continuing with recorded caveats",
+            )
+        else:
+            emit.emit(
+                "info",
+                stage="revise_proofread_final",
+                message=(
+                    f"applied final proofread fixes (manuscript_changed={manuscript_changed})"
+                ),
+            )
+
     vb_prompt = append_context_to_prompt("/validate-bib", workspace)
     vb = runner.run(vb_prompt, workspace, emit=emit, stage="validate_bib", **runner_kwargs("validate_bib"))
     if vb.exit_code != 0:
         emit.emit("info", stage="validate_bib", message=f"validate-bib exited {vb.exit_code}; continuing")
     return state
+
+
+def _proofread_report_has_actionable_issues(report: Path) -> bool:
+    """Heuristic: does the proofread report list any non-zero count of issues?
+
+    Looks for the standard summary header ("Total actionable issues: N") that the
+    proofread skill emits. Returns True if N > 0. Falls back to True if the
+    report exists but the header is missing (better to attempt a revise than
+    silently skip).
+    """
+    try:
+        text = report.read_text(errors="replace")
+    except OSError:
+        return False
+    match = re.search(r"Total actionable issues:\s*(\d+)", text, re.IGNORECASE)
+    if match:
+        try:
+            return int(match.group(1)) > 0
+        except ValueError:
+            return True
+    # If the count header is missing but the report is non-trivial, attempt a
+    # revise rather than silently skipping.
+    return len(text.strip()) > 200
 
 
 def run(

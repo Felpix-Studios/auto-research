@@ -1,9 +1,12 @@
 import Foundation
+#if canImport(XCTest)
+import XCTest
+#endif
 @testable import AutoResearch
 
 /// Runs the existing check()-based helpers on module load. Globals at file scope
 /// initialize lazily, but `_modelTests` is referenced from a synchronous test
-/// runner (see runtime.swift bootstrap) which forces the closure to fire.
+/// method below, which forces the closure to fire under XCTest discovery.
 let _modelTests: Void = {
     do {
         try runtimeRecordDecodeAndEffectiveStatus()
@@ -12,6 +15,7 @@ let _modelTests: Void = {
         try threadReadsForecastLiveActivityAndCounts()
         try threadMapsStaleActiveStateToInterrupted()
         try threadDisplaySortActiveThenRecent()
+        try threadStoreUniqueDestinationAvoidsFilenameCollisions()
         eventDisplayClassification()
         eventLocalTimeFormatting()
         researchFieldCases()
@@ -26,10 +30,20 @@ let _modelTests: Void = {
         engineEventOneLineSummaryForMidCallEvents()
         try providerModeDecodingAndEventLabels()
         threadStatusFailedIsResumeable()
+        try threadDecodesManuscriptPdfPath()
+        qaIterationGroupsUnderManuscriptReviewLoop()
     } catch {
         fatalError("AutoResearch model tests failed: \(error)")
     }
 }()
+
+#if canImport(XCTest)
+final class AutoResearchModelTests: XCTestCase {
+    func testModelHelpers() {
+        _ = _modelTests
+    }
+}
+#endif
 
 private func runtimeRecordDecodeAndEffectiveStatus() throws {
     let now = Date()
@@ -305,6 +319,20 @@ private func threadDisplaySortActiveThenRecent() throws {
         let sorted = ThreadStore.displaySorted([older, newer, active])
         check(sorted.map(\.id) == [active.id, newer.id, older.id], "sidebar sort active first then newest")
     }
+}
+
+private func threadStoreUniqueDestinationAvoidsFilenameCollisions() throws {
+    let workspace = try makeWorkspace()
+    let papers = workspace.appendingPathComponent("references/papers", isDirectory: true)
+    try FileManager.default.createDirectory(at: papers, withIntermediateDirectories: true)
+    try "one".write(
+        to: papers.appendingPathComponent("paper.pdf"),
+        atomically: true,
+        encoding: .utf8
+    )
+
+    let destination = ThreadStore.uniqueDestination(for: "paper.pdf", in: papers)
+    check(destination.lastPathComponent == "paper-2.pdf", "duplicate paper filenames get a suffix")
 }
 
 private func eventDisplayClassification() {
@@ -906,6 +934,61 @@ private func engineEventOneLineSummaryForMidCallEvents() {
     )
     check(qualityGateFallback.oneLineSummary.contains("using quality gate as fallback"), "quality gate fallback wording")
 }
+
+private func threadDecodesManuscriptPdfPath() throws {
+    let workspace = try makeWorkspace()
+    try writeState(
+        workspace,
+        """
+        {
+          "workspace_path": "\(workspace.path)",
+          "budget_mode": "fast-and-dirty",
+          "provider_mode": "claude_code_cli",
+          "status": "done",
+          "stages_completed": [],
+          "manuscript_path": "manuscripts/draft.tex",
+          "manuscript_pdf_path": "manuscripts/draft.pdf"
+        }
+        """
+    )
+    let disk = ThreadDiskState.load(from: workspace)
+    check(disk?.manuscriptPath == "manuscripts/draft.tex", "manuscript_path decodes")
+    check(disk?.manuscriptPdfPath == "manuscripts/draft.pdf", "manuscript_pdf_path decodes")
+
+    MainActor.assumeIsolated {
+        let thread = ResearchThread(workspaceURL: workspace)
+        check(thread.manuscriptPath == "manuscripts/draft.tex", "thread sees manuscript_path")
+        check(thread.manuscriptPdfPath == "manuscripts/draft.pdf", "thread sees manuscript_pdf_path")
+    }
+}
+
+
+private func qaIterationGroupsUnderManuscriptReviewLoop() {
+    // qa_iteration events now carry stage="manuscript_review_loop" so they show
+    // up under the Manuscript Review Loop card instead of the generic
+    // "Other Events" bucket.
+    let events = [
+        EngineEvent(
+            type: "qa_iteration",
+            ts: "2026-01-01T00:00:00+00:00",
+            data: [
+                "stage": AnyCodable("manuscript_review_loop"),
+                "round": AnyCodable(1),
+                "score": AnyCodable(85),
+                "fatal_flaws": AnyCodable(0),
+                "threshold": AnyCodable(90),
+            ]
+        ),
+    ]
+    let groups = EventActivityGroup.build(events: events, currentStage: nil)
+    let review = groups.first { $0.stageKey == "manuscript_review_loop" }
+    check(review != nil, "qa_iteration with manuscript_review_loop stage lands in the manuscript-review group")
+    check(
+        groups.contains(where: { $0.id == "other" }) == false,
+        "qa_iteration no longer falls into the generic Other Events bucket"
+    )
+}
+
 
 private func threadStatusFailedIsResumeable() {
     // .failed used to be excluded from isResumeable. After the failure-recovery

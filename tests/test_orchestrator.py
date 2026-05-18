@@ -360,6 +360,11 @@ def test_qa_loop_converges_on_pass(tmp_path: Path, fake_claude_bin: Path):
     assert final.qa_rounds_run == 1
     assert final.quality_gate_score == 95
     assert final.fatal_flaws_count == 0
+    # state.cost_usd should accumulate live from claude_call_finished events,
+    # not stay at the dataclass default of 0.0. The fake emits $0.001 per call;
+    # an end-to-end run touches many calls.
+    assert final.cost_usd > 0
+    assert final.tokens_in > 0 or final.tokens_out > 0
 
 
 def test_question_only_project_still_runs_lit_review(tmp_path: Path, fake_claude_bin: Path):
@@ -386,8 +391,34 @@ def test_question_only_project_still_runs_lit_review(tmp_path: Path, fake_claude
     assert final.lit_review_report_path is not None
 
 
-def test_restricted_data_selection_triggers_fallback(tmp_path: Path, fake_claude_bin: Path, monkeypatch):
+def test_restricted_data_selection_never_falls_back_to_theoretical(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch
+):
+    """Empirical projects must NEVER silently switch to a theoretical fallback.
+
+    Previously, when /data-finder returned a restricted selection the engine
+    rewrote the spec as theoretical and continued. Per plan §A3, empirical
+    projects keep retrying until either real data is verified or the hard
+    safety cap is reached. This test verifies the new behavior:
+
+    - `used_theoretical_fallback` stays False
+    - `research_track` stays "empirical"
+    - `data_access_status` ends as "failed" (hard cap reached) rather than the
+      legacy "skipped"-then-theoretical path
+    """
     monkeypatch.setenv("FAKE_CLAUDE_DATA_SELECTION", "restricted")
+
+    # Keep the empirical retry loop bounded for the test and short-circuit the
+    # HTTP probe so it doesn't actually hit example.com.
+    from auto_research.stages import data_resolver as _data_resolver
+
+    monkeypatch.setattr(_data_resolver, "DATA_ACQUISITION_HARD_CAP", 2)
+    monkeypatch.setattr(
+        _data_resolver,
+        "_probe_http",
+        lambda url, *, access_type: _data_resolver.ProbeResult(False, "test stub: refused", 403),
+    )
+
     ws = tmp_path / "ws"
     create_workspace(ws, field="econ", author="A", project_name="P")
     _prime_workspace_post_ingest(ws)
@@ -398,11 +429,16 @@ def test_restricted_data_selection_triggers_fallback(tmp_path: Path, fake_claude
 
     final = RunState.load(ws / "state.json")
     assert rc == 0
-    assert final.used_theoretical_fallback is True
-    assert final.data_available is True
-    assert final.data_automatable is False
-    assert not list((ws / "scripts" / "R").glob("*.R"))
-    assert list((ws / "quality_reports").glob("data_fallback_*.md"))
+    assert final.used_theoretical_fallback is False, (
+        "empirical projects must not silently rewrite as theoretical"
+    )
+    assert final.research_track == "empirical"
+    assert final.data_access_status == "failed"
+    assert final.real_data_verified is False
+    # No theoretical-fallback artifact written for the empirical track.
+    assert not list((ws / "quality_reports").glob("data_fallback_*.md"))
+    # Data acquisition attempts were recorded (engine did try).
+    assert final.data_acquisition_attempts >= 1
 
 
 def test_review_r_critical_high_triggers_bounded_analysis_fix_loop(

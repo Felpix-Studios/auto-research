@@ -8,7 +8,6 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from auto_research.costing import canonical_stage_for_cost
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.validators import write_validated_sidecar
 
@@ -54,6 +53,14 @@ def _read_events(path: Path, run_id: str | None = None) -> list[dict]:
 
 
 def _aggregate_by_stage(events: list[dict]) -> dict[str, dict]:
+    """Aggregate event metrics keyed by the raw stage name that emitted them.
+
+    Previous behavior canonicalized sub-stages (`quality_gate_r1`,
+    `revise_paper_r1`, …) into parents (`manuscript_review_loop`), which made
+    `_write_run_report`'s per-stage table emit a dozen `$0.0000` rows for
+    sub-stages that had been rolled up. Keying by the raw stage gives one row
+    per actual claude call.
+    """
     agg: dict[str, dict] = defaultdict(
         lambda: {
             "duration_s": 0.0,
@@ -75,7 +82,7 @@ def _aggregate_by_stage(events: list[dict]) -> dict[str, dict]:
         }
     )
     for ev in events:
-        stage = canonical_stage_for_cost(ev.get("stage"))
+        stage = str(ev.get("stage") or "")
         if not stage:
             continue
         # claude_done is the legacy event name; claude_call_finished is the compact event.
@@ -184,6 +191,8 @@ def _write_run_report(
         lines.append(f"- **Error:** {state.error}")
     if state.manuscript_path:
         lines.append(f"- **Manuscript:** `{state.manuscript_path}`")
+    if state.manuscript_pdf_path:
+        lines.append(f"- **Manuscript PDF:** `{state.manuscript_pdf_path}`")
     lines += [
         "",
         "## Totals",
@@ -234,28 +243,29 @@ def _write_run_report(
         "| Stage | Duration (s) | Cost (USD) | Tokens in | Tokens out | Cache read | Cache created | Prompt chars | claude calls | Retries | Recovered | Reused | Salvaged | Artifact summaries | Created | Modified |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for stage in _STAGE_ORDER:
-        s = by_stage.get(stage, {})
+    # Order: known top-level stages first (in pipeline order), then any other
+    # raw stage names that emitted events, sorted by sub-stage round/position.
+    # Skip rows that have no recorded events at all.
+    ordered_stages = _ordered_stages_for_report(list(by_stage.keys()))
+    for stage in ordered_stages:
+        s = by_stage.get(stage)
+        if not s:
+            continue
+        if (
+            s.get("claude_calls", 0) == 0
+            and s.get("duration_s", 0.0) == 0.0
+            and s.get("artifact_summary_events", 0) == 0
+            and s.get("retry_events", 0) == 0
+            and s.get("recovered_events", 0) == 0
+        ):
+            # Empty rolled-up rows are noise; skip them.
+            continue
         lines.append(
             f"| {stage} | {s.get('duration_s', 0):.1f} | ${s.get('cost_usd', 0):.4f}"
             f" | {s.get('tokens_in', 0):,} | {s.get('tokens_out', 0):,}"
             f" | {s.get('cache_read_tokens', 0):,} | {s.get('cache_creation_tokens', 0):,}"
             f" | {s.get('prompt_chars', 0):,}"
             f" | {s.get('claude_calls', 0)}"
-            f" | {s.get('retry_events', 0)} | {s.get('recovered_events', 0)}"
-            f" | {s.get('checkpoint_reuses', 0)} | {s.get('artifact_salvages', 0)}"
-            f" | {s.get('artifact_summary_events', 0)}"
-            f" | {s.get('artifact_files_created', 0)} | {s.get('artifact_files_modified', 0)} |"
-        )
-    # Stages we may have run that aren't in the canonical order (e.g., per-paper ingest substages)
-    for stage in sorted(set(by_stage) - set(_STAGE_ORDER)):
-        s = by_stage[stage]
-        lines.append(
-            f"| {stage} | {s['duration_s']:.1f} | ${s['cost_usd']:.4f}"
-            f" | {s['tokens_in']:,} | {s['tokens_out']:,}"
-            f" | {s['cache_read_tokens']:,} | {s['cache_creation_tokens']:,}"
-            f" | {s.get('prompt_chars', 0):,}"
-            f" | {s['claude_calls']}"
             f" | {s.get('retry_events', 0)} | {s.get('recovered_events', 0)}"
             f" | {s.get('checkpoint_reuses', 0)} | {s.get('artifact_salvages', 0)}"
             f" | {s.get('artifact_summary_events', 0)}"
@@ -327,32 +337,67 @@ _STAGE_ORDER = [
     "research_design",
     "data_finder",
     "data_selection",
+    "data_finder_backtrack",
     "provider_docs_ipums",
     "data_resolver",
     "analysis_loop",
-    "analysis_r1",
-    "review_r_r1",
-    "analysis_r2",
-    "review_r_r2",
-    "analysis_r3",
-    "review_r_r3",
     "draft",
     "proofread_initial",
     "revise_proofread",
-    "quality_gate_r1",
-    "review_paper_r1",
+    "proofread_revise",
+    "manuscript_review_loop",
     "review_triage",
-    "revise_paper_r1",
-    "quality_gate_r2",
-    "review_paper_r2",
-    "revise_paper_r2",
-    "quality_gate_r3",
-    "review_paper_r3",
-    "revise_paper_r3",
+    "final_polish",
     "proofread_final",
+    "revise_proofread_final",
     "validate_bib",
+    "render_pdf",
     "report",
 ]
+
+
+def _ordered_stages_for_report(observed: list[str]) -> list[str]:
+    """Sort observed stages with known top-level stages in canonical pipeline order,
+    sub-rounds grouped under their parent, and any unknown names appended last.
+    """
+    parent_for: dict[str, str] = {
+        "analysis_loop": "analysis_loop",
+        "analysis_r": "analysis_loop",
+        "analysis_backtrack_r": "analysis_loop",
+        "review_r_r": "analysis_loop",
+        "r_review_summary": "analysis_loop",
+        "manuscript_review_loop": "manuscript_review_loop",
+        "quality_gate_r": "manuscript_review_loop",
+        "review_paper_r": "manuscript_review_loop",
+        "revise_paper_r": "manuscript_review_loop",
+        "review_triage": "manuscript_review_loop",
+    }
+
+    def sort_key(name: str) -> tuple[int, int, str]:
+        # First, find the parent in _STAGE_ORDER, if any.
+        parent = name
+        for prefix, mapped in parent_for.items():
+            if name == prefix or name.startswith(prefix):
+                parent = mapped
+                break
+        try:
+            parent_idx = _STAGE_ORDER.index(parent)
+        except ValueError:
+            parent_idx = len(_STAGE_ORDER)
+        # Within the same parent, place the parent name first then sub-rounds by digit.
+        sub_rank = 0
+        round_n = 0
+        if name != parent:
+            sub_rank = 1
+            digits = "".join(ch for ch in name if ch.isdigit())
+            if digits:
+                try:
+                    round_n = int(digits)
+                except ValueError:
+                    round_n = 0
+        return (parent_idx, sub_rank, f"{round_n:04d}_{name}")
+
+    return sorted(set(observed), key=sort_key)
 
 
 def _artifact_paths(workspace: Path) -> list[str]:
@@ -529,6 +574,10 @@ def _write_final_manifest(workspace: Path, state: RunState, emit) -> None:
                 [ArtifactRef(path=state.manuscript_path, kind="manuscript", required=True)]
                 if state.manuscript_path else []
             ),
+            *(
+                [ArtifactRef(path=state.manuscript_pdf_path, kind="manuscript_pdf", required=False)]
+                if state.manuscript_pdf_path else []
+            ),
         ],
         metrics={
             "sidecar_count": len(sidecars),
@@ -536,6 +585,7 @@ def _write_final_manifest(workspace: Path, state: RunState, emit) -> None:
         },
         payload={
             "manuscript_path": state.manuscript_path,
+            "manuscript_pdf_path": state.manuscript_pdf_path,
             "run_report_path": "run-report.md",
             "caveats_path": "CAVEATS.md",
             "validation_summary": sidecars,

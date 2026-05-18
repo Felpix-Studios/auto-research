@@ -36,6 +36,16 @@ Only recommend an empirical path if the data are public and automatable in this 
 Save the report to `quality_reports/data_exploration_<sanitized_topic>.md`.
 Also write the data-selection decision to `quality_reports/data_selection_<sanitized_topic>.json`
 with keys matching the structured data-selection schema.
+
+CRITICAL: Return only concrete, fully-substituted URLs. Do NOT include `{{year}}`,
+`{{quarter}}`, `{{date}}`, `{{yyyy}}`, or any other template-placeholder syntax in
+`source_url_or_path`, `fallback_candidates[].url`, or `candidate_datasets[].url`. If a
+source publishes one file per year, list each year separately under
+`candidate_datasets[]` with its own URL (the engine will probe each in order). If
+access requires authentication (IPUMS, IRS SOI restricted, etc.), surface that via
+`access_type='restricted'` and provide an `ipums_extract_request` or equivalent
+connector spec rather than a private URL. Provide at least 3 fallback candidates
+whenever possible — the engine will try each in order if the primary fails.
 {bounded_contract}
 {artifact_suffix}
 """
@@ -238,6 +248,22 @@ def _finish_data_selection(
 
     if not _is_public_automatable(selection):
         reason = str(selection.get("reasoning") or "No public, automatable dataset was selected.")
+        if state.research_track == "empirical":
+            # Empirical projects never silently rewrite as theoretical. Leave
+            # the (non-automatable) selection on disk so data_resolver's
+            # empirical loop can iterate candidates, attempt template
+            # expansion, and re-invoke /data-finder until a real source is
+            # verified. The user-facing contract is: empirical stays empirical.
+            emit.emit(
+                "info",
+                stage="data_finder",
+                message=(
+                    "selected dataset not automatable, but research_track=empirical; "
+                    "data_resolver will iterate candidates and re-invoke /data-finder until real data is verified"
+                ),
+                output_files=[str(selection_path.relative_to(workspace))],
+            )
+            return state
         fallback = workspace / "quality_reports" / f"data_fallback_{state.gap_topic_slug or 'topic'}.md"
         fallback.write_text(_render_fallback(selection, reason))
         state = spec_writer.write_fallback_spec(state, workspace, reason, emit)

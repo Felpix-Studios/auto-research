@@ -3,6 +3,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
@@ -124,7 +125,7 @@ def test_review_loop_runs_revise_after_transient_backtrack_failure(
             return SimpleNamespace(exit_code=0)
 
     runner = Runner()
-    budget = replace(get_budget("fast-and-dirty"), qa_rounds=1)
+    budget = replace(get_budget("fast-and-dirty"), qa_max_attempts=1)
 
     result = qa_loop.run(state, runner, budget, _emitter(ws))
 
@@ -161,7 +162,7 @@ def test_missing_paper_review_uses_quality_gate_as_revision_source(
     )
 
     class Runner:
-        prompts: list[str] = []
+        prompts: ClassVar[list[str]] = []
 
         def run(self, prompt, workspace, **kwargs):
             self.prompts.append(prompt)
@@ -169,7 +170,7 @@ def test_missing_paper_review_uses_quality_gate_as_revision_source(
             return SimpleNamespace(exit_code=0)
 
     runner = Runner()
-    qa_loop.run(state, runner, replace(get_budget("fast-and-dirty"), qa_rounds=1), _emitter(ws))
+    qa_loop.run(state, runner, replace(get_budget("fast-and-dirty"), qa_max_attempts=1), _emitter(ws))
 
     assert runner.prompts
     assert "quality_reports/quality_gate_test.md" in runner.prompts[0]
@@ -210,7 +211,7 @@ def test_failed_revise_with_manuscript_change_writes_recovered_summary(
             manuscript.write_text("\\documentclass{article}\n% changed before timeout\n")
             return SimpleNamespace(exit_code=-1, transient_class="idle_timeout_local")
 
-    qa_loop.run(state, Runner(), replace(get_budget("fast-and-dirty"), qa_rounds=1), _emitter(ws))
+    qa_loop.run(state, Runner(), replace(get_budget("fast-and-dirty"), qa_max_attempts=1), _emitter(ws))
 
     recovered = ws / "quality_reports" / "revision_summary_recovered_round_1.md"
     assert recovered.exists()

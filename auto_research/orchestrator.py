@@ -45,6 +45,7 @@ from auto_research.stages import (
     lit_review,
     polish,
     qa_loop,
+    render_pdf,
     research_design,
     spec_writer,
 )
@@ -66,6 +67,7 @@ STAGES: list[tuple[str, StageFn]] = [
     ("proofread_revise",         polish.proofread_revise),
     ("manuscript_review_loop",   qa_loop.run),
     ("final_polish",             polish.final_polish),
+    ("render_pdf",               render_pdf.run),
 ]
 
 STAGE_ALIASES: dict[str, set[str]] = {
@@ -256,6 +258,14 @@ def run(
             active_call_ref["active"] = replace_active_call(active, tool_calls=active.tool_calls + 1)
         elif event_type == "claude_call_finished":
             active_call_ref["active"] = None
+            try:
+                state.cost_usd += float(event.get("cost_usd") or 0.0)
+                state.tokens_in += int(event.get("tokens_in") or 0)
+                state.tokens_out += int(event.get("tokens_out") or 0)
+                state.cache_read_tokens += int(event.get("cache_read_tokens") or 0)
+                state.cache_creation_tokens += int(event.get("cache_creation_tokens") or 0)
+            except (TypeError, ValueError):
+                pass
 
         if event_type not in {
             "engine_start",

@@ -10,7 +10,7 @@ from auto_research.context_builder import build_context
 from auto_research.schemas import RESEARCH_DESIGN_SCHEMA
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stages import spec_writer
-from auto_research.user_context import append_context_to_prompt, context_text
+from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import write_validated_sidecar
 
 if TYPE_CHECKING:
@@ -61,11 +61,6 @@ LIT REVIEW REPORT
 {lit_review}
 ---
 
-USER CONTEXT
----
-{user_context}
----
-
 COMPACT SIDECAR CONTEXT
 ---
 {sidecar_context}
@@ -97,8 +92,7 @@ def run(
         spec=_read(spec_path, 30_000),
         summaries=_read(workspace / "quality_reports" / "paper_summaries.md", 20_000),
         lit_review=_read(lit_review_path, 20_000),
-        user_context=context_text(workspace)[:20_000],
-        sidecar_context=build_context(workspace, "research_design", markdown_excerpt_chars=2000),
+        sidecar_context=build_context(workspace, "research_design", markdown_excerpt_chars=0),
     )
     prompt = append_context_to_prompt(prompt, workspace)
 

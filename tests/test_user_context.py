@@ -34,6 +34,14 @@ def test_queued_message_is_available_as_prompt_suffix(tmp_path: Path):
     assert "focus on measurement error" in append_context_to_prompt("base prompt", ws)
 
 
+def test_empty_user_context_does_not_change_prompt(tmp_path: Path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    assert context_suffix(ws) == ""
+    assert append_context_to_prompt("base prompt", ws) == "base prompt"
+
+
 def test_uploaded_pdf_is_summarized_into_user_context(tmp_path: Path, monkeypatch):
     ws = tmp_path / "ws"
     create_workspace(ws, field="econ", author="A", project_name="P")

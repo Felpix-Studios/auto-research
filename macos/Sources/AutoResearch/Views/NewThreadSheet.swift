@@ -23,73 +23,75 @@ struct NewThreadSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("New Research Thread").font(.title3).bold()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("New Research Thread").font(.title3).bold()
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Name").bold()
-                TextField("Project name", text: $name)
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Field of study").bold()
-                FieldPicker(selection: $field, otherFieldText: $otherFieldText)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Effort").bold()
-                BudgetPicker(selection: $budget, costEstimates: settings.budgetCostEstimates)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Provider").bold()
-                providerPicker
-                if let reason = providerMode.availability(settings: settings).reason {
-                    Text(reason)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Kickstart").bold()
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Research Idea")
-                        .font(.callout.weight(.medium))
-                    TextField(
-                        "Did 2014–2019 minimum wage increases reduce restaurant employment in adjacent counties?",
-                        text: $researchIdea,
-                        axis: .vertical
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .lineLimit(3...6)
+                    Text("Name").bold()
+                    TextField("Project name", text: $name)
+                        .textFieldStyle(.roundedBorder)
                 }
 
-                FileDropZone(urls: $pdfURLs, title: "Drop PDF papers")
-            }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Field of study").bold()
+                    FieldPicker(selection: $field, otherFieldText: $otherFieldText)
+                }
 
-            Toggle("Start immediately after creating", isOn: $startAfterCreate)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Effort").bold()
+                    BudgetPicker(selection: $budget, costEstimates: settings.budgetCostEstimates)
+                }
 
-            if let err = errorMessage {
-                Text(err)
-                    .foregroundStyle(.red)
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Provider").bold()
+                    providerPicker
+                    if let reason = providerMode.availability(settings: settings).reason {
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
 
-            HStack {
-                Spacer()
-                Button("Cancel") { isPresented = false }
-                    .keyboardShortcut(.cancelAction)
-                Button(isCreating ? "Creating..." : "Create") { create() }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!canCreate)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Kickstart").bold()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Research Idea")
+                            .font(.callout.weight(.medium))
+                        TextField(
+                            "Did 2014–2019 minimum wage increases reduce restaurant employment in adjacent counties?",
+                            text: $researchIdea,
+                            axis: .vertical
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(3...6)
+                    }
+
+                    FileDropZone(urls: $pdfURLs, title: "Drop PDF papers")
+                }
+
+                Toggle("Start immediately after creating", isOn: $startAfterCreate)
+
+                if let err = errorMessage {
+                    Text(err)
+                        .foregroundStyle(.red)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack {
+                    Spacer()
+                    Button("Cancel") { isPresented = false }
+                        .keyboardShortcut(.cancelAction)
+                    Button(isCreating ? "Creating..." : "Create") { create() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!canCreate)
+                }
             }
+            .padding(20)
         }
-        .frame(minWidth: 720, minHeight: 760)
-        .padding(20)
+        .frame(minWidth: 560, idealWidth: 720, minHeight: 520, idealHeight: 760)
         .onAppear {
             field = settings.defaultField
             budget = settings.defaultBudgetMode
@@ -104,7 +106,7 @@ struct NewThreadSheet: View {
     }
 
     private var providerPicker: some View {
-        HStack(spacing: 8) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 8)], alignment: .leading, spacing: 8) {
             ForEach(ProviderMode.allCases) { mode in
                 let availability = mode.availability(settings: settings)
                 Button {
@@ -124,7 +126,7 @@ struct NewThreadSheet: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .frame(width: 145, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .frame(minHeight: 54)
                 }
                 .buttonStyle(.plain)

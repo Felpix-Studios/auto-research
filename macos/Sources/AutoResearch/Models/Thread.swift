@@ -19,6 +19,7 @@ final class ResearchThread: ObservableObject, Identifiable {
     @Published var tokensIn: Int = 0
     @Published var tokensOut: Int = 0
     @Published var manuscriptPath: String? = nil
+    @Published var manuscriptPdfPath: String? = nil
     @Published var error: String? = nil
     @Published var qualityGateScore: Int? = nil
     @Published var fatalFlawsCount: Int? = nil
@@ -110,6 +111,7 @@ final class ResearchThread: ObservableObject, Identifiable {
         assignIfChanged(\.tokensIn, diskState.tokensIn ?? 0)
         assignIfChanged(\.tokensOut, diskState.tokensOut ?? 0)
         assignIfChanged(\.manuscriptPath, diskState.manuscriptPath)
+        assignIfChanged(\.manuscriptPdfPath, diskState.manuscriptPdfPath)
         assignIfChanged(\.error, diskState.error)
         assignIfChanged(\.qualityGateScore, diskState.qualityGateScore)
         assignIfChanged(\.fatalFlawsCount, diskState.fatalFlawsCount)
@@ -332,11 +334,18 @@ final class ResearchThread: ObservableObject, Identifiable {
         NSWorkspace.shared.activateFileViewerSelecting([workspaceURL])
     }
 
-    /// Open the manuscript .tex/.qmd in the user's default app.
+    /// Open the manuscript. Prefers the rendered PDF (if `render_pdf` succeeded);
+    /// falls back to the `.tex` source when the PDF is missing or compile failed.
     func openManuscript() {
-        guard let rel = manuscriptPath else { return }
-        let abs = workspaceURL.appendingPathComponent(rel)
-        NSWorkspace.shared.open(abs)
+        let candidates: [String?] = [manuscriptPdfPath, manuscriptPath]
+        for rel in candidates {
+            guard let rel, !rel.isEmpty else { continue }
+            let abs = workspaceURL.appendingPathComponent(rel)
+            if FileManager.default.fileExists(atPath: abs.path) {
+                NSWorkspace.shared.open(abs)
+                return
+            }
+        }
     }
 
     func openArtifact(relativePath: String, revealInFinder: Bool) {
@@ -371,6 +380,9 @@ final class ResearchThread: ObservableObject, Identifiable {
                 status = .done
             }
             if let m = event.manuscriptPath { manuscriptPath = m }
+            // Re-read state.json so manuscriptPdfPath populates from the
+            // render_pdf stage that may have run just before engine_done.
+            refreshFromDisk()
         case "stage_start":
             currentStage = event.stage
             status = .running

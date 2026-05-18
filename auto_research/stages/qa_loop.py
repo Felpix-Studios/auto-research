@@ -45,8 +45,15 @@ def run(
     score: int | None = state.quality_gate_score
     fatal: int | None = state.fatal_flaws_count
     qa_state = _read_qa_state(workspace)
+    threshold = int(getattr(budget, "qa_score_threshold", 90) or 90)
+    max_attempts = int(getattr(budget, "qa_max_attempts", getattr(budget, "qa_rounds", 1)) or 1)
 
-    for round_idx in range(1, budget.qa_rounds + 1):
+    last_action_was_revise = False
+    last_triage: dict | None = None
+    round_idx = 0
+
+    while round_idx < max_attempts:
+        round_idx += 1
         current_hashes = _current_hashes(workspace, state)
         if round_idx > 1 and _unchanged_since_last_review(qa_state, current_hashes):
             _record_qa_state(workspace, qa_state, round_idx, current_hashes, stop_reason="inputs_unchanged")
@@ -55,7 +62,8 @@ def run(
                 stage="manuscript_review_loop",
                 message="review inputs unchanged since previous round; skipping remaining review loop",
             )
-            return state
+            last_action_was_revise = False
+            break
 
         qg_result = _run_quality_gate(runner, emit, workspace, paper_rel, round_idx)
         if len(qg_result) == 2:
@@ -67,7 +75,7 @@ def run(
             score = parsed_score
         if qg_fatal is not None:
             fatal = max(fatal or 0, qg_fatal)
-        quality_gate_requires_revision = _quality_gate_requires_revision(parsed_score, qg_fatal)
+        quality_gate_requires_revision = _quality_gate_requires_revision(parsed_score, qg_fatal, threshold)
 
         review_path, parsed_fatal = _run_review_paper(runner, emit, workspace, paper_rel, round_idx)
         if parsed_fatal is not None:
@@ -90,33 +98,43 @@ def run(
             if qg_fatal and qg_fatal > 0:
                 triage["fatal_flaws_count"] = max(_valid_count(triage.get("fatal_flaws_count"), 0) or 0, qg_fatal)
                 fatal = _valid_count(triage.get("fatal_flaws_count"), fatal)
-        revision_source = _select_revision_source(qg_report, review_path, triage, parsed_score=parsed_score, qg_fatal=qg_fatal)
+        revision_source = _select_revision_source(
+            qg_report, review_path, triage, parsed_score=parsed_score, qg_fatal=qg_fatal, threshold=threshold
+        )
 
         state.qa_rounds_run = round_idx
         state.quality_gate_score = score
         state.fatal_flaws_count = fatal
         current_hashes = _current_hashes(workspace, state)
         _write_review_manifest(state, workspace, emit, qg_report, review_path, triage, round_idx)
+        last_triage = triage
+        last_action_was_revise = False
 
         emit.emit(
             "qa_iteration",
+            stage="manuscript_review_loop",
             round=round_idx,
             score=score,
             fatal_flaws=fatal,
+            threshold=threshold,
             requires_new_data=bool(triage.get("requires_new_data")),
             requires_new_analysis=bool(triage.get("requires_new_analysis")),
         )
 
-        if not quality_gate_requires_revision and score is not None and score >= 90 and fatal == 0:
+        if not quality_gate_requires_revision and score is not None and score >= threshold and fatal == 0:
             _record_qa_state(workspace, qa_state, round_idx, current_hashes, triage=triage, stop_reason="quality_converged")
             emit.emit("info", stage="manuscript_review_loop", message=f"review loop converged at round {round_idx}")
-            return state
+            # State is already up-to-date with the post-QG measurement, but per
+            # the plan §B2 we still run one terminal verification pass for
+            # uniform telemetry (and to catch any flaw missed in this round's
+            # report).
+            break
 
         needs_backtrack = bool(triage.get("requires_new_data")) or bool(triage.get("requires_new_analysis"))
         if round_idx >= 1 and triage.get("revision_needed") is False and not needs_backtrack:
             _record_qa_state(workspace, qa_state, round_idx, current_hashes, triage=triage, stop_reason="revision_not_needed")
             emit.emit("info", stage="manuscript_review_loop", message="review triage says no revision needed; stopping loop")
-            return state
+            break
 
         state = _maybe_backtrack(
             state,
@@ -140,7 +158,7 @@ def run(
                 output_files=[str(artifact.relative_to(workspace))],
             )
             emit.emit("info", stage="manuscript_review_loop", message="no paper_review_*.md or quality_gate_*.md to feed /revise-paper; stopping loop")
-            return state
+            break
 
         if review_path is None and revision_source == qg_report:
             emit.emit(
@@ -207,18 +225,122 @@ def run(
                 message="revise-paper did not change the manuscript; stopping review loop with caveat",
                 output_files=[str(artifact.relative_to(workspace))],
             )
-            return state
+            last_action_was_revise = False
+            break
         _record_qa_state(workspace, qa_state, round_idx, _current_hashes(workspace, state), triage=triage)
+        last_action_was_revise = True
 
-        if round_idx == budget.qa_rounds:
-            _record_qa_state(workspace, qa_state, round_idx, _current_hashes(workspace, state), triage=triage, stop_reason="max_rounds")
+        if round_idx >= max_attempts:
+            _record_qa_state(workspace, qa_state, round_idx, _current_hashes(workspace, state), triage=triage, stop_reason="max_attempts")
             emit.emit(
                 "info",
                 stage="manuscript_review_loop",
-                message=f"review loop hit max rounds ({budget.qa_rounds}); proceeding with caveats",
+                message=(
+                    f"review loop hit max attempts ({max_attempts}) without converging "
+                    f"(score={score}, fatal={fatal}, threshold={threshold}); "
+                    "running final verification pass"
+                ),
             )
-            return state
+            # Fall through to the final verification below.
 
+    # Mandatory final verification pass — always update state with the latest
+    # manuscript's QG score and fatal-flaw count, even if convergence was
+    # already declared. See plan §B2.
+    state = _run_final_verification(
+        state,
+        runner,
+        budget,
+        emit,
+        workspace,
+        paper_rel,
+        last_triage=last_triage,
+        last_action_was_revise=last_action_was_revise,
+        max_attempt=round_idx if round_idx > 0 else 1,
+    )
+    return state
+
+
+def _run_final_verification(
+    state: RunState,
+    runner: ClaudeRunner,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+    workspace: Path,
+    paper_rel: str,
+    *,
+    last_triage: dict | None,
+    last_action_was_revise: bool,
+    max_attempt: int,
+) -> RunState:
+    """Re-measure QG score + fatal flaws on the current manuscript.
+
+    Always runs after the main loop, regardless of how the loop exited. This
+    guarantees state.quality_gate_score and state.fatal_flaws_count reflect the
+    latest revision rather than a pre-revision snapshot.
+    """
+    threshold = int(getattr(budget, "qa_score_threshold", 90) or 90)
+    final_round_label = max_attempt + 1 if last_action_was_revise else max_attempt
+
+    qg_result = _run_quality_gate(runner, emit, workspace, paper_rel, final_round_label)
+    if len(qg_result) == 2:
+        qg_report, parsed_score = qg_result
+        qg_fatal = _parse_fatal_flaws(qg_report)
+    else:
+        qg_report, parsed_score, qg_fatal = qg_result
+    review_path, parsed_fatal = _run_review_paper(runner, emit, workspace, paper_rel, final_round_label)
+
+    score = parsed_score if parsed_score is not None else state.quality_gate_score
+    fatal = max(parsed_fatal or 0, qg_fatal or 0) if (parsed_fatal is not None or qg_fatal is not None) else state.fatal_flaws_count
+
+    triage = _triage_review(
+        runner,
+        emit,
+        workspace,
+        qg_report,
+        review_path,
+        round_idx=final_round_label,
+        parsed_score=score,
+        parsed_fatal=fatal,
+    )
+    score = _valid_score(triage.get("quality_score"), score)
+    fatal = _valid_count(triage.get("fatal_flaws_count"), fatal)
+
+    state.quality_gate_score = score
+    state.fatal_flaws_count = fatal
+    _write_review_manifest(state, workspace, emit, qg_report, review_path, triage, final_round_label)
+
+    qa_state = _read_qa_state(workspace)
+    # Pass stop_reason=None so the top-level "why did the loop stop" reason
+    # (e.g. "quality_converged", "max_attempts") set by the main loop is
+    # preserved. The final verification is a procedural re-measurement, not a
+    # stop condition.
+    _record_qa_state(
+        workspace,
+        qa_state,
+        final_round_label,
+        _current_hashes(workspace, state),
+        triage=triage,
+        stop_reason=None,
+    )
+
+    emit.emit(
+        "qa_iteration",
+        stage="manuscript_review_loop",
+        round=final_round_label,
+        score=score,
+        fatal_flaws=fatal,
+        threshold=threshold,
+        requires_new_data=bool(triage.get("requires_new_data")),
+        requires_new_analysis=bool(triage.get("requires_new_analysis")),
+        final_verification=True,
+    )
+    emit.emit(
+        "info",
+        stage="manuscript_review_loop",
+        message=(
+            f"final verification complete: score={score}, fatal_flaws={fatal}, threshold={threshold}"
+        ),
+    )
     return state
 
 
@@ -777,8 +899,8 @@ def _valid_count(value: object, fallback: int | None) -> int | None:
     return count if count >= 0 else fallback
 
 
-def _quality_gate_requires_revision(score: int | None, fatal: int | None) -> bool:
-    return (score is not None and score < 90) or (fatal is not None and fatal > 0)
+def _quality_gate_requires_revision(score: int | None, fatal: int | None, threshold: int = 90) -> bool:
+    return (score is not None and score < threshold) or (fatal is not None and fatal > 0)
 
 
 def _select_revision_source(
@@ -788,11 +910,12 @@ def _select_revision_source(
     *,
     parsed_score: int | None,
     qg_fatal: int | None,
+    threshold: int = 90,
 ) -> Path | None:
     if review_path is not None:
         return review_path
     if qg_report is not None and (
-        _quality_gate_requires_revision(parsed_score, qg_fatal)
+        _quality_gate_requires_revision(parsed_score, qg_fatal, threshold)
         or bool(triage.get("revision_needed"))
     ):
         return qg_report

@@ -21,6 +21,7 @@ struct ThreadDiskState: Decodable, Equatable {
     let resumeMarkdownPath: String?
     let userContextRevision: Int?
     let manuscriptPath: String?
+    let manuscriptPdfPath: String?
     let gapTopic: String?
 
     enum CodingKeys: String, CodingKey {
@@ -44,6 +45,7 @@ struct ThreadDiskState: Decodable, Equatable {
         case resumeMarkdownPath = "resume_markdown_path"
         case userContextRevision = "user_context_revision"
         case manuscriptPath = "manuscript_path"
+        case manuscriptPdfPath = "manuscript_pdf_path"
         case gapTopic = "gap_topic"
     }
 

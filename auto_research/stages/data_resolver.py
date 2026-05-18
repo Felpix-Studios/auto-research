@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from auto_research.credentials import CredentialRequired
 from auto_research.data_sources import ipums
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stages import data_acquirer, provider_docs, spec_writer
@@ -38,6 +41,13 @@ DATA_EXTENSIONS = {
     ".dat",
 }
 
+# Hard safety cap on candidate-and-redo attempts to avoid runaway loops if the
+# model keeps returning the same broken sources. 50 attempts is far beyond what
+# a healthy run needs but guards against pathological cases.
+DATA_ACQUISITION_HARD_CAP = 50
+
+URL_TEMPLATE_PATTERN = re.compile(r"\{([a-zA-Z][a-zA-Z0-9_]*)\}")
+
 
 @dataclass(frozen=True)
 class ProbeResult:
@@ -45,6 +55,18 @@ class ProbeResult:
     reason: str
     status_code: int | None = None
     content_type: str | None = None
+    resolved_url: str | None = None  # concrete URL that actually worked, if a template was expanded
+
+
+@dataclass
+class Candidate:
+    """One dataset access candidate to try (primary or fallback)."""
+
+    name: str
+    url: str
+    source_kind: str = ""
+    access_type: str = ""
+    ipums_extract_request: dict[str, Any] | None = None
 
 
 def run(
@@ -87,7 +109,7 @@ def _resolve_selection(
     workspace: Path,
     selection: dict[str, Any],
     *,
-    allow_redo: bool,
+    allow_redo: bool,  # kept for signature compat with older callers; ignored for empirical
 ) -> RunState:
     if state.used_theoretical_fallback or state.research_track == "theoretical":
         state.real_data_verified = False
@@ -95,6 +117,204 @@ def _resolve_selection(
         _write_data_access_manifest(state, workspace, emit, status="skipped", real_data_verified=False)
         return state
 
+    if state.research_track == "empirical":
+        return _resolve_selection_empirical(state, runner, budget, emit, workspace, selection)
+
+    # Legacy path: research_track not explicitly empirical. Best-effort one-shot probe.
+    return _resolve_selection_legacy(state, runner, budget, emit, workspace, selection, allow_redo=allow_redo)
+
+
+def _resolve_selection_empirical(
+    state: RunState,
+    runner: ClaudeRunner,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+    workspace: Path,
+    selection: dict[str, Any],
+) -> RunState:
+    """Unbounded retry loop for empirical projects.
+
+    Iterates every candidate in the current selection (primary + fallback +
+    candidate_datasets). If all fail, re-invokes `/data-finder` with the full
+    history of attempted URLs and asks for fresh sources. Never calls
+    `spec_writer.write_fallback_spec()` — theoretical fallback is impossible for
+    empirical projects per the engine contract.
+    """
+    attempted: set[str] = set(state.data_urls_attempted or [])
+    last_probe: ProbeResult | None = None
+    failure_history: list[dict[str, Any]] = []
+
+    while True:
+        if state.data_acquisition_attempts >= DATA_ACQUISITION_HARD_CAP:
+            # This should be unreachable in normal operation; the cap protects
+            # against runaway loops where the model keeps returning identical
+            # broken URLs.
+            return _fail_real_data(
+                state,
+                workspace,
+                emit,
+                reason=(
+                    f"Hard safety cap of {DATA_ACQUISITION_HARD_CAP} data acquisition attempts reached; "
+                    "every attempted source failed. Investigate logs and restart with adjusted spec."
+                ),
+                selection=selection,
+                probe=last_probe,
+                force_empirical_fail=True,
+            )
+
+        attempts_this_iteration = 0
+        for candidate in _build_candidates(selection):
+            if not candidate.url:
+                continue
+            if candidate.url in attempted:
+                continue
+            attempted.add(candidate.url)
+            state.data_urls_attempted = sorted(attempted)
+            state.data_acquisition_attempts += 1
+            attempts_this_iteration += 1
+
+            emit.emit(
+                "data_acquisition_attempt",
+                stage="data_resolver",
+                attempt=state.data_acquisition_attempts,
+                candidate_name=candidate.name,
+                source_url_or_path=candidate.url,
+                source_kind=candidate.source_kind,
+                access_type=candidate.access_type,
+            )
+
+            if candidate.ipums_extract_request is not None and (
+                _should_try_ipums_first(selection) or "ipums" in candidate.source_kind.lower()
+            ):
+                try:
+                    return _resolve_ipums(state, runner, budget, emit, workspace, selection, candidate.ipums_extract_request)
+                except CredentialRequired:
+                    # Credential-required is unrecoverable here — surface it to the
+                    # orchestrator's pause-for-credential path.
+                    raise
+                except (OSError, RuntimeError, ValueError) as e:
+                    # Recoverable failures: record and try the next candidate.
+                    failure_history.append({
+                        "url_or_request": candidate.name,
+                        "ipums": True,
+                        "reason": f"IPUMS extract failed: {e}",
+                    })
+                    last_probe = ProbeResult(False, f"IPUMS extract failed: {e}")
+                    emit.emit(
+                        "data_access_blocked",
+                        stage="data_resolver",
+                        source_url_or_path=candidate.name,
+                        source_kind=candidate.source_kind,
+                        message=str(e),
+                    )
+                    continue
+
+            emit.emit(
+                "data_access_probe_started",
+                stage="data_resolver",
+                source_url_or_path=candidate.url,
+                source_kind=candidate.source_kind,
+            )
+            probe = _probe_source(workspace, candidate.url, access_type=candidate.access_type)
+            last_probe = probe
+            emit.emit(
+                "data_access_probe_finished",
+                stage="data_resolver",
+                source_url_or_path=candidate.url,
+                source_kind=candidate.source_kind,
+                ok=probe.ok,
+                status_code=probe.status_code,
+                content_type=probe.content_type,
+                message=probe.reason,
+                resolved_url=probe.resolved_url,
+            )
+            if probe.ok:
+                resolved = probe.resolved_url or candidate.url
+                state.data_access_status = "ok"
+                state.real_data_verified = True
+                state.data_available = True
+                state.data_automatable = True
+                state.data_source = resolved
+                _write_data_access_manifest(
+                    state,
+                    workspace,
+                    emit,
+                    status="ok",
+                    real_data_verified=True,
+                    primary_source=candidate.url,
+                    resolved_source=resolved,
+                    probe=probe,
+                )
+                return state
+
+            failure_history.append({
+                "url_or_request": candidate.url,
+                "candidate": candidate.name,
+                "status_code": probe.status_code,
+                "reason": probe.reason,
+            })
+            emit.emit(
+                "data_access_blocked",
+                stage="data_resolver",
+                source_url_or_path=candidate.url,
+                source_kind=candidate.source_kind,
+                status_code=probe.status_code,
+                message=probe.reason,
+            )
+
+        # Every candidate in the current selection failed (or every candidate was
+        # already in the attempted set). Count this as an attempt for the safety
+        # cap so a stuck data_finder can't busy-spin indefinitely.
+        if attempts_this_iteration == 0:
+            state.data_acquisition_attempts += 1
+        # Re-invoke data_finder with the full failure history and ask for fresh
+        # sources. This loops without bound for empirical projects until either a
+        # source verifies or the safety cap is hit.
+        state.data_search_redos_run += 1
+        emit.emit(
+            "data_search_redo_started",
+            stage="data_resolver",
+            attempt=state.data_search_redos_run,
+            attempts_total=state.data_acquisition_attempts,
+            message=(
+                f"all {len(failure_history)} candidate sources failed; re-invoking /data-finder "
+                f"with full attempted-URL history (no fallback to theoretical for empirical projects)"
+            ),
+        )
+        extra_context = _redo_context_with_history(selection, failure_history, attempted)
+        state = data_acquirer.run(
+            state,
+            runner,
+            budget,
+            emit,
+            extra_context=extra_context,
+            backtrack=True,
+        )
+        emit.emit(
+            "data_search_redo_finished",
+            stage="data_resolver",
+            attempt=state.data_search_redos_run,
+            data_selection_path=state.data_selection_path,
+        )
+        replacement = _load_selection(workspace, state.data_selection_path)
+        if replacement is None:
+            # data_finder produced no usable selection; loop with same selection but
+            # bumped history so we don't busy-spin against an empty result.
+            continue
+        selection = replacement
+
+
+def _resolve_selection_legacy(
+    state: RunState,
+    runner: ClaudeRunner,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+    workspace: Path,
+    selection: dict[str, Any],
+    *,
+    allow_redo: bool,
+) -> RunState:
+    """Original best-effort one-shot probe behavior for non-empirical projects."""
     ipums_request = _find_ipums_extract_request(selection)
     if ipums_request is not None and _should_try_ipums_first(selection):
         return _resolve_ipums(state, runner, budget, emit, workspace, selection, ipums_request)
@@ -116,13 +336,15 @@ def _resolve_selection(
         status_code=probe.status_code,
         content_type=probe.content_type,
         message=probe.reason,
+        resolved_url=probe.resolved_url,
     )
     if probe.ok:
+        resolved = probe.resolved_url or source
         state.data_access_status = "ok"
         state.real_data_verified = True
         state.data_available = True
         state.data_automatable = True
-        state.data_source = source or state.data_source
+        state.data_source = resolved or state.data_source
         _write_data_access_manifest(
             state,
             workspace,
@@ -130,7 +352,7 @@ def _resolve_selection(
             status="ok",
             real_data_verified=True,
             primary_source=source,
-            resolved_source=source,
+            resolved_source=resolved,
             probe=probe,
         )
         return state
@@ -173,7 +395,7 @@ def _resolve_selection(
         )
         replacement = _load_selection(workspace, state.data_selection_path)
         if replacement is not None:
-            return _resolve_selection(
+            return _resolve_selection_legacy(
                 state,
                 runner,
                 budget,
@@ -193,6 +415,87 @@ def _resolve_selection(
         ),
         selection=selection,
         probe=probe,
+    )
+
+
+def _build_candidates(selection: dict[str, Any]) -> list[Candidate]:
+    """Flatten the selection into an ordered list of access candidates.
+
+    Primary (`source_url_or_path` + `ipums_extract_request`) first, then
+    `fallback_candidates`, then `candidate_datasets`. Each candidate's URL may
+    still contain `{year}`-style placeholders; `_probe_source` handles
+    expansion.
+    """
+    out: list[Candidate] = []
+    primary_url = str(selection.get("source_url_or_path") or "").strip()
+    primary_ipums = selection.get("ipums_extract_request") if isinstance(
+        selection.get("ipums_extract_request"), dict
+    ) else None
+    primary_name = str(selection.get("best_dataset") or primary_url or "primary").strip()
+    if primary_url or primary_ipums:
+        out.append(
+            Candidate(
+                name=primary_name,
+                url=primary_url,
+                source_kind=str(selection.get("source_kind") or ""),
+                access_type=str(selection.get("access_type") or ""),
+                ipums_extract_request=primary_ipums,
+            )
+        )
+
+    for key in ("fallback_candidates", "candidate_datasets"):
+        for item in selection.get(key) or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or item.get("source_url_or_path") or "").strip()
+            ipums_req = item.get("ipums_extract_request") if isinstance(
+                item.get("ipums_extract_request"), dict
+            ) else None
+            if not url and not ipums_req:
+                continue
+            name = str(item.get("name") or item.get("best_dataset") or url or key).strip()
+            out.append(
+                Candidate(
+                    name=name,
+                    url=url,
+                    source_kind=str(item.get("source_kind") or ""),
+                    access_type=str(item.get("access_type") or ""),
+                    ipums_extract_request=ipums_req,
+                )
+            )
+    return out
+
+
+def _redo_context_with_history(
+    selection: dict[str, Any],
+    failure_history: list[dict[str, Any]],
+    attempted: set[str],
+) -> str:
+    history_lines: list[str] = ["URLs already probed and rejected (do NOT recommend any of these again):"]
+    for url in sorted(attempted):
+        # Find the latest failure reason for this URL, if recorded.
+        reason = next(
+            (
+                f.get("reason") or "(no reason recorded)"
+                for f in reversed(failure_history)
+                if f.get("url_or_request") == url
+            ),
+            "(no reason recorded)",
+        )
+        history_lines.append(f"- {url}\n  reason: {reason}")
+    return (
+        "Every candidate dataset from the prior selection failed verification. The engine "
+        "must obtain real, public, automatable data for this empirical project. Do NOT "
+        "recommend a theoretical fallback. Return at least one fresh source not in the "
+        "attempted-URLs list below. Return fully-substituted concrete URLs — DO NOT "
+        "include `{year}`, `{quarter}`, `{date}`, or any other template placeholder. If "
+        "a source publishes one file per year, list each year explicitly under "
+        "`candidate_datasets[]` with its own URL. If access requires authentication, "
+        "use `access_type='restricted'` and provide an `ipums_extract_request` or "
+        "equivalent connector spec rather than a private URL.\n\n"
+        + "\n".join(history_lines)
+        + "\n\nPrevious data selection JSON:\n"
+        + json.dumps(selection, indent=2, sort_keys=True)[:6_000]
     )
 
 
@@ -249,13 +552,58 @@ def _resolve_ipums(
     return state
 
 
+def _expand_url_template(url: str) -> list[str]:
+    """Expand `{year}`/`{quarter}`/`{yyyy}` placeholders into concrete URL variants.
+
+    Returns a non-empty list. If no recognized placeholder exists, returns `[url]`
+    unchanged. If a placeholder is recognized, returns the cartesian product of all
+    substitutions (most-recent-first for years, ascending for quarters).
+    """
+    placeholders = URL_TEMPLATE_PATTERN.findall(url)
+    if not placeholders:
+        return [url]
+
+    current_year = datetime.now(UTC).year
+
+    substitutions: dict[str, list[str]] = {}
+    for placeholder in placeholders:
+        lower = placeholder.lower()
+        if lower in {"year", "yyyy", "yr"}:
+            substitutions[placeholder] = [str(y) for y in range(current_year - 1, current_year - 8, -1)]
+        elif lower in {"quarter", "qtr", "q"}:
+            substitutions[placeholder] = ["1", "2", "3", "4"]
+        elif lower in {"month", "mm"}:
+            substitutions[placeholder] = [f"{m:02d}" for m in range(1, 13)]
+        else:
+            # Unknown placeholder — refuse to expand. Return original; probe will fail.
+            return [url]
+
+    expansions = [url]
+    for placeholder, values in substitutions.items():
+        next_expansions: list[str] = []
+        for variant in expansions:
+            for value in values:
+                next_expansions.append(variant.replace("{" + placeholder + "}", value))
+        expansions = next_expansions
+    return expansions
+
+
+def _has_template_placeholders(url: str) -> bool:
+    return bool(URL_TEMPLATE_PATTERN.search(url))
+
+
 def _probe_source(workspace: Path, source: str, *, access_type: str) -> ProbeResult:
     source = source.strip()
     if not source:
         return ProbeResult(False, "No source URL or local path was selected.")
     parsed = urllib.parse.urlparse(source)
     if parsed.scheme in {"http", "https"}:
-        return _probe_http(source, access_type=access_type)
+        return _probe_http_with_template(source, access_type=access_type)
+    if _has_template_placeholders(source):
+        return ProbeResult(
+            False,
+            f"Local data path contains unresolved placeholder: {source}",
+        )
     path = Path(source)
     if not path.is_absolute():
         path = Path(workspace) / path
@@ -264,6 +612,42 @@ def _probe_source(workspace: Path, source: str, *, access_type: str) -> ProbeRes
     if path.is_file() and path.stat().st_size <= 0:
         return ProbeResult(False, f"Local data file is empty: {source}")
     return ProbeResult(True, "Local data path exists and is non-empty.")
+
+
+def _probe_http_with_template(url: str, *, access_type: str) -> ProbeResult:
+    """Probe an HTTP URL; if it contains `{year}`-style placeholders, try expansions."""
+    if not _has_template_placeholders(url):
+        return _probe_http(url, access_type=access_type)
+    variants = _expand_url_template(url)
+    if variants == [url]:
+        # Unknown placeholder — caller should retry data_finder; report this clearly.
+        return ProbeResult(
+            False,
+            f"URL contains unresolved placeholder(s): {url} — data_finder must return concrete URLs.",
+        )
+    last_result: ProbeResult | None = None
+    for concrete in variants:
+        result = _probe_http(concrete, access_type=access_type)
+        if result.ok:
+            return ProbeResult(
+                True,
+                f"HTTP source is reachable via template expansion: {concrete}",
+                result.status_code,
+                result.content_type,
+                resolved_url=concrete,
+            )
+        last_result = result
+    if last_result is None:
+        return ProbeResult(False, f"No template variants probed for {url}.")
+    return ProbeResult(
+        False,
+        (
+            f"URL template '{url}' had no reachable variants among "
+            f"{len(variants)} substitutions; last reason: {last_result.reason}"
+        ),
+        last_result.status_code,
+        last_result.content_type,
+    )
 
 
 def _probe_http(url: str, *, access_type: str) -> ProbeResult:
@@ -383,7 +767,16 @@ def _fail_real_data(
     reason: str,
     selection: dict[str, Any] | None = None,
     probe: ProbeResult | None = None,
+    force_empirical_fail: bool = False,
 ) -> RunState:
+    """Record a data-access failure.
+
+    For empirical projects we never silently rewrite the spec as theoretical
+    (see plan §A3). `force_empirical_fail=True` is used by the hard safety cap
+    path: the empirical track stays empirical and the run finishes the data
+    stage in a failed state so downstream stages skip analysis but the
+    manuscript preserves the empirical framing with explicit caveats.
+    """
     state.real_data_verified = False
     state.data_access_status = "failed"
     state.data_automatable = False
@@ -428,6 +821,11 @@ def _fail_real_data(
         message=reason,
         output_files=[report.relative_to(workspace).as_posix()],
     )
+    if force_empirical_fail or state.research_track == "empirical":
+        # Empirical projects never rewrite the spec as theoretical. The manuscript
+        # will still be drafted from the empirical spec, with the access failure
+        # surfaced as a caveat.
+        return state
     return spec_writer.write_fallback_spec(state, workspace, reason, emit)
 
 

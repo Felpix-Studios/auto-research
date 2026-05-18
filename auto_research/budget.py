@@ -19,7 +19,8 @@ class BudgetConfig:
     name: str
     lit_review_fanout: int
     lit_review_plan: LitReviewPlan
-    qa_rounds: int
+    qa_max_attempts: int
+    qa_score_threshold: int
     analysis_rounds: int
     data_backtracks: int
     data_search_redos: int
@@ -32,12 +33,18 @@ class BudgetConfig:
     rigor_hint: str
     description: str
 
+    @property
+    def qa_rounds(self) -> int:
+        """Back-compat alias: number of allowed manuscript-review revision attempts."""
+        return self.qa_max_attempts
+
 
 SONNET_46 = "claude-sonnet-4-6"
 OPUS_47 = "claude-opus-4-7"
 COMMON_ANALYSIS_REPAIR_ATTEMPTS = 1
 COMMON_DATA_BACKTRACKS = 1
 COMMON_DATA_SEARCH_REDOS = 1
+QA_SCORE_THRESHOLD_DEFAULT = 90
 
 
 # Display names ("Low" / "Medium" / "High") must stay in sync with Swift BudgetMode.displayName.
@@ -58,7 +65,8 @@ BUDGETS: dict[str, BudgetConfig] = {
                 "In total, you should deploy 3 librarian agents."
             ),
         ),
-        qa_rounds=1,
+        qa_max_attempts=3,
+        qa_score_threshold=QA_SCORE_THRESHOLD_DEFAULT,
         analysis_rounds=COMMON_ANALYSIS_REPAIR_ATTEMPTS,
         data_backtracks=COMMON_DATA_BACKTRACKS,
         data_search_redos=COMMON_DATA_SEARCH_REDOS,
@@ -69,7 +77,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         analysis_model=SONNET_46,
         writing_model=SONNET_46,
         rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
-        description="Low - 3 lit-review librarian agents, 1 review-revise loop, lean reasoning profile for all workflow calls.",
+        description="Low - 3 lit-review librarian agents, up to 3 review-revise attempts, lean reasoning profile for all workflow calls.",
     ),
     "caffeinated-post-doc": BudgetConfig(
         key="caffeinated-post-doc",
@@ -88,7 +96,8 @@ BUDGETS: dict[str, BudgetConfig] = {
                 "In total, you should deploy 4 librarian agents."
             ),
         ),
-        qa_rounds=2,
+        qa_max_attempts=5,
+        qa_score_threshold=QA_SCORE_THRESHOLD_DEFAULT,
         analysis_rounds=COMMON_ANALYSIS_REPAIR_ATTEMPTS,
         data_backtracks=COMMON_DATA_BACKTRACKS,
         data_search_redos=COMMON_DATA_SEARCH_REDOS,
@@ -99,7 +108,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         analysis_model=OPUS_47,
         writing_model=OPUS_47,
         rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
-        description="Medium - 4 lit-review librarian agents, 2 review-revise loops, deeper reasoning for data analysis and drafting; standard profile elsewhere.",
+        description="Medium - 4 lit-review librarian agents, up to 5 review-revise attempts, deeper reasoning for data analysis and drafting; standard profile elsewhere.",
     ),
     "tenure-track-professor": BudgetConfig(
         key="tenure-track-professor",
@@ -118,7 +127,8 @@ BUDGETS: dict[str, BudgetConfig] = {
                 "1 agent doing forwards citation chain on them."
             ),
         ),
-        qa_rounds=3,
+        qa_max_attempts=8,
+        qa_score_threshold=QA_SCORE_THRESHOLD_DEFAULT,
         analysis_rounds=COMMON_ANALYSIS_REPAIR_ATTEMPTS,
         data_backtracks=COMMON_DATA_BACKTRACKS,
         data_search_redos=COMMON_DATA_SEARCH_REDOS,
@@ -129,7 +139,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         analysis_model=OPUS_47,
         writing_model=OPUS_47,
         rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
-        description="High - 5 lit-review librarian agents, 3 review-revise loops, deeper reasoning profile for all workflow calls.",
+        description="High - 5 lit-review librarian agents, up to 8 review-revise attempts, deeper reasoning profile for all workflow calls.",
     ),
 }
 
