@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import signal
 import threading
 import time
 from collections.abc import Callable
+from enum import Enum
 from os import environ
 from pathlib import Path
 from uuid import uuid4
@@ -32,6 +34,11 @@ from auto_research.costing import (
 )
 from auto_research.credentials import CredentialRequired
 from auto_research.events import EventEmitter
+from auto_research.plugin_bundle import (
+    PluginBundleInfo,
+    PluginSourceMode,
+    validate_plugin_bundle,
+)
 from auto_research.reporters import final_report
 from auto_research.runners.base import ModelRunner, ProviderMode, normalize_provider_mode
 from auto_research.runners.factory import create_runner
@@ -45,12 +52,11 @@ from auto_research.stages import (
     lit_review,
     polish,
     qa_loop,
-    render_pdf,
     research_design,
     spec_writer,
 )
 from auto_research.state import RunState, ThreadStatus, utcnow_iso
-from auto_research.workspace import ensure_codex_plugin_settings, ensure_plugin_settings
+from auto_research.workspace import ensure_plugin_bundle_settings, ensure_plugin_settings
 
 StageFn = Callable[[RunState, ModelRunner, BudgetConfig, EventEmitter], RunState]
 
@@ -67,7 +73,6 @@ STAGES: list[tuple[str, StageFn]] = [
     ("proofread_revise",         polish.proofread_revise),
     ("manuscript_review_loop",   qa_loop.run),
     ("final_polish",             polish.final_polish),
-    ("render_pdf",               render_pdf.run),
 ]
 
 STAGE_ALIASES: dict[str, set[str]] = {
@@ -77,8 +82,15 @@ STAGE_ALIASES: dict[str, set[str]] = {
     "data_resolver": {"data_access"},
     "analysis_loop": {"analysis"},
     "manuscript_review_loop": {"qa_loop"},
-    "final_polish": {"polish"},
+    "final_polish": {"polish", "render_pdf"},
 }
+
+
+class EmpiricalRetryDecision(Enum):
+    DONE = "done"
+    RERUN_DATA = "rerun_data"
+    RERUN_ANALYSIS = "rerun_analysis"
+    NEEDS_ATTENTION = "needs_attention"
 
 _AUTH_HINT_FRAGMENTS = (
     "websearch",
@@ -151,6 +163,51 @@ REQUIRED_SLASH_COMMANDS = {
 }
 
 
+def _plugin_adapter_mode(provider_mode: ProviderMode, bundle: PluginBundleInfo) -> str:
+    if provider_mode == ProviderMode.CLAUDE_CODE_CLI and bundle.source_mode == PluginSourceMode.INSTALLED:
+        return "installed_native_plugin"
+    return "bundled_prompt_adapter"
+
+
+def _emit_plugin_bundle_events(emit: EventEmitter, bundle: PluginBundleInfo) -> None:
+    requested = bundle.requested_source_mode or bundle.source_mode
+    if requested == PluginSourceMode.INSTALLED and bundle.source_mode == PluginSourceMode.BUNDLED:
+        emit.emit(
+            "plugin_installed_override_missing",
+            requested_source_mode=requested.value,
+            fallback_source_mode=bundle.source_mode.value,
+            fallback_reason=bundle.fallback_reason,
+            plugin_source_path=str(bundle.root),
+        )
+    emit.emit(
+        "plugin_bundle_resolved",
+        name=bundle.name,
+        version=bundle.version,
+        source_mode=bundle.source_mode.value,
+        requested_source_mode=requested.value,
+        source_path=str(bundle.root),
+        tree_hash=bundle.tree_hash,
+        canonical_provider=bundle.canonical_provider,
+        fallback_reason=bundle.fallback_reason,
+    )
+    issues = validate_plugin_bundle(bundle.root)
+    emit.emit(
+        "plugin_bundle_validated",
+        name=bundle.name,
+        version=bundle.version,
+        source_path=str(bundle.root),
+        valid=not any(issue.severity == "error" for issue in issues),
+        issues=[issue.__dict__ for issue in issues],
+    )
+    emit.emit(
+        "plugin_bundle_materialized",
+        name=bundle.name,
+        version=bundle.version,
+        materialized_path=".auto_research/plugin/social-science-research",
+        tree_hash=bundle.tree_hash,
+    )
+
+
 def run(
     workspace: Path,
     mode: str,
@@ -166,6 +223,8 @@ def run(
     writing_model: str | None = None,
     codex_model: str | None = None,
     codex_plugin_source_path: str | None = None,
+    plugin_source_mode: str | PluginSourceMode = PluginSourceMode.BUNDLED,
+    installed_plugin_path: str | None = None,
     python_path: str | None = None,
     allow_generated_data_collection: bool = False,
 ) -> int:
@@ -173,7 +232,16 @@ def run(
     if not workspace.exists():
         raise FileNotFoundError(f"workspace not found: {workspace}")
     ensure_plugin_settings(workspace)
-    ensure_codex_plugin_settings(workspace, codex_plugin_source_path)
+    deprecated_plugin_arg_used = False
+    if codex_plugin_source_path and installed_plugin_path is None:
+        installed_plugin_path = codex_plugin_source_path
+        plugin_source_mode = PluginSourceMode.INSTALLED
+        deprecated_plugin_arg_used = True
+    plugin_bundle = ensure_plugin_bundle_settings(
+        workspace,
+        plugin_source_mode,
+        installed_plugin_path=installed_plugin_path,
+    )
 
     state = RunState.load_or_create(workspace, mode)
     state, _ = runtime.reconcile_stale_state(workspace, state)
@@ -202,6 +270,11 @@ def run(
         clear_cancel_request(workspace)
     state.budget_mode = mode  # update in case the user re-ran with a different mode
     state.provider_mode = active_provider.value
+    state.plugin_source_mode = plugin_bundle.source_mode.value
+    state.plugin_source_path = str(plugin_bundle.root)
+    state.plugin_version = plugin_bundle.version
+    state.plugin_tree_hash = plugin_bundle.tree_hash
+    state.plugin_adapter_mode = _plugin_adapter_mode(active_provider, plugin_bundle)
     state.provider_model_overrides = {
         key: value
         for key, value in {
@@ -214,7 +287,7 @@ def run(
         }.items()
         if (value or "").strip()
     }
-    state.allow_generated_data_collection = allow_generated_data_collection
+    state.allow_generated_data_collection = False
     state_path = workspace / "state.json"
 
     budget: BudgetConfig = get_budget(mode)
@@ -226,8 +299,6 @@ def run(
     def on_engine_event(event: dict) -> None:
         nonlocal history_appended
         event_type = event.get("type")
-        if event_type == "cost_forecast":
-            return
         if event_type == "claude_call_started":
             active_call_ref["active"] = ActiveCallEstimate(
                 stage=str(event.get("stage") or state.current_stage or ""),
@@ -335,13 +406,18 @@ def run(
         writing_model=_model_or_budget_default(writing_model, writing_default),
         codex_model=codex_model,
         reasoning_efforts=_provider_reasoning_efforts(active_provider, mode),
-        codex_plugin_source_path=codex_plugin_source_path,
+        budget_mode=mode,
+        model_overrides=state.provider_model_overrides,
+        plugin_source_mode=plugin_bundle.source_mode,
+        installed_plugin_path=installed_plugin_path,
+        plugin_bundle_info=plugin_bundle,
         python_path=python_path,
         cancellation_requested=lambda: _cancellation_requested(workspace, cancel_event),
         on_child_start=lambda pid, stage: runtime.mark_child_active(workspace, pid, stage),
         on_child_exit=lambda: runtime.clear_child(workspace),
     )
-    model_roles_ref["roles"] = effective_model_roles(budget, runner)
+    if active_provider not in {ProviderMode.CLAUDE_CODE_CLI, ProviderMode.CODEX_CLI}:
+        model_roles_ref["roles"] = effective_model_roles(budget, runner)
 
     try:
         emit.emit(
@@ -353,8 +429,42 @@ def run(
             provider_label=getattr(runner, "provider_label", active_provider.value),
             restart=restart,
             resume=resume,
-            allow_generated_data_collection=allow_generated_data_collection,
+            allow_generated_data_collection=False,
+            plugin_source_mode=plugin_bundle.source_mode.value,
+            plugin_source_path=str(plugin_bundle.root),
+            plugin_version=plugin_bundle.version,
+            plugin_tree_hash=plugin_bundle.tree_hash,
+            plugin_adapter_mode=state.plugin_adapter_mode,
         )
+        if deprecated_plugin_arg_used:
+            emit.emit(
+                "plugin_deprecation_warning",
+                deprecated_arg="--codex-plugin-source-path",
+                replacement_args=[
+                    "--plugin-source-mode",
+                    "installed",
+                    "--installed-plugin-path",
+                    installed_plugin_path,
+                ],
+            )
+        _emit_plugin_bundle_events(emit, plugin_bundle)
+        emit.emit(
+            "plugin_adapter_mode_selected",
+            provider=active_provider.value,
+            adapter_mode=state.plugin_adapter_mode,
+            source_mode=plugin_bundle.source_mode.value,
+        )
+        if allow_generated_data_collection:
+            emit.emit(
+                "validation_warning",
+                stage="engine_start",
+                severity="warning",
+                code="generated_data_flag_ignored",
+                message=(
+                    "--allow-generated-data-collection is deprecated and ignored; "
+                    "empirical runs require verified real data."
+                ),
+            )
         state.status = ThreadStatus.RUNNING.value
         state.save(state_path)
         runtime.update_runtime(workspace, status=ThreadStatus.RUNNING.value)
@@ -366,13 +476,18 @@ def run(
                 if active_provider == ProviderMode.CLAUDE_CODE_CLI:
                     if health.slash_commands is None:
                         raise RuntimeError(f"could not inspect Claude Code startup: {health.stderr.strip()}")
-                    missing = sorted(REQUIRED_SLASH_COMMANDS - set(health.slash_commands))
-                    if missing:
-                        raise RuntimeError(
-                            "social-science-research plugin missing slash commands: "
-                            + ", ".join(missing)
-                        )
-                    message = "social-science-research plugin loaded with required workflow commands"
+                    if plugin_bundle.source_mode == PluginSourceMode.INSTALLED:
+                        missing = sorted(REQUIRED_SLASH_COMMANDS - set(health.slash_commands))
+                        if missing:
+                            raise RuntimeError(
+                                "social-science-research plugin missing slash commands: "
+                                + ", ".join(missing)
+                            )
+                        message = "social-science-research installed plugin loaded with required workflow commands"
+                    else:
+                        if health.exit_code != 0:
+                            raise RuntimeError(f"bundled plugin health failed: {health.stderr.strip()}")
+                        message = "bundled Social Science Research plugin prompt adapter is available"
                 elif active_provider == ProviderMode.CODEX_CLI:
                     if health.exit_code != 0:
                         raise RuntimeError(f"Codex plugin health failed: {health.stderr.strip()}")
@@ -430,6 +545,51 @@ def run(
             if name == "report":
                 continue
             _raise_if_cancelled(workspace, cancel_event)
+            if (
+                name in {"data_finder", "data_resolver", "analysis_loop"}
+                and state.research_track == "empirical"
+                and not _empirical_analysis_ready(state, workspace)
+            ):
+                try:
+                    state, paused = _run_empirical_real_data_loop(
+                        workspace,
+                        state,
+                        state_path,
+                        runner,
+                        budget,
+                        emit,
+                        cancel_event,
+                    )
+                except runtime.RunCancelled:
+                    raise
+                except CredentialRequired as e:
+                    return _pause_for_credential(
+                        workspace,
+                        state,
+                        state_path,
+                        emit,
+                        stage="data_resolver",
+                        credential=e,
+                    )
+                except Exception as e:
+                    _emit_error(emit, stage="analysis_loop", exc=e, state=state, fatal=True)
+                    state.status = ThreadStatus.FAILED.value
+                    state.error = f"analysis_loop: {e}"
+                    state.current_stage = None
+                    state.finished_at = utcnow_iso()
+                    state.save(state_path)
+                    runtime.update_runtime(
+                        workspace,
+                        status=ThreadStatus.FAILED.value,
+                        active_stage=None,
+                        last_error=state.error,
+                    )
+                    aborted = True
+                if aborted:
+                    break
+                if paused:
+                    return _pause_at_boundary(workspace, state, state_path, emit, next_stage=name)
+                continue
             if _stage_already_completed(name, state.stages_completed):
                 emit.emit("info", message=f"skipping {name} (already completed)")
                 continue
@@ -528,6 +688,336 @@ def _next_stage_after(idx: int, completed: list[str]) -> str | None:
         if not _stage_already_completed(name, completed):
             return name
     return None
+
+
+def _run_empirical_real_data_loop(
+    workspace: Path,
+    state: RunState,
+    state_path: Path,
+    runner: ModelRunner,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+    cancel_event: threading.Event,
+) -> tuple[RunState, bool]:
+    """Run empirical data stages with stage-aware retry routing."""
+    loop_attempt = 0
+    data_attempt = 0
+    analysis_attempt = 0
+    retry_context: str | None = None
+    retry_data = not state.real_data_verified
+    max_loops = _empirical_retry_loop_limit()
+    while True:
+        loop_attempt += 1
+        if max_loops is not None and loop_attempt > max_loops:
+            emit.emit(
+                "analysis_retry_decision",
+                stage="analysis_loop",
+                decision=EmpiricalRetryDecision.NEEDS_ATTENTION.value,
+                loop_attempt=loop_attempt,
+                max_loops=max_loops,
+                failure_class=_analysis_failure_class(workspace),
+                message="empirical real-data retry loop reached limit",
+            )
+            raise RuntimeError(
+                f"empirical real-data retry loop reached limit ({max_loops}) without clean real-data analysis"
+            )
+        _raise_if_cancelled(workspace, cancel_event)
+        if pause_requested(workspace):
+            return state, True
+
+        if retry_data:
+            data_attempt += 1
+            backtrack = data_attempt > 1
+            data_retry_context = retry_context
+            data_backtrack = backtrack
+            state = _run_loop_stage(
+                workspace,
+                state,
+                state_path,
+                runner,
+                budget,
+                emit,
+                cancel_event,
+                "data_finder",
+                lambda s, r, b, e, ctx=data_retry_context, bt=data_backtrack: data_acquirer.run(
+                    s,
+                    r,
+                    b,
+                    e,
+                    extra_context=ctx,
+                    backtrack=bt,
+                ),
+            )
+            state = _run_loop_stage(
+                workspace,
+                state,
+                state_path,
+                runner,
+                budget,
+                emit,
+                cancel_event,
+                "data_resolver",
+                data_resolver.run,
+            )
+        if not state.real_data_verified:
+            state.data_search_redos_run += 1
+            retry_context = _empirical_retry_context(workspace, "real data source group did not verify")
+            _emit_empirical_retry(
+                emit,
+                state,
+                loop_attempt,
+                retry_context,
+                decision=EmpiricalRetryDecision.RERUN_DATA,
+                retry_plan=["data_finder", "data_resolver"],
+            )
+            retry_data = True
+            _sleep_empirical_retry(loop_attempt)
+            continue
+
+        retry_data = False
+        analysis_attempt += 1
+        analysis_retry_context = retry_context
+        analysis_backtrack = analysis_attempt > 1 or data_attempt > 1
+        state = _run_loop_stage(
+            workspace,
+            state,
+            state_path,
+            runner,
+            budget,
+            emit,
+            cancel_event,
+            "analysis_loop",
+            lambda s, r, b, e, ctx=analysis_retry_context, bt=analysis_backtrack: analysis.run(
+                s,
+                r,
+                b,
+                e,
+                extra_context=ctx,
+                backtrack=bt,
+            ),
+        )
+        decision = _empirical_retry_decision(state, workspace)
+        emit.emit(
+            "analysis_retry_decision",
+            stage="analysis_loop",
+            decision=decision.value,
+            loop_attempt=loop_attempt,
+            data_attempt=data_attempt,
+            analysis_attempt=analysis_attempt,
+            failure_class=_analysis_failure_class(workspace),
+            data_selection_hash=_file_hash(workspace / state.data_selection_path) if state.data_selection_path else "",
+            data_access_hash=_file_hash(workspace / "quality_reports" / "sidecars" / "data_access_manifest.json"),
+        )
+        if decision is EmpiricalRetryDecision.DONE:
+            for stage_name in ("data_finder", "data_resolver", "analysis_loop"):
+                if not _stage_already_completed(stage_name, state.stages_completed):
+                    state.stages_completed.append(stage_name)
+            state.current_stage = None
+            state.save(state_path)
+            runtime.update_runtime(workspace, active_stage=None)
+            return state, False
+
+        if decision is EmpiricalRetryDecision.RERUN_DATA:
+            state.data_search_redos_run += 1
+            retry_context = _empirical_retry_context(workspace, "analysis invalidated the verified data selection")
+            _emit_empirical_retry(
+                emit,
+                state,
+                loop_attempt,
+                retry_context,
+                decision=decision,
+                retry_plan=["data_finder", "data_resolver"],
+            )
+            retry_data = True
+            _sleep_empirical_retry(loop_attempt)
+            continue
+
+        retry_context = _empirical_retry_context(workspace, "analysis did not pass real-data policy")
+        _emit_empirical_retry(
+            emit,
+            state,
+            loop_attempt,
+            retry_context,
+            decision=EmpiricalRetryDecision.RERUN_ANALYSIS,
+            retry_plan=["analysis_loop"],
+        )
+        retry_data = False
+        _sleep_empirical_retry(loop_attempt)
+
+
+def _run_loop_stage(
+    workspace: Path,
+    state: RunState,
+    state_path: Path,
+    runner: ModelRunner,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+    cancel_event: threading.Event,
+    name: str,
+    fn: StageFn,
+) -> RunState:
+    _raise_if_cancelled(workspace, cancel_event)
+    if pause_requested(workspace):
+        return state
+    state.current_stage = name
+    state.status = ThreadStatus.RUNNING.value
+    state.save(state_path)
+    runtime.update_runtime(workspace, status=ThreadStatus.RUNNING.value, active_stage=name)
+    emit.emit("stage_start", stage=name)
+    t0 = time.time()
+    with artifacts.LiveArtifactMonitor(workspace, name, emit):
+        state = fn(state, runner, budget, emit)
+        _raise_if_cancelled(workspace, cancel_event)
+    state.save(state_path)
+    runtime.update_runtime(workspace, active_stage=None)
+    emit.emit("stage_end", stage=name, duration_s=round(time.time() - t0, 2))
+    return state
+
+
+def _empirical_analysis_ready(state: RunState, workspace: Path) -> bool:
+    return (
+        state.real_data_verified
+        and state.analysis_rounds_run > 0
+        and analysis.analysis_manifest_ok(workspace)
+    )
+
+
+def _empirical_retry_context(workspace: Path, reason: str) -> str:
+    chunks = [f"Empirical real-data retry required: {reason}."]
+    for rel in (
+        "quality_reports/sidecars/data_access_manifest.json",
+        "quality_reports/sidecars/analysis_manifest.json",
+    ):
+        path = workspace / rel
+        if path.exists():
+            chunks.append(f"\n{rel}\n---\n{path.read_text(errors='replace')[:6000]}\n---")
+    chunks.append(
+        "\nFind a complete external real-data source group. Do not recommend synthetic, simulated, "
+        "placeholder, fabricated, model-generated, or internally generated empirical observations."
+    )
+    return "\n".join(chunks)
+
+
+def _empirical_retry_decision(state: RunState, workspace: Path) -> EmpiricalRetryDecision:
+    if _empirical_analysis_ready(state, workspace):
+        return EmpiricalRetryDecision.DONE
+    if not state.real_data_verified:
+        return EmpiricalRetryDecision.RERUN_DATA
+    failure_class = _analysis_failure_class(workspace)
+    if failure_class in {
+        "synthetic_data",
+        "missing_provenance",
+        "invalid_provenance",
+        "misplaced_provenance",
+        "idle_timeout",
+        "r_exec_failure",
+        "r_dependency_missing",
+        "missing_run_script",
+        "provider_exit",
+        "analysis_failed",
+    }:
+        return EmpiricalRetryDecision.RERUN_ANALYSIS
+    return EmpiricalRetryDecision.RERUN_ANALYSIS
+
+
+def _analysis_failure_class(workspace: Path) -> str:
+    manifest = workspace / "quality_reports" / "sidecars" / "analysis_manifest.json"
+    if not manifest.exists():
+        return "missing_analysis_manifest"
+    try:
+        data = json.loads(manifest.read_text(errors="replace"))
+    except json.JSONDecodeError:
+        return "invalid_analysis_manifest"
+    payload = data.get("payload", {}) if isinstance(data, dict) else {}
+    caveats = data.get("caveats", []) if isinstance(data, dict) else []
+    text = " ".join(str(item) for item in [data.get("summary", ""), *list(caveats or [])])
+    if isinstance(payload, dict):
+        text += " " + " ".join(str(item) for item in payload.get("limitations", []) or [])
+        rejected = payload.get("rejected_artifacts")
+        if rejected:
+            text += " synthetic"
+    lower = text.lower()
+    if "synthetic" in lower or "simulated" in lower or "placeholder" in lower:
+        return "synthetic_data"
+    if "workspace root" in lower and "data_provenance.json" in lower:
+        return "misplaced_provenance"
+    if "not valid json" in lower and "data_provenance.json" in lower:
+        return "invalid_provenance"
+    if "data_provenance.json" in lower:
+        return "missing_provenance"
+    if "idle_timeout_local" in lower or "idle timeout" in lower:
+        return "idle_timeout"
+    if "rscript not found" in lower:
+        return "r_dependency_missing"
+    if "analysis execution exited" in lower:
+        return "r_exec_failure"
+    if "no run-all" in lower:
+        return "missing_run_script"
+    return "analysis_failed"
+
+
+def _file_hash(path: Path) -> str:
+    if not path.exists() or not path.is_file():
+        return ""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _emit_empirical_retry(
+    emit: EventEmitter,
+    state: RunState,
+    attempt: int,
+    context: str,
+    *,
+    decision: EmpiricalRetryDecision,
+    retry_plan: list[str],
+) -> None:
+    backoff = _empirical_retry_backoff_s(attempt)
+    emit.emit(
+        "stage_retrying",
+        stage=retry_plan[0],
+        attempt=attempt,
+        transient_class="real_data_policy",
+        decision=decision.value,
+        retry_plan=retry_plan,
+        next_backoff_s=backoff,
+        message=(
+            "empirical run did not obtain clean real-data analysis; "
+            + ("retrying analysis with existing verified data" if retry_plan == ["analysis_loop"] else "retrying data discovery")
+        ),
+        data_search_redos_run=state.data_search_redos_run,
+        context_preview=context[:500],
+    )
+
+
+def _sleep_empirical_retry(attempt: int) -> None:
+    delay = _empirical_retry_backoff_s(attempt)
+    if delay > 0:
+        time.sleep(delay)
+
+
+def _empirical_retry_backoff_s(attempt: int) -> float:
+    raw = environ.get("AUTO_RESEARCH_DATA_RETRY_BACKOFF_S", "0")
+    try:
+        base = float(raw)
+    except ValueError:
+        base = 0.0
+    if base <= 0:
+        return 0.0
+    return min(30.0, base * (2 ** max(0, min(attempt - 1, 5))))
+
+
+def _empirical_retry_loop_limit() -> int | None:
+    raw = environ.get("AUTO_RESEARCH_EMPIRICAL_MAX_LOOPS") or environ.get("AUTO_RESEARCH_DATA_RETRY_MAX_LOOPS") or "6"
+    raw = raw.strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
 
 
 def _stage_already_completed(name: str, completed: list[str]) -> bool:

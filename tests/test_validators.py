@@ -46,10 +46,14 @@ def test_analysis_manifest_with_existing_outputs_passes(tmp_path: Path):
     output = tmp_path / "output" / "tables" / "main.tex"
     output.parent.mkdir(parents=True)
     output.write_text("table\n")
+    provenance = tmp_path / "output" / "analysis" / "data_provenance.json"
+    provenance.parent.mkdir(parents=True)
+    provenance.write_text("{}\n")
     sidecar = SidecarEnvelope(
         sidecar_type="analysis_manifest",
         stage="analysis_loop",
         artifacts=[ArtifactRef(path="output/tables/main.tex", kind="table", required=True)],
+        payload={"provenance_path": "output/analysis/data_provenance.json"},
     )
 
     validated = validate_sidecar(tmp_path, sidecar)

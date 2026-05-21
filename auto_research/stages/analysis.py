@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -11,8 +12,10 @@ import shutil
 import signal
 import subprocess
 import time
+import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from auto_research.context_builder import build_context
 from auto_research.events import EventDetail
@@ -27,6 +30,14 @@ _INTERNAL_OUTPUT_FILES = {
     "output/diagnostics/analysis_exec.log",
     "output/diagnostics/run_status.txt",
 }
+
+_ANALYSIS_PROMOTION_DIRS = [
+    Path("scripts") / "R",
+    Path("output") / "tables",
+    Path("output") / "figures",
+    Path("output") / "diagnostics",
+    Path("output") / "analysis",
+]
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -66,7 +77,7 @@ def run(
             state,
             workspace,
             emit,
-            status="skipped",
+            status="blocked",
             caveats=["Empirical data collection was not automatable or not explicitly enabled for this run."],
         )
         return state
@@ -81,7 +92,7 @@ def run(
             state,
             workspace,
             emit,
-            status="skipped",
+            status="blocked",
             caveats=["Empirical real data access was not verified by data_resolver."],
         )
         return state
@@ -90,57 +101,85 @@ def run(
     state.analysis_language = "R"
     max_rounds = 1 + _max_analysis_fix_rounds(budget)
     last_error: str | None = None
+    last_failure_class = "unknown"
+    last_trace_path: str | None = None
+    rejected_artifacts: list[dict] = []
 
     for round_idx in range(1, max_rounds + 1):
-        before_scripts = _snapshot(workspace, "scripts/R/*.R")
-        before_outputs = _snapshot_outputs(workspace)
-        result = runner.run(
-            _analysis_prompt(state, workspace, budget, round_idx, extra_context),
-            workspace,
-            emit=emit,
-            stage=f"analysis_r{round_idx}" if not backtrack else f"analysis_backtrack_r{round_idx}",
-            profile="plugin_analysis",
-            **runner_kwargs(f"analysis_backtrack_r{round_idx}" if backtrack else f"analysis_r{round_idx}"),
-        )
-        if result.exit_code != 0:
-            last_error = f"data-analysis exited {result.exit_code}"
-            emit.emit("info", stage="analysis_loop", message=last_error)
-            if round_idx == max_rounds:
-                break
-            continue
-
-        require_regenerated = round_idx > 1 or backtrack
+        staging = _prepare_analysis_staging(workspace)
         try:
+            _write_engine_contract(staging)
+            before_scripts = _snapshot(staging, "scripts/R/*.R")
+            before_outputs = _snapshot_outputs(staging)
+            result = runner.run(
+                _analysis_prompt(state, staging, budget, round_idx, extra_context),
+                staging,
+                emit=emit,
+                stage=f"analysis_r{round_idx}" if not backtrack else f"analysis_backtrack_r{round_idx}",
+                profile="plugin_analysis",
+                **runner_kwargs(f"analysis_backtrack_r{round_idx}" if backtrack else f"analysis_r{round_idx}"),
+            )
+            last_trace_path = getattr(result, "trace_path", None)
+            if result.exit_code != 0:
+                last_error = f"data-analysis exited {result.exit_code}"
+                last_failure_class = result.transient_class or "provider_exit"
+                _emit_analysis_failure_classified(
+                    emit,
+                    last_failure_class,
+                    last_error,
+                    last_trace_path,
+                )
+                _promote_analysis_failure_diagnostics(staging, workspace, round_idx, last_error, emit)
+                emit.emit("info", stage="analysis_loop", message=last_error)
+                if round_idx == max_rounds:
+                    break
+                continue
+
+            _analysis_preflight(staging, emit)
+            require_regenerated = round_idx > 1 or backtrack
             if _needs_host_execution(
-                workspace,
+                staging,
                 before_outputs,
                 require_regenerated=require_regenerated,
             ):
-                _run_generated_analysis(workspace, emit)
+                _run_generated_analysis(staging, emit)
             _verify_analysis_outputs(
-                workspace,
+                staging,
                 before_scripts,
                 before_outputs,
                 require_regenerated=require_regenerated,
             )
-            synthetic_hits = _synthetic_data_hits(workspace)
-            if synthetic_hits and not state.allow_generated_data_collection:
+            synthetic_hits = _synthetic_data_violations(staging)
+            if synthetic_hits:
                 last_error = "synthetic empirical data was generated despite real-data requirement"
+                last_failure_class = "synthetic_data"
+                rejected_artifacts = synthetic_hits
                 emit.emit(
                     "synthetic_data_blocked",
                     stage="analysis_loop",
                     message=last_error,
-                    output_files=synthetic_hits,
+                    violations=synthetic_hits,
+                    output_files=_violation_paths(synthetic_hits),
                 )
+                _emit_analysis_failure_classified(emit, last_failure_class, last_error, last_trace_path)
+                _promote_analysis_failure_diagnostics(staging, workspace, round_idx, last_error, emit)
                 if round_idx == max_rounds:
                     break
                 continue
+            _validate_data_provenance(staging)
+            _promote_analysis_artifacts(staging, workspace)
         except RuntimeError as e:
             last_error = str(e)
+            last_failure_class = _classify_analysis_failure(last_error)
+            _emit_analysis_failure_classified(emit, last_failure_class, last_error, last_trace_path)
+            _promote_analysis_failure_diagnostics(staging, workspace, round_idx, last_error, emit)
             emit.emit("info", stage="analysis_loop", message=last_error)
             if round_idx == max_rounds:
                 break
             continue
+        finally:
+            _promote_analysis_trace(staging, workspace, emit)
+            _discard_staging(staging)
 
         state.analysis_rounds_run = round_idx
         try:
@@ -196,15 +235,22 @@ def run(
         stage="analysis_loop",
         rounds_run=state.analysis_rounds_run,
         max_rounds=max_rounds,
+        failure_class=last_failure_class,
         last_error=last_error or "unknown error",
+        reuse_data=True,
+        next_stage="analysis_loop",
+        data_selection_hash=_file_hash(workspace / state.data_selection_path) if state.data_selection_path else "",
+        data_access_hash=_file_hash(workspace / "quality_reports" / "sidecars" / "data_access_manifest.json"),
+        trace_path=last_trace_path,
         message="analysis did not complete cleanly after repair budget; proceeding with caveats",
     )
     _write_analysis_manifest(
         state,
         workspace,
         emit,
-        status="degraded",
+        status="blocked" if state.research_track == "empirical" else "degraded",
         caveats=[last_error or "analysis did not complete cleanly after repair budget"],
+        rejected_artifacts=rejected_artifacts,
     )
     return state
 
@@ -228,6 +274,8 @@ Use the `/data-finder` recommended dataset and R ingest recipe.
 Use the verified real-data source from `data_access_manifest` when present.
 Run non-tabular, API, compressed, or remote ingestion when needed.
 Write scripts under `scripts/R/`.
+The engine provides `scripts/R/00_engine_contract.R`; source it and use
+`ENGINE_PROVENANCE_PATH`, `record_real_input()`, and `write_engine_provenance()`.
 Write an idempotent run-all script at `scripts/R/99_run_all.R` or `scripts/R/run_all.R`.
 Produce outputs under all relevant directories:
 - `output/tables/`
@@ -236,6 +284,8 @@ Produce outputs under all relevant directories:
 - `output/analysis/`
 Do not stop after writing scripts. The run-all script must execute from the workspace root
 and create at least one real artifact under the expected `output/` directories.
+Write data provenance only to `output/analysis/data_provenance.json`. Do not write
+`data_provenance.json` at the workspace root.
 
 The analysis goal is: {analysis_goal}
 
@@ -394,6 +444,279 @@ def _run_generated_analysis(workspace: Path, emit: EventEmitter) -> None:
         raise RuntimeError(f"analysis execution exited {exit_code}; see {rel_log}")
 
 
+def _prepare_analysis_staging(workspace: Path) -> Path:
+    root = workspace / ".auto_research_cache" / "analysis_staging"
+    root.mkdir(parents=True, exist_ok=True)
+    staging = root / uuid4().hex
+    shutil.copytree(
+        workspace,
+        staging,
+        ignore=lambda _dir, names: {
+            name
+            for name in names
+            if name in {".git", ".auto_research_cache", ".Rproj.user", "__pycache__", "control", "traces"}
+        },
+    )
+    return staging
+
+
+def _write_engine_contract(workspace: Path) -> None:
+    path = workspace / "scripts" / "R" / "00_engine_contract.R"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(
+            [
+                "# AutoResearch engine-owned analysis contract.",
+                "ENGINE_PROVENANCE_PATH <- file.path('output', 'analysis', 'data_provenance.json')",
+                "",
+                "assert_verified_input_path <- function(path) {",
+                "  if (!file.exists(path)) stop(sprintf('verified input does not exist: %s', path))",
+                "  normalizePath(path, mustWork = TRUE)",
+                "}",
+                "",
+                "record_real_input <- function(role, source, local_path, sha256 = '', size_bytes = NA, notes = '') {",
+                "  list(role = role, source = source, local_path = local_path, sha256 = sha256,",
+                "       size_bytes = size_bytes, notes = notes)",
+                "}",
+                "",
+                "write_engine_provenance <- function(inputs, scripts = character(), outputs = character()) {",
+                "  dir.create(dirname(ENGINE_PROVENANCE_PATH), recursive = TRUE, showWarnings = FALSE)",
+                "  payload <- list(inputs = inputs, scripts = scripts, outputs = outputs,",
+                "                  generated_at = format(Sys.time(), '%Y-%m-%dT%H:%M:%S%z'))",
+                "  jsonlite::write_json(payload, ENGINE_PROVENANCE_PATH, auto_unbox = TRUE, pretty = TRUE)",
+                "  invisible(ENGINE_PROVENANCE_PATH)",
+                "}",
+                "",
+            ]
+        )
+        + "\n"
+    )
+
+
+def _analysis_preflight(workspace: Path, emit: EventEmitter) -> None:
+    root_provenance = workspace / "data_provenance.json"
+    if root_provenance.exists():
+        raise RuntimeError(
+            "analysis wrote data_provenance.json at workspace root; expected output/analysis/data_provenance.json"
+        )
+    scripts = _analysis_scripts(workspace)
+    if not scripts and not _output_files(workspace):
+        raise RuntimeError("data-analysis produced no R scripts under scripts/R/")
+    if scripts and not any((workspace / rel).exists() for rel in ("scripts/R/99_run_all.R", "scripts/R/run_all.R")):
+        raise RuntimeError(
+            "data-analysis produced R scripts but no run-all orchestrator "
+            "(expected scripts/R/99_run_all.R or scripts/R/run_all.R)"
+        )
+    offenders = [p.relative_to(workspace).as_posix() for p in scripts if _script_parses_year_from_hashed_filename(p)]
+    if offenders:
+        emit.emit(
+            "analysis_failure_classified",
+            stage="analysis_loop",
+            failure_class="hashed_filename_year_parse",
+            severity="warning",
+            message=(
+                "analysis script appears to parse years from hashed cache filenames; "
+                "use data_access_manifest source metadata or file contents instead"
+            ),
+            output_files=offenders,
+        )
+
+
+def _script_parses_year_from_hashed_filename(path: Path) -> bool:
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return False
+    lower = text.lower()
+    return "basename(" in lower and ("regexpr(\"[0-9]{4}" in lower or "str_extract" in lower)
+
+
+def _discard_staging(staging: Path) -> None:
+    try:
+        shutil.rmtree(staging)
+    except FileNotFoundError:
+        pass
+
+
+def _promote_analysis_artifacts(staging: Path, workspace: Path) -> None:
+    for rel in _ANALYSIS_PROMOTION_DIRS:
+        src = staging / rel
+        dst = workspace / rel
+        if not src.exists():
+            continue
+        if dst.exists():
+            if dst.is_dir():
+                shutil.rmtree(dst)
+            else:
+                dst.unlink()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+
+
+def _promote_analysis_failure_diagnostics(
+    staging: Path,
+    workspace: Path,
+    round_idx: int,
+    last_error: str,
+    emit: EventEmitter,
+) -> None:
+    failure_dir = workspace / "output" / "diagnostics" / "analysis_failures" / f"round_{round_idx}"
+    copied: list[str] = []
+    for rel in (
+        Path("output") / "diagnostics" / "analysis_exec.log",
+        Path("output") / "diagnostics" / "run_status.txt",
+        Path("data_provenance.json"),
+    ):
+        src = staging / rel
+        if not src.exists() or not src.is_file():
+            continue
+        dst = workspace / rel if rel.parts[0] == "output" else failure_dir / rel.name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        copied.append(dst.relative_to(workspace).as_posix())
+        if rel.parts[0] == "output":
+            archived = failure_dir / rel.name
+            archived.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, archived)
+            copied.append(archived.relative_to(workspace).as_posix())
+    scripts = staging / "scripts" / "R"
+    if scripts.exists():
+        dst_scripts = failure_dir / "scripts" / "R"
+        if dst_scripts.exists():
+            shutil.rmtree(dst_scripts)
+        shutil.copytree(scripts, dst_scripts)
+        copied.extend(
+            path.relative_to(workspace).as_posix()
+            for path in sorted(dst_scripts.rglob("*"))
+            if path.is_file()
+        )
+    if copied:
+        summary = failure_dir / "failure_summary.json"
+        summary.write_text(
+            json.dumps(
+                {
+                    "round": round_idx,
+                    "last_error": last_error,
+                    "copied_files": copied,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        copied.append(summary.relative_to(workspace).as_posix())
+        emit.emit(
+            "analysis_failure_diagnostics_promoted",
+            stage="analysis_loop",
+            round=round_idx,
+            output_files=copied,
+        )
+
+
+def _promote_analysis_trace(staging: Path, workspace: Path, emit: EventEmitter) -> None:
+    traces = staging / "traces"
+    if not traces.exists():
+        return
+    promoted: list[str] = []
+    for src in sorted(traces.glob("*/*")):
+        if not src.is_dir():
+            continue
+        dst = workspace / "traces" / src.relative_to(traces)
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+        promoted.append(dst.relative_to(workspace).as_posix())
+    if promoted:
+        emit.emit(
+            "analysis_trace_promoted",
+            stage="analysis_loop",
+            output_files=promoted,
+        )
+
+
+def _validate_data_provenance(workspace: Path) -> None:
+    provenance = workspace / "output" / "analysis" / "data_provenance.json"
+    if not provenance.exists():
+        raise RuntimeError("analysis did not write output/analysis/data_provenance.json")
+    try:
+        data = json.loads(provenance.read_text(errors="replace"))
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"data_provenance.json is not valid JSON: {e}") from e
+    inputs = _provenance_inputs(data)
+    if not inputs:
+        raise RuntimeError("data_provenance.json must list at least one real input source")
+    verified = _verified_source_keys(workspace)
+    if not verified:
+        raise RuntimeError("data_access_manifest has no verified_sources for provenance validation")
+    missing = [item for item in inputs if not _matches_verified_source(item, verified, workspace)]
+    if missing:
+        preview = ", ".join(missing[:5])
+        raise RuntimeError(f"analysis used unverified input source(s): {preview}")
+
+
+def _provenance_inputs(data: object) -> list[str]:
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("inputs") or data.get("input_sources") or data.get("source_files") or []
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            value = item
+        elif isinstance(item, dict):
+            value = str(
+                item.get("path")
+                or item.get("local_path")
+                or item.get("source")
+                or item.get("resolved_source")
+                or item.get("url_or_path")
+                or ""
+            )
+        else:
+            value = ""
+        value = value.strip()
+        if value:
+            out.append(value)
+    return out
+
+
+def _verified_source_keys(workspace: Path) -> set[str]:
+    manifest = workspace / "quality_reports" / "sidecars" / "data_access_manifest.json"
+    if not manifest.exists():
+        return set()
+    try:
+        data = json.loads(manifest.read_text(errors="replace"))
+    except json.JSONDecodeError:
+        return set()
+    payload = data.get("payload", {}) if isinstance(data, dict) else {}
+    sources = payload.get("verified_sources", []) if isinstance(payload, dict) else []
+    keys: set[str] = set()
+    if not isinstance(sources, list):
+        return keys
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for field in ("local_path", "source", "resolved_source", "url_or_path"):
+            value = str(source.get(field) or "").strip()
+            if value:
+                keys.add(value)
+                if not urllib.parse.urlparse(value).scheme:
+                    keys.add(str((workspace / value).resolve()))
+    return keys
+
+
+def _matches_verified_source(value: str, verified: set[str], workspace: Path) -> bool:
+    if value in verified:
+        return True
+    if not urllib.parse.urlparse(value).scheme:
+        resolved = str((workspace / value).resolve())
+        if resolved in verified:
+            return True
+    return False
+
+
 def _acquire_analysis_lock(lock_path: Path, emit: EventEmitter) -> None:
     if lock_path.exists():
         try:
@@ -472,7 +795,7 @@ def _line_excerpt(text: str, limit: int) -> str:
 
 
 def _select_run_script(workspace: Path) -> Path:
-    scripts = sorted((workspace / "scripts" / "R").glob("*.R"))
+    scripts = _analysis_scripts(workspace)
     if not scripts:
         raise RuntimeError("data-analysis produced no R scripts under scripts/R/")
     for rel in ("scripts/R/99_run_all.R", "scripts/R/run_all.R"):
@@ -635,17 +958,19 @@ def _write_analysis_manifest(
     *,
     status: str,
     caveats: list[str],
+    rejected_artifacts: list[dict] | None = None,
 ) -> None:
-    scripts = sorted((workspace / "scripts" / "R").glob("*.R"))
-    outputs = _output_files(workspace)
+    scripts = _analysis_scripts(workspace) if status == "ok" else []
+    outputs = _output_files(workspace) if status == "ok" else []
     script_paths = [p.relative_to(workspace).as_posix() for p in scripts]
     output_paths = [p.relative_to(workspace).as_posix() for p in outputs]
     artifacts = [
         *[ArtifactRef(path=path, kind="script", required=True) for path in script_paths],
         *[ArtifactRef(path=path, kind=_artifact_kind(path), required=status == "ok") for path in output_paths],
     ]
-    if (workspace / "output" / "diagnostics" / "analysis_exec.log").exists():
+    if status == "ok" and (workspace / "output" / "diagnostics" / "analysis_exec.log").exists():
         artifacts.append(ArtifactRef(path="output/diagnostics/analysis_exec.log", kind="log", required=False))
+    provenance_path = "output/analysis/data_provenance.json" if (workspace / "output" / "analysis" / "data_provenance.json").exists() and status == "ok" else None
     sidecar = SidecarEnvelope(
         sidecar_type="analysis_manifest",
         stage="analysis_loop",
@@ -662,8 +987,12 @@ def _write_analysis_manifest(
         payload={
             "language": state.analysis_language,
             "execution_status": status,
+            "empirical_data_policy": "real_data_only",
+            "promoted_from_staging": status == "ok",
+            "provenance_path": provenance_path,
+            "rejected_artifacts": rejected_artifacts or [],
             "scripts": script_paths,
-            "run_script": _run_script_rel(workspace),
+            "run_script": _run_script_rel(workspace) if status == "ok" else None,
             "tables": [p for p in output_paths if p.startswith("output/tables/")],
             "figures": [p for p in output_paths if p.startswith("output/figures/")],
             "diagnostics": [p for p in output_paths if p.startswith("output/diagnostics/")],
@@ -718,7 +1047,7 @@ def _verify_analysis_outputs(
     *,
     require_regenerated: bool,
 ) -> None:
-    scripts = sorted((workspace / "scripts" / "R").glob("*.R"))
+    scripts = _analysis_scripts(workspace)
     outputs = _output_files(workspace)
     if not scripts:
         raise RuntimeError("data-analysis produced no R scripts under scripts/R/")
@@ -733,29 +1062,99 @@ def _verify_analysis_outputs(
             raise RuntimeError("data-analysis did not regenerate any output artifacts")
 
 
-def _synthetic_data_hits(workspace: Path) -> list[str]:
-    patterns = (
-        "synthetic",
-        "simulated",
-        "placeholder",
-        "mock data",
-        "fallback panel",
-        "fabricated",
-    )
-    paths: list[str] = []
+def _synthetic_data_violations(workspace: Path) -> list[dict[str, str | int]]:
+    patterns = {
+        "synthetic": "Synthetic empirical data is forbidden.",
+        "simulated": "Simulated empirical data is forbidden.",
+        "placeholder": "Placeholder empirical data is forbidden.",
+        "mock data": "Mock empirical data is forbidden.",
+        "fallback panel": "Fallback generated panels are forbidden.",
+        "fabricated": "Fabricated empirical data is forbidden.",
+    }
+    violations: list[dict[str, str | int]] = []
     candidates = [
         *sorted((workspace / "scripts" / "R").glob("*.R")),
         *sorted((workspace / "output" / "diagnostics").glob("*.txt")),
         *sorted((workspace / "output" / "diagnostics").glob("*.log")),
         *sorted((workspace / "output" / "diagnostics").glob("*.md")),
+        *sorted((workspace / "output" / "analysis").glob("*.json")),
     ]
     for path in candidates:
         if not path.is_file() or path.stat().st_size > 1_000_000:
             continue
-        text = path.read_text(errors="replace").lower()
-        if any(pattern in text for pattern in patterns):
-            paths.append(path.relative_to(workspace).as_posix())
+        rel = path.relative_to(workspace).as_posix()
+        for line_no, line in enumerate(path.read_text(errors="replace").splitlines(), start=1):
+            lower = line.lower()
+            for pattern, reason in patterns.items():
+                if pattern in lower:
+                    violations.append(
+                        {
+                            "path": rel,
+                            "line": line_no,
+                            "pattern": pattern,
+                            "reason": reason,
+                        }
+                    )
+    return violations
+
+
+def _violation_paths(violations: list[dict]) -> list[str]:
+    paths: list[str] = []
+    for violation in violations:
+        path = str(violation.get("path") or "")
+        if path and path not in paths:
+            paths.append(path)
     return paths
+
+
+def _emit_analysis_failure_classified(
+    emit: EventEmitter,
+    failure_class: str,
+    message: str,
+    trace_path: str | None,
+) -> None:
+    emit.emit(
+        "analysis_failure_classified",
+        stage="analysis_loop",
+        failure_class=failure_class,
+        message=message,
+        trace_path=trace_path,
+        reuse_data=True,
+        next_stage="analysis_loop",
+    )
+
+
+def _classify_analysis_failure(message: str) -> str:
+    lower = message.lower()
+    if "synthetic" in lower or "simulated" in lower or "placeholder" in lower:
+        return "synthetic_data"
+    if "data_provenance.json" in lower and "workspace root" in lower:
+        return "misplaced_provenance"
+    if "data_provenance.json" in lower and "not valid json" in lower:
+        return "invalid_provenance"
+    if "data_provenance.json" in lower:
+        return "missing_provenance"
+    if "unverified input" in lower:
+        return "invalid_provenance"
+    if "idle_timeout_local" in lower or "idle timeout" in lower:
+        return "idle_timeout"
+    if "rscript not found" in lower:
+        return "r_dependency_missing"
+    if "analysis execution exited" in lower:
+        return "r_exec_failure"
+    if "no run-all" in lower or "no run-all orchestrator" in lower:
+        return "missing_run_script"
+    return "analysis_failed"
+
+
+def _file_hash(path: Path) -> str:
+    if not path.exists() or not path.is_file():
+        return ""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _heuristic_r_review_summary(text: str) -> dict:
@@ -794,6 +1193,14 @@ def _snapshot(workspace: Path, glob: str) -> dict[Path, int]:
     return {p: p.stat().st_mtime_ns for p in workspace.glob(glob)}
 
 
+def _analysis_scripts(workspace: Path) -> list[Path]:
+    return [
+        path
+        for path in sorted((workspace / "scripts" / "R").glob("*.R"))
+        if path.name != "00_engine_contract.R"
+    ]
+
+
 def _snapshot_outputs(workspace: Path) -> dict[Path, int]:
     return {p: p.stat().st_mtime_ns for p in _output_files(workspace)}
 
@@ -812,6 +1219,7 @@ def _output_files(workspace: Path) -> list[Path]:
                 p
                 for p in root.rglob("*")
                 if p.is_file() and p.relative_to(workspace).as_posix() not in _INTERNAL_OUTPUT_FILES
+                and not p.relative_to(workspace).as_posix().startswith("output/diagnostics/analysis_failures/")
             )
     return sorted(files)
 
@@ -851,3 +1259,14 @@ def _read(path: Path, limit: int) -> str:
     if not path.exists():
         return ""
     return path.read_text(errors="replace")[:limit]
+
+
+def analysis_manifest_ok(workspace: Path) -> bool:
+    path = Path(workspace) / "quality_reports" / "sidecars" / "analysis_manifest.json"
+    if not path.exists():
+        return False
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+    except json.JSONDecodeError:
+        return False
+    return isinstance(data, dict) and data.get("status") == "ok"

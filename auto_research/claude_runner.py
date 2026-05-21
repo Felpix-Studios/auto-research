@@ -14,6 +14,7 @@ import json
 import os
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import time
@@ -22,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from auto_research.agent_routing import AgentRoute, route_for
 from auto_research.claude_profiles import (
     ClaudeInvocationProfile,
     plugin_skill,
@@ -30,6 +32,12 @@ from auto_research.claude_profiles import (
 )
 from auto_research.events import EventDetail, utcnow_iso
 from auto_research.json_utils import extract_first_json_object
+from auto_research.plugin_bundle import (
+    PluginBundleInfo,
+    PluginSourceMode,
+    load_stage_plugin_context,
+    validate_plugin_bundle,
+)
 from auto_research.runners.base import ProviderMode, provider_label
 from auto_research.runtime import RunCancelled
 from auto_research.stage_policy import (
@@ -70,6 +78,8 @@ class ClaudeResult:
     provider: str = ProviderMode.CLAUDE_CODE_CLI.value
     provider_label: str = provider_label(ProviderMode.CLAUDE_CODE_CLI)
     model: str | None = None
+    reasoning_effort: str | None = None
+    route_key: str | None = None
 
 
 class ClaudeJSONError(RuntimeError):
@@ -109,6 +119,18 @@ _RETRY_POLICY: dict[str, tuple[int, tuple[float, ...]]] = {
     "server_error":       (2, (15.0, 60.0)),
 }
 _SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions"
+CLAUDE_REQUIRED_SKILLS = {
+    "lit-review",
+    "data-finder",
+    "data-analysis",
+    "review-r",
+    "write-paper",
+    "quality-gate",
+    "review-paper",
+    "revise-paper",
+    "proofread",
+    "validate-bib",
+}
 
 
 def _classify_transient(
@@ -208,6 +230,9 @@ class ClaudeRunner:
         plugin_model: str | None = None,
         analysis_model: str | None = None,
         writing_model: str | None = None,
+        budget_mode: str = "caffeinated-post-doc",
+        model_overrides: dict[str, str | None] | None = None,
+        plugin_bundle_info: PluginBundleInfo | None = None,
         cancellation_requested: Callable[[], bool] | None = None,
         on_child_start: Callable[[int, str | None], None] | None = None,
         on_child_exit: Callable[[], None] | None = None,
@@ -218,6 +243,13 @@ class ClaudeRunner:
         self.plugin_model = plugin_model
         self.analysis_model = analysis_model
         self.writing_model = writing_model
+        self.budget_mode = budget_mode
+        self.model_overrides = {
+            key: value
+            for key, value in (model_overrides or {}).items()
+            if (value or "").strip()
+        }
+        self.plugin_bundle_info = plugin_bundle_info
         self.provider = ProviderMode.CLAUDE_CODE_CLI.value
         self.provider_label = provider_label(self.provider)
         self.cancellation_requested = cancellation_requested
@@ -260,8 +292,18 @@ class ClaudeRunner:
         workspace: Path,
         profile: str | ClaudeInvocationProfile | None = None,
         json_schema: dict[str, Any] | None = None,
-    ) -> tuple[list[str], ClaudeInvocationProfile]:
+        stage: str | None = None,
+    ) -> tuple[list[str], ClaudeInvocationProfile, AgentRoute]:
         active_profile = self.profile(profile)
+        direct_profile_model = active_profile.model if isinstance(profile, ClaudeInvocationProfile) else None
+        route = route_for(
+            self.provider,
+            self.budget_mode,
+            stage,
+            active_profile.name,
+            overrides=self.model_overrides,
+            profile_model=direct_profile_model,
+        )
         cmd = [
             self.claude_bin,
             _SKIP_PERMISSIONS_FLAG,
@@ -281,13 +323,15 @@ class ClaudeRunner:
             cmd += ["--mcp-config", '{"mcpServers":{}}', "--strict-mcp-config"]
         if active_profile.system_prompt:
             cmd += ["--system-prompt", active_profile.system_prompt]
-        if active_profile.model:
-            cmd += ["--model", active_profile.model]
+        if route.model:
+            cmd += ["--model", route.model]
+        if route.reasoning_effort:
+            cmd += ["--effort", route.reasoning_effort]
         if active_profile.exclude_dynamic_system_prompt_sections:
             cmd.append("--exclude-dynamic-system-prompt-sections")
         if json_schema is not None:
             cmd += ["--json-schema", json.dumps(json_schema, separators=(",", ":"))]
-        return cmd, active_profile
+        return cmd, active_profile, route
 
     def _next_trace_dir(
         self,
@@ -324,7 +368,11 @@ class ClaudeRunner:
         timeout_s: int = 20,
         profile: str | ClaudeInvocationProfile | None = None,
     ) -> ClaudeResult:
-        cmd, active_profile = self._build_cmd(workspace, profile=profile)
+        if self.plugin_bundle_info is not None and (
+            self.plugin_bundle_info.source_mode == PluginSourceMode.BUNDLED
+        ):
+            return self._inspect_bundled_startup(workspace, profile)
+        cmd, active_profile, route = self._build_cmd(workspace, profile=profile, stage="plugin_health")
         t0 = time.time()
         proc = subprocess.Popen(
             cmd,
@@ -394,7 +442,9 @@ class ClaudeRunner:
             stderr=stderr_text,
             provider=self.provider,
             provider_label=self.provider_label,
-            model=active_profile.model,
+            model=route.model,
+            reasoning_effort=route.reasoning_effort,
+            route_key=route.route_key,
         )
 
     def run(
@@ -410,13 +460,20 @@ class ClaudeRunner:
         max_retries: int = 2,
     ) -> ClaudeResult:
         prompt = self._sanitize_prompt(prompt)
-        cmd, active_profile = self._build_cmd(workspace, profile=profile, json_schema=json_schema)
+        prompt = self._rewrite_bundled_slash_prompt(prompt, stage)
+        cmd, active_profile, route = self._build_cmd(
+            workspace,
+            profile=profile,
+            json_schema=json_schema,
+            stage=stage,
+        )
 
         attempt = 1
         while True:
             result, trace_path = self._invoke_once(
                 cmd=cmd,
                 active_profile=active_profile,
+                route=route,
                 prompt=prompt,
                 workspace=workspace,
                 timeout_s=timeout_s,
@@ -440,10 +497,81 @@ class ClaudeRunner:
             self._sleep_with_cancel(backoff)
             attempt += 1
 
+    def _inspect_bundled_startup(
+        self,
+        workspace: Path,
+        profile: str | ClaudeInvocationProfile | None,
+    ) -> ClaudeResult:
+        active_profile = self.profile(profile or "plugin_skill")
+        route = route_for(
+            self.provider,
+            self.budget_mode,
+            "plugin_health",
+            active_profile.name,
+            overrides=self.model_overrides,
+        )
+        executable = _resolve_executable(self.claude_bin)
+        issues = validate_plugin_bundle(self.plugin_bundle_info.root) if self.plugin_bundle_info else []
+        errors = [issue.message for issue in issues if issue.severity == "error"]
+        if executable is None:
+            errors.append(f"Claude binary not executable: {self.claude_bin}")
+        stderr = "\n".join(errors)
+        return ClaudeResult(
+            exit_code=0 if not errors else 1,
+            profile="bundled_plugin_health",
+            slash_commands=[f"social-science-research:{name}" for name in sorted(CLAUDE_REQUIRED_SKILLS)]
+            if not errors
+            else [],
+            plugins=[
+                {
+                    "name": "social-science-research",
+                    "source": str(self.plugin_bundle_info.root) if self.plugin_bundle_info else "",
+                    "adapter": "bundled_prompt_adapter",
+                }
+            ]
+            if not errors and self.plugin_bundle_info is not None
+            else [],
+            stderr=stderr,
+            provider=self.provider,
+            provider_label=self.provider_label,
+            model=route.model,
+            reasoning_effort=route.reasoning_effort,
+            route_key=route.route_key,
+        )
+
+    def _rewrite_bundled_slash_prompt(self, prompt: str, stage: str | None) -> str:
+        if self.plugin_bundle_info is None:
+            return prompt
+        if self.plugin_bundle_info.source_mode != PluginSourceMode.BUNDLED:
+            return prompt
+        stripped = prompt.lstrip()
+        if not stripped.startswith("/"):
+            return prompt
+        first, _, rest = stripped.partition("\n")
+        command, _, inline_args = first[1:].partition(" ")
+        skill = command.strip()
+        if skill not in CLAUDE_REQUIRED_SKILLS:
+            return prompt
+        arguments = (inline_args + ("\n" + rest if rest else "")).strip()
+        context = load_stage_plugin_context(
+            self.plugin_bundle_info,
+            stage or skill.replace("-", "_"),
+            provider_mode=self.provider,
+        ).prompt_text
+        return (
+            f"{context}\n\n"
+            "# AutoResearch Stage Request\n\n"
+            f"Run the bundled Social Science Research skill `{skill}`.\n\n"
+            f"Arguments:\n{arguments}\n\n"
+            "Run non-interactively. Apply all permitted workspace edits directly. "
+            "Do not ask follow-up questions; infer from workspace state where possible."
+        )
+
     def _invoke_once(
         self,
         cmd: list[str],
         active_profile: ClaudeInvocationProfile,
+        route: AgentRoute,
         prompt: str,
         workspace: Path,
         timeout_s: int | None,
@@ -467,7 +595,9 @@ class ClaudeRunner:
                 profile=active_profile.name,
                 provider=self.provider,
                 provider_label=self.provider_label,
-                model=active_profile.model,
+                model=route.model,
+                reasoning_effort=route.reasoning_effort,
+                route_key=route.route_key,
                 prompt_preview=prompt[:200] + ("…" if len(prompt) > 200 else ""),
                 prompt_chars=len(prompt),
                 prompt_path=prompt_path or None,
@@ -740,6 +870,9 @@ class ClaudeRunner:
             selector.register(proc.stdout, selectors.EVENT_READ)
             deadline = None if timeout_s is None else t0 + timeout_s
             last_byte_at = t0
+            last_activity_at = t0
+            last_fs_activity_at = _workspace_activity_mtime(workspace) if _is_analysis_stage(stage) else 0.0
+            idle_warning_emitted = False
             termination_signal: int | None = None
             process_group_killed = False
             while True:
@@ -748,11 +881,29 @@ class ClaudeRunner:
                 remaining = 0.5 if deadline is None else deadline - now
                 if deadline is not None and remaining <= 0:
                     raise subprocess.TimeoutExpired(cmd, timeout_s)
-                if (
-                    idle_timeout_s is not None
-                    and now - last_byte_at > idle_timeout_s
-                    and proc.poll() is None
-                ):
+                if _is_analysis_stage(stage):
+                    fs_activity = _workspace_activity_mtime(workspace)
+                    if fs_activity > last_fs_activity_at:
+                        last_fs_activity_at = fs_activity
+                        last_activity_at = now
+                    warning_after_s = _analysis_idle_warning_s()
+                    if (
+                        emit is not None
+                        and idle_timeout_s is not None
+                        and not idle_warning_emitted
+                        and now - last_activity_at > warning_after_s
+                        and proc.poll() is None
+                    ):
+                        idle_warning_emitted = True
+                        emit.emit(
+                            "analysis_idle_warning",
+                            stage=stage,
+                            idle_for_s=round(now - last_activity_at, 2),
+                            stdout_silent_for_s=round(now - last_byte_at, 2),
+                            idle_timeout_s=idle_timeout_s,
+                            trace_path=trace_path or None,
+                        )
+                if idle_timeout_s is not None and now - last_activity_at > idle_timeout_s and proc.poll() is None:
                     raise _IdleTimeoutInternal()
                 ready = selector.select(timeout=min(0.5, remaining))
                 self._raise_if_cancelled(proc)
@@ -760,6 +911,7 @@ class ClaudeRunner:
                     line = proc.stdout.readline()
                     if line:
                         last_byte_at = time.time()
+                        last_activity_at = last_byte_at
                         handle_line(line)
                     elif proc.poll() is not None:
                         break
@@ -834,8 +986,8 @@ class ClaudeRunner:
         else:
             timeout_kind = None
         silent_for_s = (
-            round(time.time() - last_byte_at, 2)
-            if timeout_kind is not None and "last_byte_at" in locals()
+            round(time.time() - last_activity_at, 2)
+            if timeout_kind is not None and "last_activity_at" in locals()
             else None
         )
 
@@ -865,7 +1017,9 @@ class ClaudeRunner:
             trace_path=trace_path or None,
             provider=self.provider,
             provider_label=self.provider_label,
-            model=active_profile.model,
+            model=route.model,
+            reasoning_effort=route.reasoning_effort,
+            route_key=route.route_key,
         )
 
         if emit is not None:
@@ -883,7 +1037,9 @@ class ClaudeRunner:
                 profile=result.profile,
                 provider=result.provider,
                 provider_label=result.provider_label,
-                model=active_profile.model,
+                model=route.model,
+                reasoning_effort=route.reasoning_effort,
+                route_key=route.route_key,
                 claude_version=result.claude_version,
                 model_usage=result.model_usage,
                 structured_output_seen=result.structured_output is not None,
@@ -1028,6 +1184,12 @@ def _write_live_activity(
         "trace_path": trace_path,
     }
     target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    root = _analysis_root_workspace(workspace)
+    if root is not None:
+        mirrored = {**payload, "staging_path": str(workspace)}
+        mirror_target = root / "control" / "live_activity.json"
+        mirror_target.parent.mkdir(parents=True, exist_ok=True)
+        mirror_target.write_text(json.dumps(mirrored, indent=2, sort_keys=True) + "\n")
 
 
 def _terminate_process_group(proc: subprocess.Popen, sig: int) -> None:
@@ -1045,3 +1207,67 @@ def _terminate_process_group(proc: subprocess.Popen, sig: int) -> None:
 def _safe_name(value: str) -> str:
     value = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-._")
     return value[:80] or "claude"
+
+
+def _is_analysis_stage(stage: str | None) -> bool:
+    raw = (stage or "").strip()
+    return raw.startswith("analysis_r") or raw.startswith("analysis_backtrack")
+
+
+def _analysis_idle_warning_s() -> float:
+    raw = os.environ.get("AUTO_RESEARCH_ANALYSIS_IDLE_WARNING_S", "1200")
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 1200.0
+    return max(1.0, value)
+
+
+def _workspace_activity_mtime(workspace: Path) -> float:
+    roots = [
+        workspace / "data",
+        workspace / "scripts",
+        workspace / "output",
+        workspace / "quality_reports",
+        workspace / "control",
+    ]
+    latest = 0.0
+    for root in roots:
+        if not root.exists():
+            continue
+        try:
+            latest = max(latest, root.stat().st_mtime)
+        except OSError:
+            continue
+        if root.is_file():
+            continue
+        try:
+            iterator = root.rglob("*")
+            for path in iterator:
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                latest = max(latest, stat.st_mtime)
+        except OSError:
+            continue
+    return latest
+
+
+def _analysis_root_workspace(workspace: Path) -> Path | None:
+    parts = workspace.parts
+    if len(parts) < 3:
+        return None
+    if parts[-3:-1] == (".auto_research_cache", "analysis_staging"):
+        return workspace.parents[2]
+    return None
+
+
+def _resolve_executable(path_or_name: str) -> str | None:
+    value = (path_or_name or "").strip()
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if path.is_absolute() or "/" in value:
+        return str(path) if os.access(path, os.X_OK) else None
+    return shutil.which(value)

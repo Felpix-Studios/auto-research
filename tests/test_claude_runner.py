@@ -8,6 +8,7 @@ import pytest
 
 import auto_research.claude_runner as claude_runner_module
 from auto_research import runtime
+from auto_research.budget import OPUS_47, SONNET_46
 from auto_research.claude_profiles import plugin_skill
 from auto_research.claude_runner import ClaudeRunner
 from auto_research.events import EventEmitter
@@ -42,16 +43,52 @@ def test_run_strips_embedded_null_bytes(tmp_path: Path, fake_claude_bin: Path):
 @pytest.mark.parametrize("profile", [None, "structured_ingest", "structured_reasoning"])
 def test_build_cmd_always_skips_claude_permissions(tmp_path: Path, profile: str | None):
     runner = ClaudeRunner(claude_bin="claude")
-    cmd, _ = runner._build_cmd(tmp_path, profile=profile)
+    cmd, _, _ = runner._build_cmd(tmp_path, profile=profile)
 
     assert "--dangerously-skip-permissions" in cmd
 
 
 def test_build_cmd_includes_profile_model(tmp_path: Path):
     runner = ClaudeRunner(claude_bin="claude")
-    cmd, _ = runner._build_cmd(tmp_path, profile=plugin_skill("claude-opus-4-7"))
+    cmd, _, _ = runner._build_cmd(tmp_path, profile=plugin_skill("claude-opus-4-7"))
 
     assert cmd[cmd.index("--model") + 1] == "claude-opus-4-7"
+
+
+def test_build_cmd_routes_low_lit_review_to_sonnet_medium(tmp_path: Path):
+    runner = ClaudeRunner(claude_bin="claude", budget_mode="fast-and-dirty")
+    cmd, _, route = runner._build_cmd(tmp_path, stage="lit_review")
+
+    assert route.route_key == "lit_review"
+    assert cmd[cmd.index("--model") + 1] == SONNET_46
+    assert cmd[cmd.index("--effort") + 1] == "medium"
+
+
+def test_build_cmd_routes_low_analysis_to_sonnet_max(tmp_path: Path):
+    runner = ClaudeRunner(claude_bin="claude", budget_mode="fast-and-dirty")
+    cmd, _, route = runner._build_cmd(tmp_path, stage="analysis_r1")
+
+    assert route.route_key == "analysis"
+    assert cmd[cmd.index("--model") + 1] == SONNET_46
+    assert cmd[cmd.index("--effort") + 1] == "max"
+
+
+def test_build_cmd_routes_medium_analysis_to_opus_max(tmp_path: Path):
+    runner = ClaudeRunner(claude_bin="claude", budget_mode="caffeinated-post-doc")
+    cmd, _, route = runner._build_cmd(tmp_path, stage="analysis_r1")
+
+    assert route.route_key == "analysis"
+    assert cmd[cmd.index("--model") + 1] == OPUS_47
+    assert cmd[cmd.index("--effort") + 1] == "max"
+
+
+def test_build_cmd_omits_effort_for_haiku_health_route(tmp_path: Path):
+    runner = ClaudeRunner(claude_bin="claude", budget_mode="fast-and-dirty")
+    cmd, _, route = runner._build_cmd(tmp_path, stage="plugin_health")
+
+    assert route.route_key == "plugin_health"
+    assert cmd[cmd.index("--model") + 1] == "haiku"
+    assert "--effort" not in cmd
 
 
 def test_run_sends_prompt_on_stdin(tmp_path: Path, fake_claude_bin: Path, monkeypatch):
@@ -161,11 +198,18 @@ def test_run_cancellation_kills_child_process_group(tmp_path: Path):
 def test_run_emits_events(tmp_path: Path, fake_claude_bin: Path):
     stream = io.StringIO()
     emitter = EventEmitter(stream=stream)
-    runner = ClaudeRunner(claude_bin=str(fake_claude_bin))
-    runner.run("hello", workspace=tmp_path, emit=emitter, stage="test")
+    runner = ClaudeRunner(claude_bin=str(fake_claude_bin), budget_mode="fast-and-dirty")
+    runner.run("hello", workspace=tmp_path, emit=emitter, stage="lit_review")
     out = stream.getvalue()
     assert '"type": "claude_call_started"' in out
     assert '"type": "claude_call_finished"' in out
+    events = [json.loads(line) for line in out.splitlines()]
+    started = next(ev for ev in events if ev["type"] == "claude_call_started")
+    finished = next(ev for ev in events if ev["type"] == "claude_call_finished")
+    assert started["route_key"] == "lit_review"
+    assert started["reasoning_effort"] == "medium"
+    assert finished["route_key"] == "lit_review"
+    assert finished["reasoning_effort"] == "medium"
 
 
 def test_run_writes_trace_files_and_paths(tmp_path: Path, fake_claude_bin: Path):
@@ -246,6 +290,42 @@ def test_run_detects_local_idle_timeout(tmp_path: Path):
     assert finished["last_stream_event_type"] == "system"
     assert finished["child_pid"] > 0
     assert finished["process_group_killed"] is True
+
+
+def test_analysis_idle_timeout_resets_on_workspace_data_activity(tmp_path: Path):
+    active = tmp_path / "active-analysis-claude"
+    active.write_text(
+        "#!/bin/bash\n"
+        'printf \'{"type":"system","subtype":"init","session_id":"x","claude_code_version":"x","slash_commands":[]}\\n\'\n'
+        "mkdir -p data/interim\n"
+        "for i in 1 2 3 4 5; do\n"
+        "  date +%s > data/interim/progress.txt\n"
+        "  sleep 0.2\n"
+        "done\n"
+        'printf \'{"type":"result","subtype":"success","result":"ok","total_cost_usd":0.001,"usage":{"input_tokens":1,"output_tokens":1}}\\n\'\n'
+        "exit 0\n"
+    )
+    active.chmod(0o755)
+    runner = ClaudeRunner(claude_bin=str(active), min_interval_s=0)
+    stream = io.StringIO()
+    emitter = EventEmitter(stream=stream, run_id="run-active-analysis")
+
+    result = runner.run(
+        "hello",
+        workspace=tmp_path,
+        emit=emitter,
+        stage="analysis_backtrack_r1",
+        timeout_s=10,
+        idle_timeout_s=0.5,
+        max_retries=0,
+    )
+
+    assert result.exit_code == 0
+    assert result.transient_class is None
+    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+    finished = next(ev for ev in events if ev["type"] == "claude_call_finished")
+    assert finished["timed_out"] is False
+    assert finished["timeout_kind"] is None
 
 
 def test_default_idle_timeout_is_thirty_minutes(tmp_path: Path):

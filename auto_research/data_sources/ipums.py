@@ -1,4 +1,4 @@
-"""IPUMS microdata extract connector.
+"""IPUMS extract connector.
 
 The connector reads ``IPUMS_API_KEY`` from the process environment and never
 writes the key to workspace artifacts, events, prompts, or generated scripts.
@@ -17,7 +17,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from auto_research import data_cache
 from auto_research.credentials import IPUMS_CREDENTIAL, require_credential
+from auto_research.data_sources.ipums_catalog import (
+    API_FAMILY_IHGIS,
+    API_FAMILY_MICRODATA,
+    API_FAMILY_NHGIS,
+)
+from auto_research.data_sources.ipums_requests import (
+    IpumsExtractRequest,
+    normalize_ipums_extract_request,
+)
 from auto_research.state import utcnow_iso
 
 API_BASE = "https://api.ipums.org"
@@ -30,6 +40,8 @@ class IpumsResult:
     data_dir: Path
     files: list[Path]
     manifest_path: Path
+    api_family: str = API_FAMILY_MICRODATA
+    poll_history: list[dict[str, Any]] | None = None
 
 
 def resolve_extract(
@@ -38,27 +50,145 @@ def resolve_extract(
     *,
     timeout_s: int | None = None,
     poll_interval_s: float | None = None,
+    emit: Any | None = None,
 ) -> IpumsResult:
+    request = normalize_ipums_extract_request(extract_request)
+    cached = data_cache.find_cached_ipums(Path(workspace), request)
+    if cached is not None:
+        result = _result_from_cached_entry(Path(workspace), cached, request)
+        _emit(
+            emit,
+            "ipums_extract_reused",
+            collection=result.collection,
+            api_family=result.api_family,
+            extract_id=result.extract_id,
+            cache_key=str(cached.get("cache_key") or data_cache.normalized_ipums_key(request)),
+            output_files=[result.manifest_path.relative_to(workspace).as_posix(), *[p.relative_to(workspace).as_posix() for p in result.files]],
+        )
+        return result
+
     key = require_credential(IPUMS_CREDENTIAL, stage="data_resolver")
-    request_payload = _normalize_extract_request(extract_request)
-    collection = str(request_payload.pop("collection")).strip().lower()
+    if request.is_supplemental:
+        result = _download_supplemental(workspace, request, key=key, emit=emit)
+        data_cache.store_cached_ipums(Path(workspace), request, result)
+        return result
+
     timeout = timeout_s if timeout_s is not None else _env_int("AUTO_RESEARCH_IPUMS_TIMEOUT_S", 900)
     poll = poll_interval_s if poll_interval_s is not None else float(
         os.environ.get("AUTO_RESEARCH_IPUMS_POLL_INTERVAL_S", "15")
     )
 
-    submitted = _request_json(
-        "POST",
-        f"{API_BASE}/extracts?collection={urllib.parse.quote(collection)}&version=2",
-        key=key,
-        payload=request_payload,
-    )
+    submitted = _submit_extract(request, key=key)
     extract_id = str(submitted.get("number") or "").strip()
     if not extract_id:
         raise RuntimeError("IPUMS extract submission did not return an extract number")
+    _emit(
+        emit,
+        "ipums_extract_submitted",
+        collection=request.collection,
+        api_family=request.api_family,
+        extract_id=extract_id,
+        status=str(submitted.get("status") or ""),
+    )
 
-    deadline = time.time() + timeout
-    status_payload = submitted
+    status_payload, poll_history = poll_extract(
+        request.collection,
+        extract_id,
+        key=key,
+        timeout_s=timeout,
+        poll_interval_s=poll,
+        emit=emit,
+        api_family=request.api_family,
+    )
+    links = status_payload.get("downloadLinks")
+    if not isinstance(links, dict) or not links:
+        raise RuntimeError(f"IPUMS extract {extract_id} completed without download links")
+
+    out_dir = Path(workspace) / "data" / "raw" / "ipums" / request.collection / extract_id
+    downloaded, link_manifest = download_extract_files(links, out_dir, key=key)
+    manifest_path = write_ipums_manifest(
+        out_dir,
+        request=request,
+        extract_id=extract_id,
+        submitted=submitted,
+        poll_history=poll_history,
+        file_manifest=link_manifest,
+    )
+    result = IpumsResult(
+        collection=request.collection,
+        extract_id=extract_id,
+        data_dir=out_dir,
+        files=downloaded,
+        manifest_path=manifest_path,
+        api_family=request.api_family,
+        poll_history=poll_history,
+    )
+    data_cache.store_cached_ipums(Path(workspace), request, result)
+    return result
+
+
+def _result_from_cached_entry(
+    workspace: Path,
+    entry: dict[str, Any],
+    request: IpumsExtractRequest,
+) -> IpumsResult:
+    manifest_path = _entry_path(workspace, str(entry.get("manifest_path") or ""))
+    data_dir = _entry_path(workspace, str(entry.get("data_dir") or manifest_path.parent))
+    file_paths: list[Path] = []
+    manifest_rel = manifest_path.resolve()
+    for item in entry.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        path = _entry_path(workspace, str(item.get("path") or ""))
+        if path.resolve() != manifest_rel:
+            file_paths.append(path)
+    return IpumsResult(
+        collection=str(entry.get("collection") or request.collection),
+        extract_id=str(entry.get("extract_id") or data_dir.name),
+        data_dir=data_dir,
+        files=file_paths,
+        manifest_path=manifest_path,
+        api_family=str(entry.get("api_family") or request.api_family),
+        poll_history=[],
+    )
+
+
+def _entry_path(workspace: Path, value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else Path(workspace) / path
+
+
+def submit_microdata_extract(request: IpumsExtractRequest, *, key: str) -> dict[str, Any]:
+    if request.api_family != API_FAMILY_MICRODATA:
+        raise ValueError("submit_microdata_extract requires a microdata request")
+    return _submit_extract(request, key=key)
+
+
+def submit_nhgis_extract(request: IpumsExtractRequest, *, key: str) -> dict[str, Any]:
+    if request.api_family != API_FAMILY_NHGIS:
+        raise ValueError("submit_nhgis_extract requires an NHGIS request")
+    return _submit_extract(request, key=key)
+
+
+def submit_ihgis_extract(request: IpumsExtractRequest, *, key: str) -> dict[str, Any]:
+    if request.api_family != API_FAMILY_IHGIS:
+        raise ValueError("submit_ihgis_extract requires an IHGIS request")
+    return _submit_extract(request, key=key)
+
+
+def poll_extract(
+    collection: str,
+    extract_id: str,
+    *,
+    key: str,
+    timeout_s: int,
+    poll_interval_s: float,
+    emit: Any | None = None,
+    api_family: str = API_FAMILY_MICRODATA,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    deadline = time.time() + timeout_s
+    history: list[dict[str, Any]] = []
+    status_payload: dict[str, Any] = {}
     while time.time() < deadline:
         status_payload = _request_json(
             "GET",
@@ -68,19 +198,35 @@ def resolve_extract(
         )
         status = str(status_payload.get("status") or "").lower()
         links = status_payload.get("downloadLinks")
+        snapshot = {
+            "status": status,
+            "download_links_present": isinstance(links, dict) and bool(links),
+            "checked_at": utcnow_iso(),
+        }
+        history.append(snapshot)
+        _emit(
+            emit,
+            "ipums_extract_poll",
+            collection=collection,
+            api_family=api_family,
+            extract_id=extract_id,
+            status=status,
+            download_links_present=snapshot["download_links_present"],
+        )
         if status in {"completed", "produced"} and isinstance(links, dict) and links:
-            break
+            return status_payload, history
         if status in {"failed", "canceled", "cancelled"}:
             raise RuntimeError(f"IPUMS extract {extract_id} ended with status {status}")
-        time.sleep(max(1.0, poll))
-    else:
-        raise RuntimeError(f"IPUMS extract {extract_id} was not ready within {timeout}s")
+        time.sleep(max(1.0, poll_interval_s))
+    raise RuntimeError(f"IPUMS extract {extract_id} was not ready within {timeout_s}s")
 
-    links = status_payload.get("downloadLinks")
-    if not isinstance(links, dict) or not links:
-        raise RuntimeError(f"IPUMS extract {extract_id} completed without download links")
 
-    out_dir = Path(workspace) / "data" / "raw" / "ipums" / collection / extract_id
+def download_extract_files(
+    links: dict[str, Any],
+    out_dir: Path,
+    *,
+    key: str,
+) -> tuple[list[Path], dict[str, Any]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     downloaded: list[Path] = []
     link_manifest: dict[str, Any] = {}
@@ -102,60 +248,114 @@ def resolve_extract(
             "filename": filename,
             "bytes": target.stat().st_size,
             "sha256": actual_sha,
+            "expected_sha256": expected_sha or None,
         }
-
     if not downloaded:
-        raise RuntimeError(f"IPUMS extract {extract_id} had no downloadable files")
+        raise RuntimeError("IPUMS extract had no downloadable files")
+    return downloaded, link_manifest
 
+
+def write_ipums_manifest(
+    out_dir: Path,
+    *,
+    request: IpumsExtractRequest,
+    extract_id: str,
+    submitted: dict[str, Any],
+    poll_history: list[dict[str, Any]],
+    file_manifest: dict[str, Any],
+) -> Path:
     manifest = {
         "provider": "ipums",
-        "collection": collection,
+        "collection": request.collection,
+        "api_family": request.api_family,
         "extract_id": extract_id,
         "created_at": utcnow_iso(),
-        "request": _redacted_request_for_manifest(collection, request_payload),
-        "files": link_manifest,
+        "docs_url": request.docs_url,
+        "metadata_guidance_url": request.metadata_guidance_url,
+        "submitted_request": _redacted_request_for_manifest(request.collection, request.payload),
+        "submitted_status": {
+            "number": submitted.get("number"),
+            "status": submitted.get("status"),
+            "errors": submitted.get("errors"),
+        },
+        "poll_history": poll_history,
+        "files": file_manifest,
     }
     manifest_path = out_dir / "ipums_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    return IpumsResult(
-        collection=collection,
-        extract_id=extract_id,
-        data_dir=out_dir,
-        files=downloaded,
-        manifest_path=manifest_path,
+    return manifest_path
+
+
+def _submit_extract(request: IpumsExtractRequest, *, key: str) -> dict[str, Any]:
+    payload = dict(request.payload)
+    payload.pop("collection", None)
+    return _request_json(
+        "POST",
+        f"{API_BASE}/extracts?collection={urllib.parse.quote(request.collection)}&version=2",
+        key=key,
+        payload=payload,
     )
 
 
+def _download_supplemental(
+    workspace: Path,
+    request: IpumsExtractRequest,
+    *,
+    key: str,
+    emit: Any | None,
+) -> IpumsResult:
+    if not request.supplemental_url:
+        raise RuntimeError("IPUMS supplemental request missing download URL")
+    extract_id = "supplemental-" + hashlib.sha256(request.supplemental_url.encode("utf-8")).hexdigest()[:12]
+    out_dir = Path(workspace) / "data" / "raw" / "ipums" / request.collection / extract_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    filename = _safe_download_name(request.supplemental_url, "supplemental")
+    target = out_dir / filename
+    _emit(
+        emit,
+        "ipums_extract_submitted",
+        collection=request.collection,
+        api_family=request.api_family,
+        extract_id=extract_id,
+        status="supplemental_download",
+    )
+    _download(request.supplemental_url, target, key=key)
+    actual_sha = _sha256(target)
+    manifest_path = write_ipums_manifest(
+        out_dir,
+        request=request,
+        extract_id=extract_id,
+        submitted={"number": extract_id, "status": "supplemental_download"},
+        poll_history=[{"status": "supplemental_download", "download_links_present": True, "checked_at": utcnow_iso()}],
+        file_manifest={
+            "supplemental": {
+                "filename": filename,
+                "bytes": target.stat().st_size,
+                "sha256": actual_sha,
+                "expected_sha256": None,
+            }
+        },
+    )
+    return IpumsResult(
+        collection=request.collection,
+        extract_id=extract_id,
+        data_dir=out_dir,
+        files=[target],
+        manifest_path=manifest_path,
+        api_family=request.api_family,
+        poll_history=[{"status": "supplemental_download", "download_links_present": True, "checked_at": utcnow_iso()}],
+    )
+
+
+def _emit(emit: Any | None, event_type: str, **payload: Any) -> None:
+    if emit is not None:
+        emit.emit(event_type, stage="data_resolver", provider="ipums", **payload)
+
+
 def _normalize_extract_request(raw: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        raise ValueError("IPUMS extract request must be an object")
-    collection = str(raw.get("collection") or "").strip().lower()
-    if not collection:
-        raise ValueError("IPUMS extract request missing collection")
-    samples = _mapping_from_names(raw.get("samples"))
-    variables = _mapping_from_names(raw.get("variables"))
-    if not samples:
-        raise ValueError("IPUMS extract request missing samples")
-    if not variables:
-        raise ValueError("IPUMS extract request missing variables")
-    data_structure = raw.get("dataStructure") or raw.get("data_structure")
-    if not isinstance(data_structure, dict):
-        data_structure = {"rectangular": {"on": str(raw.get("rectangular_on") or "P")}}
-    data_format = str(raw.get("dataFormat") or raw.get("data_format") or "fixed_width").strip()
-    description = str(raw.get("description") or "AutoResearch IPUMS extract").strip()
-    payload: dict[str, Any] = {
-        "collection": collection,
-        "description": description,
-        "dataStructure": data_structure,
-        "dataFormat": data_format,
-        "samples": samples,
-        "variables": variables,
-    }
-    for optional in ("caseSelectWho", "sampleMembers", "timeUseVariables"):
-        value = raw.get(optional)
-        if value is not None:
-            payload[optional] = value
-    return payload
+    """Compatibility wrapper returning the normalized API payload plus collection."""
+    request = normalize_ipums_extract_request(raw)
+    return dict(request.payload)
 
 
 def _mapping_from_names(value: Any) -> dict[str, Any]:

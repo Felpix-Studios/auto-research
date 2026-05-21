@@ -1,0 +1,11 @@
+.DS_Store
+**/.DS_Store
+.claude
+
+# Dev artifacts — not part of the plugin distribution
+/CLAUDE.md
+quality_reports/
+skills-eval-workspace/
+manuscripts/
+output/
+scripts/

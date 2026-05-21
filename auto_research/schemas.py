@@ -111,6 +111,8 @@ DATA_SELECTION_SCHEMA: dict[str, Any] = {
                 "bls_oews",
                 "bls_timeseries",
                 "ipums_microdata",
+                "ipums_nhgis",
+                "ipums_ihgis",
                 "local_file",
                 "other",
             ],
@@ -118,6 +120,51 @@ DATA_SELECTION_SCHEMA: dict[str, Any] = {
         "fallback_candidates": {
             "type": "array",
             "items": {"type": "object"},
+        },
+        "candidate_datasets": {
+            "type": "array",
+            "items": {"type": "object"},
+        },
+        "required_sources": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "role": {"type": "string"},
+                    "name": {"type": "string"},
+                    "access_type": {
+                        "type": "string",
+                        "enum": [
+                            "public_api",
+                            "public_download",
+                            "replication_archive",
+                            "local_file",
+                            "restricted",
+                            "manual",
+                            "none",
+                            "unknown",
+                        ],
+                    },
+                    "source_kind": {
+                        "type": "string",
+                        "enum": [
+                            "generic_http",
+                            "bls_oews",
+                            "bls_timeseries",
+                            "ipums_microdata",
+                            "ipums_nhgis",
+                            "ipums_ihgis",
+                            "local_file",
+                            "other",
+                        ],
+                    },
+                    "url_or_path": {"type": "string"},
+                    "required": {"type": "boolean"},
+                    "notes": {"type": "string"},
+                },
+                "required": ["role", "name", "url_or_path"],
+                "additionalProperties": True,
+            },
         },
         "ipums_extract_request": {
             "type": "object",
@@ -266,6 +313,8 @@ DATA_SELECTION_SCHEMA: dict[str, Any] = {
                 "bls_oews",
                 "bls_timeseries",
                 "ipums_microdata",
+                "ipums_nhgis",
+                "ipums_ihgis",
                 "local_file",
                 "other",
             ],
@@ -273,6 +322,58 @@ DATA_SELECTION_SCHEMA: dict[str, Any] = {
         "fallback_candidates": {
             "type": "array",
             "items": {"type": "object"},
+        },
+        "candidate_datasets": {
+            "type": "array",
+            "items": {"type": "object"},
+        },
+        "required_sources": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "role": {"type": "string"},
+                    "name": {"type": "string"},
+                    "access_type": {
+                        "type": "string",
+                        "enum": [
+                            "public_api",
+                            "public_download",
+                            "replication_archive",
+                            "local_file",
+                            "restricted",
+                            "manual",
+                            "none",
+                            "unknown",
+                        ],
+                    },
+                    "source_kind": {
+                        "type": "string",
+                        "enum": [
+                            "generic_http",
+                            "bls_oews",
+                            "bls_timeseries",
+                            "ipums_microdata",
+                            "ipums_nhgis",
+                            "ipums_ihgis",
+                            "local_file",
+                            "other",
+                        ],
+                    },
+                    "url_or_path": {"type": "string"},
+                    "required": {"type": "boolean"},
+                    "notes": {"type": "string"},
+                },
+                "required": [
+                    "role",
+                    "name",
+                    "access_type",
+                    "source_kind",
+                    "url_or_path",
+                    "required",
+                ],
+                "additionalProperties": True,
+            },
         },
         "ipums_extract_request": {
             "type": "object",

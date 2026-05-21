@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 
@@ -23,6 +24,7 @@ class StagePolicy:
 
 
 CLAUDE_IDLE_TIMEOUT_S = 30 * 60
+ANALYSIS_IDLE_TIMEOUT_S = 60 * 60
 DEFAULT_CLAUDE_WALL_TIMEOUT_S = 2 * 60 * 60
 STRUCTURED_CLAUDE_WALL_TIMEOUT_S = 30 * 60
 
@@ -32,8 +34,8 @@ _POLICIES: dict[str, StagePolicy] = {
     "data_finder": StagePolicy(no_wall_timeout=True, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, max_retries=0, output=OutputBudget(max_words=5000, max_candidate_datasets=10)),
     "data_finder_backtrack": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, max_retries=1, output=OutputBudget(max_words=5000, max_candidate_datasets=10)),
     "provider_docs": StagePolicy(timeout_s=STRUCTURED_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, max_retries=0, output=OutputBudget(max_words=1000)),
-    "analysis_loop": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S),
-    "analysis_backtrack": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, max_retries=1),
+    "analysis_loop": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=ANALYSIS_IDLE_TIMEOUT_S),
+    "analysis_backtrack": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=ANALYSIS_IDLE_TIMEOUT_S, max_retries=1),
     "draft": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S),
     "review_r": StagePolicy(timeout_s=STRUCTURED_CLAUDE_WALL_TIMEOUT_S * 2, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, output=OutputBudget(max_words=1500, max_findings=20)),
     "quality_gate": StagePolicy(timeout_s=STRUCTURED_CLAUDE_WALL_TIMEOUT_S * 2, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, output=OutputBudget(max_words=1200)),
@@ -76,17 +78,29 @@ def policy_for_stage(stage: str | None) -> StagePolicy:
 
 
 def runner_kwargs(stage: str | None) -> dict:
-    policy = policy_for_stage(stage)
+    canonical = canonical_stage(stage)
+    policy = policy_for_stage(canonical)
     kwargs: dict[str, int | float | None] = {}
     if policy.no_wall_timeout:
         kwargs["timeout_s"] = None
     elif policy.timeout_s is not None:
         kwargs["timeout_s"] = policy.timeout_s
-    if policy.idle_timeout_s is not None:
+    if canonical in {"analysis_loop", "analysis_backtrack"}:
+        kwargs["idle_timeout_s"] = _analysis_idle_timeout_s()
+    elif policy.idle_timeout_s is not None:
         kwargs["idle_timeout_s"] = policy.idle_timeout_s
     if policy.max_retries is not None:
         kwargs["max_retries"] = policy.max_retries
     return kwargs
+
+
+def _analysis_idle_timeout_s() -> int:
+    raw = os.environ.get("AUTO_RESEARCH_ANALYSIS_IDLE_TIMEOUT_S", str(ANALYSIS_IDLE_TIMEOUT_S))
+    try:
+        value = int(raw)
+    except ValueError:
+        value = ANALYSIS_IDLE_TIMEOUT_S
+    return max(1, value)
 
 
 def output_budget_for_stage(stage: str | None) -> OutputBudget | None:

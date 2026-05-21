@@ -119,6 +119,8 @@ def _validate_by_type(workspace: Path, sidecar: SidecarEnvelope) -> list[Validat
     elif typ == "analysis_manifest":
         if sidecar.status == "ok" and not sidecar.artifacts:
             issues.append(ValidationIssue("error", "missing_analysis_outputs", "Analysis manifest requires output artifacts."))
+        if sidecar.status == "ok" and not payload.get("provenance_path"):
+            issues.append(ValidationIssue("error", "missing_data_provenance", "Real-data analysis requires output/analysis/data_provenance.json."))
     elif typ == "review_manifest":
         qg_report = payload.get("quality_gate_report")
         paper_review = payload.get("paper_review_report")

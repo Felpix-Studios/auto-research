@@ -1,6 +1,7 @@
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -42,6 +43,7 @@ printf 'table\\n' > output/tables/table_host.tex
 printf 'figure\\n' > output/figures/figure_host.png
 printf 'diagnostics ok\\n' > output/diagnostics/diagnostics_host.txt
 printf 'model\\n' > output/analysis/model_host.rds
+printf '{"inputs":[{"path":"data/raw/public.csv"}]}\\n' > output/analysis/data_provenance.json
 """
     )
     shim.chmod(0o755)
@@ -49,10 +51,41 @@ printf 'model\\n' > output/analysis/model_host.rds
 
 
 def _state_for_workspace(ws: Path) -> RunState:
+    (ws / "data" / "raw").mkdir(parents=True, exist_ok=True)
+    (ws / "data" / "raw" / "public.csv").write_text("x,y\n1,2\n")
     (ws / "quality_reports" / "data_selection_test.json").write_text(
         '{"analysis_goal": "Test analysis"}\n'
     )
     (ws / "quality_reports" / "data_exploration_test.md").write_text("# Data Exploration\n")
+    sidecars = ws / "quality_reports" / "sidecars"
+    sidecars.mkdir(parents=True, exist_ok=True)
+    (sidecars / "data_access_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "sidecar_type": "data_access_manifest",
+                "stage": "data_resolver",
+                "status": "ok",
+                "payload": {
+                    "real_data_verified": True,
+                    "verified_sources": [
+                        {
+                            "role": "primary",
+                            "name": "Public Test Dataset",
+                            "source_kind": "local_file",
+                            "access_type": "local_file",
+                            "source": "data/raw/public.csv",
+                            "resolved_source": "data/raw/public.csv",
+                            "local_path": "data/raw/public.csv",
+                            "sha256": "test",
+                            "size_bytes": 8,
+                        }
+                    ],
+                },
+            }
+        )
+        + "\n"
+    )
     return RunState(
         workspace_path=str(ws),
         budget_mode="fast-and-dirty",
@@ -110,13 +143,13 @@ def test_empirical_non_automatable_data_skips_analysis_with_manifest(tmp_path: P
     manifest = ws / "quality_reports" / "sidecars" / "analysis_manifest.json"
     assert manifest.exists()
     data = json.loads(manifest.read_text())
-    assert data["status"] == "skipped"
-    assert data["payload"]["execution_status"] == "skipped"
+    assert data["status"] == "blocked"
+    assert data["payload"]["execution_status"] == "blocked"
     events = _events(ws)
     assert any(e["type"] == "info" and "not automatable" in e.get("message", "") for e in events)
 
 
-def test_data_analysis_uses_analysis_profile_and_review_stays_default_plugin(
+def test_data_analysis_uses_stage_aware_analysis_and_review_routes(
     tmp_path: Path, fake_claude_bin: Path
 ):
     ws = tmp_path / "ws"
@@ -139,7 +172,11 @@ def test_data_analysis_uses_analysis_profile_and_review_stays_default_plugin(
         if e["type"] == "claude_call_started"
     }
     assert starts["analysis_r1"]["model"] == OPUS_47
-    assert starts["review_r_r1"]["model"] == SONNET_46
+    assert starts["analysis_r1"]["reasoning_effort"] == "max"
+    assert starts["analysis_r1"]["route_key"] == "analysis"
+    assert starts["review_r_r1"]["model"] == OPUS_47
+    assert starts["review_r_r1"]["reasoning_effort"] == "high"
+    assert starts["review_r_r1"]["route_key"] == "review_r"
 
 
 def test_host_rscript_runs_when_analysis_writes_scripts_only(
@@ -262,6 +299,62 @@ def test_host_rscript_log_alone_does_not_satisfy_artifact_gate(
     assert (ws / "output" / "diagnostics" / "analysis_exec.log").exists()
     unresolved = next(e for e in _events(ws) if e["type"] == "analysis_unresolved")
     assert "data-analysis produced no files under output" in unresolved["last_error"]
+
+
+def test_synthetic_analysis_is_blocked_and_not_promoted(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch
+):
+    monkeypatch.setenv("FAKE_CLAUDE_ANALYSIS_SYNTHETIC", "1")
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    state = _state_for_workspace(ws)
+    runner = ClaudeRunner(claude_bin=str(fake_claude_bin), min_interval_s=0)
+
+    result = analysis.run(state, runner, get_budget("fast-and-dirty"), _emitter(ws))
+
+    assert result.analysis_rounds_run == 0
+    assert not list((ws / "scripts" / "R").glob("analysis_*.R"))
+    manifest = json.loads((ws / "quality_reports" / "sidecars" / "analysis_manifest.json").read_text())
+    assert manifest["status"] == "blocked"
+    assert manifest["artifacts"] == []
+    assert manifest["payload"]["rejected_artifacts"]
+    events = _events(ws)
+    assert any(e["type"] == "synthetic_data_blocked" for e in events)
+
+
+def test_root_level_provenance_is_rejected_and_trace_is_promoted(tmp_path: Path):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    state = _state_for_workspace(ws)
+
+    class Runner:
+        provider = "test"
+        provider_label = "Test"
+
+        def run(self, prompt, workspace, **kwargs):
+            trace = workspace / "traces" / "run-1" / "0001_analysis_r1"
+            trace.mkdir(parents=True, exist_ok=True)
+            (trace / "prompt.md").write_text(prompt)
+            (workspace / "scripts" / "R").mkdir(parents=True, exist_ok=True)
+            (workspace / "scripts" / "R" / "run_all.R").write_text("# run\n")
+            (workspace / "data_provenance.json").write_text('{"inputs":[{"path":"data/raw/public.csv"}]}\n')
+            return SimpleNamespace(exit_code=0, transient_class=None, trace_path="traces/run-1/0001_analysis_r1")
+
+    result = analysis.run(state, Runner(), get_budget("fast-and-dirty"), _emitter(ws))
+
+    assert result.analysis_rounds_run == 0
+    unresolved = next(e for e in _events(ws) if e["type"] == "analysis_unresolved")
+    assert "workspace root" in unresolved["last_error"]
+    assert unresolved["failure_class"] == "misplaced_provenance"
+    assert (ws / "traces" / "run-1" / "0001_analysis_r1" / "prompt.md").exists()
+    assert (
+        ws
+        / "output"
+        / "diagnostics"
+        / "analysis_failures"
+        / "round_1"
+        / "data_provenance.json"
+    ).exists()
 
 
 def test_select_run_script_prefers_99_run_all(tmp_path: Path):

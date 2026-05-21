@@ -42,9 +42,7 @@ enum ProviderMode: String, CaseIterable, Identifiable, Codable {
             return (ok, ok ? nil : "Claude binary is missing.")
         case .codexCLI:
             let binaryOK = FileManager.default.isExecutableFile(atPath: settings.codexPath)
-            let pluginOK = settings.codexPluginSourceExists
             if !binaryOK { return (false, "Codex binary is missing.") }
-            if !pluginOK { return (false, "Codex plugin source is missing.") }
             return (true, nil)
         case .anthropicAPI:
             let ok = CredentialStore.shared.has("anthropic")

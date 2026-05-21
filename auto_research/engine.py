@@ -34,6 +34,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         field_label=args.field_label,
         research_idea=args.research_idea,
         codex_plugin_source_path=args.codex_plugin_source_path,
+        plugin_source_mode=args.plugin_source_mode,
+        installed_plugin_path=args.installed_plugin_path,
     )
     write_state_initial(
         workspace,
@@ -46,6 +48,11 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.allow_generated_data_collection:
+        print(
+            "warning: --allow-generated-data-collection is deprecated and ignored; empirical runs require verified real data",
+            file=sys.stderr,
+        )
     return orchestrator_run(
         Path(args.workspace).resolve(),
         args.mode,
@@ -61,6 +68,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         writing_model=args.writing_model,
         codex_model=args.codex_model,
         codex_plugin_source_path=args.codex_plugin_source_path,
+        plugin_source_mode=args.plugin_source_mode,
+        installed_plugin_path=args.installed_plugin_path,
         python_path=sys.executable,
         allow_generated_data_collection=args.allow_generated_data_collection,
     )
@@ -126,6 +135,8 @@ def cmd_providers(args: argparse.Namespace) -> int:
         claude_bin=args.claude_bin,
         codex_bin=args.codex_bin,
         codex_plugin_source_path=args.codex_plugin_source_path,
+        plugin_source_mode=args.plugin_source_mode,
+        installed_plugin_path=args.installed_plugin_path,
     )
     if args.format == "json":
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -156,6 +167,8 @@ def main(argv: list[str] | None = None) -> int:
         default=ProviderMode.CLAUDE_CODE_CLI.value,
     )
     p_init.add_argument("--codex-plugin-source-path", default=None)
+    p_init.add_argument("--plugin-source-mode", choices=["bundled", "installed"], default="bundled")
+    p_init.add_argument("--installed-plugin-path", default=None)
     p_init.set_defaults(func=cmd_init)
 
     p_run = sub.add_parser("run", help="drive a configured workspace")
@@ -177,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--writing-model", default=None)
     p_run.add_argument("--codex-model", default=None)
     p_run.add_argument("--codex-plugin-source-path", default=None)
+    p_run.add_argument("--plugin-source-mode", choices=["bundled", "installed"], default="bundled")
+    p_run.add_argument("--installed-plugin-path", default=None)
     p_run.add_argument("--allow-generated-data-collection", action="store_true")
     p_run.set_defaults(func=cmd_run)
 
@@ -209,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
     p_providers.add_argument("--claude-bin", default="claude")
     p_providers.add_argument("--codex-bin", default="codex")
     p_providers.add_argument("--codex-plugin-source-path", default=None)
+    p_providers.add_argument("--plugin-source-mode", choices=["bundled", "installed"], default="bundled")
+    p_providers.add_argument("--installed-plugin-path", default=None)
     p_providers.set_defaults(func=cmd_providers)
 
     args = parser.parse_args(argv)

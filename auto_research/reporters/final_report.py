@@ -371,6 +371,12 @@ def _ordered_stages_for_report(observed: list[str]) -> list[str]:
         "review_paper_r": "manuscript_review_loop",
         "revise_paper_r": "manuscript_review_loop",
         "review_triage": "manuscript_review_loop",
+        "proofread_final": "final_polish",
+        "revise_proofread_final": "final_polish",
+        "validate_bib": "final_polish",
+        "render_pdf": "final_polish",
+        "final_polish_latex_compile": "final_polish",
+        "final_polish_latex_repair": "final_polish",
     }
 
     def sort_key(name: str) -> tuple[int, int, str]:

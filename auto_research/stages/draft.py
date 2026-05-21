@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from auto_research.claude_runner import require_clean_exit
 from auto_research.context_builder import build_context
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
-from auto_research.sidecars import ArtifactRef, SidecarEnvelope
+from auto_research.sidecars import ArtifactRef, SidecarEnvelope, load_sidecar
 from auto_research.stage_policy import runner_kwargs
 from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import write_validated_sidecar
@@ -35,6 +35,7 @@ def run(
     emit: EventEmitter,
 ) -> RunState:
     workspace = Path(state.workspace_path)
+    _assert_empirical_ready_for_draft(state, workspace)
     track_suffix = _track_suffix(state)
     compact_context = build_context(workspace, "draft", markdown_excerpt_chars=1500)
     prompt = (
@@ -121,22 +122,6 @@ def _track_suffix(state: RunState) -> str:
             "empirical findings. Any tables or figures must be conceptual or explicitly "
             "identified as literature summaries."
         )
-    if not state.real_data_verified:
-        return (
-            "This is an empirical research idea, but real data access was not verified. "
-            "Draft the manuscript as a transparent research proposal or literature-grounded "
-            "paper idea: describe the question, intended data, and access limitation. "
-            "Do not invent estimates, completed tables, completed figures, p-values, "
-            "model coefficients, datasets, or empirical findings."
-        )
-    if int(state.analysis_rounds_run or 0) == 0:
-        return (
-            "This is an empirical research idea, but the automated analysis did not "
-            "complete successfully. Draft the manuscript as a transparent research "
-            "proposal or paper idea: describe the question, design, intended data, "
-            "and failure diagnostics. Do not invent estimates, completed tables, "
-            "completed figures, p-values, model coefficients, or empirical findings."
-        )
     review_note = ""
     critical = int(state.r_review_critical_count or 0)
     high = int(state.r_review_high_count or 0)
@@ -154,6 +139,22 @@ def _track_suffix(state: RunState) -> str:
         "estimates or placeholder results."
         + review_note
     )
+
+
+def _assert_empirical_ready_for_draft(state: RunState, workspace: Path) -> None:
+    if state.used_theoretical_fallback or state.research_track != "empirical":
+        return
+    analysis_manifest = load_sidecar(workspace, "analysis_manifest")
+    analysis_status = analysis_manifest.status if analysis_manifest is not None else None
+    if (
+        not state.real_data_verified
+        or int(state.analysis_rounds_run or 0) <= 0
+        or analysis_status != "ok"
+    ):
+        raise RuntimeError(
+            "empirical draft blocked: verified real data and a clean analysis_manifest "
+            "status=ok are required before /write-paper"
+        )
 
 
 def _snapshot_manuscripts(workspace: Path) -> dict[Path, int]:
@@ -204,9 +205,13 @@ def _draft_caveats(state: RunState) -> list[str]:
 
 
 def _empirical_claims_allowed(state: RunState) -> bool:
+    workspace = Path(state.workspace_path)
+    analysis_manifest = load_sidecar(workspace, "analysis_manifest")
     return (
         state.research_track == "empirical"
         and state.real_data_verified
         and not state.used_theoretical_fallback
         and int(state.analysis_rounds_run or 0) > 0
+        and analysis_manifest is not None
+        and analysis_manifest.status == "ok"
     )

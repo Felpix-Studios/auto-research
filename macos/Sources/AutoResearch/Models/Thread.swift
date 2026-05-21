@@ -334,18 +334,76 @@ final class ResearchThread: ObservableObject, Identifiable {
         NSWorkspace.shared.activateFileViewerSelecting([workspaceURL])
     }
 
-    /// Open the manuscript. Prefers the rendered PDF (if `render_pdf` succeeded);
-    /// falls back to the `.tex` source when the PDF is missing or compile failed.
+    /// Open the manuscript. Prefers the rendered PDF when available, including
+    /// older runs whose state did not persist `manuscript_pdf_path`.
     func openManuscript() {
-        let candidates: [String?] = [manuscriptPdfPath, manuscriptPath]
-        for rel in candidates {
-            guard let rel, !rel.isEmpty else { continue }
-            let abs = workspaceURL.appendingPathComponent(rel)
-            if FileManager.default.fileExists(atPath: abs.path) {
-                NSWorkspace.shared.open(abs)
-                return
+        guard let url = preferredManuscriptURL() else { return }
+        if url.pathExtension.caseInsensitiveCompare("pdf") == .orderedSame {
+            openPDFInPreviewIfAvailable(url)
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func preferredManuscriptURL() -> URL? {
+        if let explicitPDF = existingWorkspaceFile(manuscriptPdfPath) {
+            return explicitPDF
+        }
+        let texURL = existingWorkspaceFile(manuscriptPath)
+        if let texURL {
+            let siblingPDF = texURL.deletingPathExtension().appendingPathExtension("pdf")
+            if FileManager.default.fileExists(atPath: siblingPDF.path) {
+                return siblingPDF
             }
         }
+        if let discoveredPDF = newestManuscriptPDF(preferredDirectory: texURL?.deletingLastPathComponent()) {
+            return discoveredPDF
+        }
+        return texURL
+    }
+
+    private func existingWorkspaceFile(_ relativeOrAbsolutePath: String?) -> URL? {
+        guard let path = relativeOrAbsolutePath, !path.isEmpty else { return nil }
+        let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : workspaceURL.appendingPathComponent(path)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private func newestManuscriptPDF(preferredDirectory: URL?) -> URL? {
+        var directories: [URL] = []
+        if let preferredDirectory {
+            directories.append(preferredDirectory)
+        }
+        directories.append(workspaceURL.appendingPathComponent("manuscripts", isDirectory: true))
+
+        let fm = FileManager.default
+        var seen = Set<String>()
+        var pdfs: [URL] = []
+        for directory in directories where !seen.contains(directory.path) {
+            seen.insert(directory.path)
+            guard let contents = try? fm.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            pdfs.append(contentsOf: contents.filter { $0.pathExtension.caseInsensitiveCompare("pdf") == .orderedSame })
+        }
+        return pdfs.sorted { lhs, rhs in
+            modificationDate(lhs) > modificationDate(rhs)
+        }.first
+    }
+
+    private func modificationDate(_ url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+    }
+
+    private func openPDFInPreviewIfAvailable(_ url: URL) {
+        let previewURL = URL(fileURLWithPath: "/System/Applications/Preview.app")
+        guard FileManager.default.fileExists(atPath: previewURL.path) else {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open([url], withApplicationAt: previewURL, configuration: configuration) { _, _ in }
     }
 
     func openArtifact(relativePath: String, revealInFinder: Bool) {

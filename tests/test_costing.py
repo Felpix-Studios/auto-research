@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from auto_research.agent_routing import CODEX_54
 from auto_research.budget import OPUS_47, SONNET_46
 from auto_research.budget import get as get_budget
 from auto_research.costing import (
@@ -148,10 +149,10 @@ def test_forecast_combines_actuals_remaining_stages_and_mode_routing(tmp_path: P
     assert forecast.actual_cost_usd == pytest.approx(4.0)
     assert forecast.projected_remaining_usd_mid > 0
     stages = {stage.stage: stage for stage in forecast.stages}
-    assert stages["data_finder"].model == SONNET_46
+    assert stages["data_finder"].model == OPUS_47
     assert stages["analysis_loop"].model == OPUS_47
     assert stages["draft"].model == OPUS_47
-    assert stages["manuscript_review_loop"].model == SONNET_46
+    assert stages["manuscript_review_loop"].model == OPUS_47
     assert forecast.model_mix[SONNET_46] == pytest.approx(1.0)
 
 
@@ -210,6 +211,23 @@ def test_effective_model_roles_drive_forecast_models(tmp_path: Path):
     assert stages["draft"].model == SONNET_46
 
 
+def test_codex_forecast_uses_route_models_and_nonzero_rates(tmp_path: Path):
+    state = RunState(
+        workspace_path=str(tmp_path),
+        budget_mode="fast-and-dirty",
+        provider_mode="codex_cli",
+        research_track="empirical",
+    )
+
+    forecast = build_forecast(tmp_path, state, get_budget("fast-and-dirty"))
+    stages = {stage.stage: stage for stage in forecast.stages}
+
+    assert stages["data_finder"].model == CODEX_54
+    assert stages["analysis_loop"].model == CODEX_54
+    assert stages["analysis_loop"].projected_remaining_usd_mid > 0
+    assert forecast.projected_total_usd_mid > 0
+
+
 def test_active_call_estimate_is_separate_from_actual(tmp_path: Path):
     state = RunState(
         workspace_path=str(tmp_path),
@@ -254,7 +272,7 @@ def test_theoretical_forecast_skips_data_and_analysis(tmp_path: Path):
     assert "analysis_loop" not in remaining_stages
 
 
-def test_write_cost_forecast_writes_sidecar_and_compact_event(tmp_path: Path):
+def test_write_cost_forecast_writes_sidecar_without_event(tmp_path: Path):
     stream_path = tmp_path / "events.jsonl"
     emit = EventEmitter(stream_path, run_id="run-1")
     state = RunState(workspace_path=str(tmp_path), budget_mode="fast-and-dirty", run_id="run-1")
@@ -265,8 +283,7 @@ def test_write_cost_forecast_writes_sidecar_and_compact_event(tmp_path: Path):
     assert payload["schema_version"] == 2
     assert payload["actual_cost_usd"] == forecast.actual_cost_usd
     assert "display_spend_usd_mid" in payload
-    events = [json.loads(line) for line in stream_path.read_text().splitlines()]
-    assert events[-1]["type"] == "cost_forecast"
+    assert not stream_path.exists() or stream_path.read_text() == ""
 
 
 def test_budget_estimates_expose_range():

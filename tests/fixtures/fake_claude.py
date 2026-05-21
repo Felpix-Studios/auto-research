@@ -125,6 +125,10 @@ def main() -> int:
 def _synth_response(workspace: Path, prompt: str) -> str:
     p = prompt.strip()
     lower = p.lower()
+    bundled_skill = re.search(r"run the bundled social science research skill `([^`]+)`", lower)
+    if bundled_skill:
+        p = f"/{bundled_skill.group(1)}"
+        lower = p.lower()
 
     # Batched paper summary prompt — return JSON object with papers array
     if "papers json begins" in lower and '"filename"' in lower:
@@ -340,10 +344,13 @@ def _synth_response(workspace: Path, prompt: str) -> str:
             return "Analysis failed to write artifacts."
         existing = list((workspace / "scripts" / "R").glob("analysis_*.R"))
         idx = len(existing) + 1
+        script_body = "library(readr)\n# fake analysis\n"
+        if os.environ.get("FAKE_CLAUDE_ANALYSIS_SYNTHETIC") == "1":
+            script_body += "# synthetic placeholder panel for test\n"
         write_file(
             workspace,
             f"scripts/R/analysis_{idx}.R",
-            "library(readr)\n# fake analysis\n",
+            script_body,
         )
         write_file(
             workspace,
@@ -357,6 +364,7 @@ def _synth_response(workspace: Path, prompt: str) -> str:
                 "writeLines('figure', 'output/figures/figure_from_run_all.png')",
                 "writeLines('diagnostics ok', 'output/diagnostics/diagnostics_from_run_all.txt')",
                 "writeLines('model', 'output/analysis/model_from_run_all.rds')",
+                "writeLines('{\"inputs\":[{\"path\":\"data/raw/public.csv\"}]}', 'output/analysis/data_provenance.json')",
                 "",
             ]),
         )
@@ -388,6 +396,11 @@ def _synth_response(workspace: Path, prompt: str) -> str:
             workspace,
             f"output/analysis/model_{idx}.rds",
             "fakerds",
+        )
+        write_file(
+            workspace,
+            "output/analysis/data_provenance.json",
+            json.dumps({"inputs": [{"path": "data/raw/public.csv"}]}),
         )
         return "Analysis written."
 

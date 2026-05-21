@@ -21,7 +21,8 @@ final class AppSettings: ObservableObject {
     @Published var ingestModel: String { didSet { defaults.set(ingestModel, forKey: Keys.ingestModel) } }
     @Published var reasoningModel: String { didSet { defaults.set(reasoningModel, forKey: Keys.reasoningModel) } }
     @Published var pluginModel: String { didSet { defaults.set(pluginModel, forKey: Keys.pluginModel) } }
-    @Published var codexPluginSourcePath: String { didSet { defaults.set(codexPluginSourcePath, forKey: Keys.codexPluginSourcePath) } }
+    @Published var useInstalledPlugin: Bool { didSet { defaults.set(useInstalledPlugin, forKey: Keys.useInstalledPlugin) } }
+    @Published var installedPluginPath: String { didSet { defaults.set(installedPluginPath, forKey: Keys.installedPluginPath) } }
     @Published var codexModel: String { didSet { defaults.set(codexModel, forKey: Keys.codexModel) } }
     @Published var anthropicIngestModel: String { didSet { defaults.set(anthropicIngestModel, forKey: Keys.anthropicIngestModel) } }
     @Published var anthropicReasoningModel: String { didSet { defaults.set(anthropicReasoningModel, forKey: Keys.anthropicReasoningModel) } }
@@ -45,6 +46,8 @@ final class AppSettings: ObservableObject {
         static let ingestModel = "auto_research.ingestModel"
         static let reasoningModel = "auto_research.reasoningModel"
         static let pluginModel = "auto_research.pluginModel"
+        static let useInstalledPlugin = "auto_research.useInstalledPlugin"
+        static let installedPluginPath = "auto_research.installedPluginPath"
         static let codexPluginSourcePath = "auto_research.codexPluginSourcePath"
         static let codexModel = "auto_research.codexModel"
         static let anthropicIngestModel = "auto_research.anthropicIngestModel"
@@ -84,8 +87,13 @@ final class AppSettings: ObservableObject {
         self.ingestModel = defaults.string(forKey: Keys.ingestModel) ?? ""
         self.reasoningModel = defaults.string(forKey: Keys.reasoningModel) ?? ""
         self.pluginModel = defaults.string(forKey: Keys.pluginModel) ?? ""
-        self.codexPluginSourcePath = defaults.string(forKey: Keys.codexPluginSourcePath)
-            ?? "\(NSHomeDirectory())/Developer/2026/social-science-research-codex"
+        let migratedPluginPath = defaults.string(forKey: Keys.installedPluginPath)
+            ?? defaults.string(forKey: Keys.codexPluginSourcePath)
+            ?? "\(NSHomeDirectory())/Developer/2026/social-science-research"
+        self.installedPluginPath = migratedPluginPath
+        self.useInstalledPlugin = defaults.object(forKey: Keys.useInstalledPlugin) == nil
+            ? false
+            : defaults.bool(forKey: Keys.useInstalledPlugin)
         self.codexModel = defaults.string(forKey: Keys.codexModel) ?? ""
         self.anthropicIngestModel = defaults.string(forKey: Keys.anthropicIngestModel) ?? ""
         self.anthropicReasoningModel = defaults.string(forKey: Keys.anthropicReasoningModel) ?? ""
@@ -100,18 +108,65 @@ final class AppSettings: ObservableObject {
         URL(fileURLWithPath: (libraryDirectoryPath as NSString).expandingTildeInPath, isDirectory: true)
     }
 
-    var codexPluginSourceURL: URL {
-        URL(fileURLWithPath: (codexPluginSourcePath as NSString).expandingTildeInPath, isDirectory: true)
+    var pluginSourceMode: String {
+        useInstalledPlugin ? "installed" : "bundled"
     }
 
-    var codexPluginSourceExists: Bool {
+    var installedPluginURL: URL {
+        URL(fileURLWithPath: (installedPluginPath as NSString).expandingTildeInPath, isDirectory: true)
+    }
+
+    var installedPluginExists: Bool {
         FileManager.default.fileExists(
-            atPath: codexPluginSourceURL.appendingPathComponent(".codex-plugin/plugin.json").path
+            atPath: installedPluginURL.appendingPathComponent(".claude-plugin/plugin.json").path
+        ) || FileManager.default.fileExists(
+            atPath: installedPluginURL.appendingPathComponent(".codex-plugin/plugin.json").path
         )
     }
 
+    var bundledPluginVersion: String? {
+        guard let manifest = bundledPluginManifest else { return "1.0.4" }
+        return manifest["plugin_version"] as? String ?? manifest["version"] as? String ?? "1.0.4"
+    }
+
+    var bundledPluginStatus: String {
+        bundledPluginResourceURL == nil ? "Bundled via Python package" : "Bundled in app resources"
+    }
+
+    var selectedPluginSourceLabel: String {
+        if useInstalledPlugin {
+            return installedPluginExists ? "Installed" : "Bundled fallback"
+        }
+        return "Bundled"
+    }
+
+    var codexPluginSourceURL: URL { installedPluginURL }
+    var codexPluginSourceExists: Bool { installedPluginExists }
+
     func ensureLibraryDirectoryExists() throws {
         try FileManager.default.createDirectory(at: libraryDirectoryURL, withIntermediateDirectories: true)
+    }
+
+    private var bundledPluginResourceURL: URL? {
+        let candidate = Bundle.main.resourceURL?
+            .appendingPathComponent("BundledPlugins", isDirectory: true)
+            .appendingPathComponent("social-science-research", isDirectory: true)
+        guard let candidate,
+              FileManager.default.fileExists(
+                atPath: candidate.appendingPathComponent(".claude-plugin/plugin.json").path
+              ) else {
+            return nil
+        }
+        return candidate
+    }
+
+    private var bundledPluginManifest: [String: Any]? {
+        guard let url = bundledPluginResourceURL?.appendingPathComponent("auto_research_bundle.json"),
+              let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return object
     }
 
     // MARK: - Discovery helpers

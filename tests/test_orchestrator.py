@@ -114,7 +114,103 @@ def test_provider_reasoning_efforts_are_role_aware_for_openai_family():
     assert set(high.values()) == {"high"}
 
 
-def test_medium_routes_opus_only_to_analysis_and_draft(
+def test_cli_runner_construction_preserves_routing_inputs():
+    runner = orchestrator_module.create_runner(
+        ProviderMode.CODEX_CLI,
+        budget_mode="fast-and-dirty",
+        model_overrides={"codex_model": "custom-codex"},
+    )
+
+    assert runner.budget_mode == "fast-and-dirty"
+    assert runner.model_overrides == {"codex_model": "custom-codex"}
+
+
+def test_main_stage_list_runs_pdf_verification_inside_final_polish():
+    stage_names = [name for name, _ in orchestrator_module.STAGES]
+
+    assert "final_polish" in stage_names
+    assert "render_pdf" not in stage_names
+
+
+def test_resumed_empirical_data_stage_reenters_real_data_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state = RunState(
+        workspace_path=str(ws),
+        budget_mode="fast-and-dirty",
+        research_track="empirical",
+        stages_completed=["data_finder"],
+        run_id="resume-test",
+    )
+    state.save(ws / "state.json")
+    calls: list[str] = []
+
+    class DummyRunner:
+        provider_label = "dummy"
+
+    def fake_loop(workspace, state, state_path, runner, budget, emit, cancel_event):
+        calls.append("loop")
+        state.real_data_verified = True
+        state.analysis_rounds_run = 1
+        sidecars = workspace / "quality_reports" / "sidecars"
+        sidecars.mkdir(parents=True, exist_ok=True)
+        (sidecars / "analysis_manifest.json").write_text(json.dumps({"status": "ok"}))
+        for stage_name in ("data_finder", "data_resolver", "analysis_loop"):
+            if stage_name not in state.stages_completed:
+                state.stages_completed.append(stage_name)
+        state.save(state_path)
+        return state, False
+
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+    monkeypatch.setattr(orchestrator_module, "create_runner", lambda *args, **kwargs: DummyRunner())
+    monkeypatch.setattr(
+        orchestrator_module,
+        "STAGES",
+        [
+            ("data_finder", lambda s, r, b, e: s),
+            ("data_resolver", lambda s, r, b, e: s),
+            ("analysis_loop", lambda s, r, b, e: s),
+        ],
+    )
+    monkeypatch.setattr(orchestrator_module, "_run_empirical_real_data_loop", fake_loop)
+    monkeypatch.setattr(final_report, "run", lambda state, runner, budget, emit: state)
+
+    rc = orchestrator_run(ws, "fast-and-dirty")
+
+    assert rc == 0
+    assert calls == ["loop"]
+
+
+def test_empirical_retry_classifier_keeps_analysis_failures_in_analysis_loop(tmp_path: Path):
+    ws = tmp_path / "ws"
+    sidecars = ws / "quality_reports" / "sidecars"
+    sidecars.mkdir(parents=True)
+    (sidecars / "analysis_manifest.json").write_text(
+        json.dumps(
+            {
+                "status": "blocked",
+                "caveats": ["analysis did not write output/analysis/data_provenance.json"],
+                "payload": {"limitations": ["analysis did not write output/analysis/data_provenance.json"]},
+            }
+        )
+        + "\n"
+    )
+    state = RunState(
+        workspace_path=str(ws),
+        budget_mode="fast-and-dirty",
+        research_track="empirical",
+        real_data_verified=True,
+    )
+
+    assert (
+        orchestrator_module._empirical_retry_decision(state, ws)
+        is orchestrator_module.EmpiricalRetryDecision.RERUN_ANALYSIS
+    )
+
+
+def test_medium_routes_use_stage_aware_opus_efforts(
     tmp_path: Path, fake_claude_bin: Path
 ):
     ws = tmp_path / "ws"
@@ -127,20 +223,20 @@ def test_medium_routes_opus_only_to_analysis_and_draft(
 
     assert rc == 0
     events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
-    models = {
-        e["stage"]: e.get("model")
+    routes = {
+        e["stage"]: (e.get("model"), e.get("reasoning_effort"), e.get("route_key"))
         for e in events
         if e["type"] == "claude_call_started" and e.get("stage") not in {"plugin_health"}
     }
-    assert models["lit_review"] == SONNET_46
-    assert models["data_finder"] == SONNET_46
-    assert models["analysis_r1"] == OPUS_47
-    assert models["review_r_r1"] == SONNET_46
-    assert models["draft"] == OPUS_47
-    assert models["proofread_initial"] == SONNET_46
-    assert models["revise_proofread"] == SONNET_46
-    assert models["quality_gate_r1"] == SONNET_46
-    assert models["review_paper_r1"] == SONNET_46
+    assert routes["lit_review"] == (OPUS_47, "medium", "lit_review")
+    assert routes["data_finder"] == (OPUS_47, "medium", "data_finder")
+    assert routes["analysis_r1"] == (OPUS_47, "max", "analysis")
+    assert routes["review_r_r1"] == (OPUS_47, "high", "review_r")
+    assert routes["draft"] == (OPUS_47, "max", "draft")
+    assert routes["proofread_initial"] == (OPUS_47, "medium", "proofread")
+    assert routes["revise_proofread"] == (OPUS_47, "high", "revise_paper")
+    assert routes["quality_gate_r1"] == (OPUS_47, "high", "quality_gate")
+    assert routes["review_paper_r1"] == (OPUS_47, "high", "review_paper")
 
 
 def test_plugin_model_override_flows_to_analysis_and_writing_by_default(
@@ -293,6 +389,7 @@ def test_full_orchestrator_skipping_ingest(tmp_path: Path, fake_claude_bin: Path
         "topic_manifest.json",
         "spec_manifest.json",
         "lit_review_manifest.json",
+        "paper_download_manifest.json",
         "research_design_manifest.json",
         "data_selection_manifest.json",
         "data_access_manifest.json",
@@ -319,7 +416,7 @@ def test_full_orchestrator_skipping_ingest(tmp_path: Path, fake_claude_bin: Path
     assert "claude_call_finished" in types
     assert "artifact_summary" in types
     assert "sidecar_validated" in types
-    assert "cost_forecast" in types
+    assert "cost_forecast" not in types
     assert "claude_tool_call" not in types
     assert "claude_tool_result" not in types
     assert "claude_text" not in types
@@ -398,21 +495,20 @@ def test_restricted_data_selection_never_falls_back_to_theoretical(
 
     Previously, when /data-finder returned a restricted selection the engine
     rewrote the spec as theoretical and continued. Per plan §A3, empirical
-    projects keep retrying until either real data is verified or the hard
-    safety cap is reached. This test verifies the new behavior:
+    projects keep retrying until real data is verified or the user cancels.
+    The test sets a retry-loop limit to keep the fixture bounded and verifies:
 
     - `used_theoretical_fallback` stays False
     - `research_track` stays "empirical"
-    - `data_access_status` ends as "failed" (hard cap reached) rather than the
+    - `data_access_status` ends as "failed" (bounded fixture limit) rather than the
       legacy "skipped"-then-theoretical path
     """
     monkeypatch.setenv("FAKE_CLAUDE_DATA_SELECTION", "restricted")
+    monkeypatch.setenv("AUTO_RESEARCH_DATA_RETRY_MAX_LOOPS", "1")
 
-    # Keep the empirical retry loop bounded for the test and short-circuit the
-    # HTTP probe so it doesn't actually hit example.com.
+    # Short-circuit the HTTP probe so it doesn't actually hit example.com.
     from auto_research.stages import data_resolver as _data_resolver
 
-    monkeypatch.setattr(_data_resolver, "DATA_ACQUISITION_HARD_CAP", 2)
     monkeypatch.setattr(
         _data_resolver,
         "_probe_http",
@@ -428,7 +524,8 @@ def test_restricted_data_selection_never_falls_back_to_theoretical(
     rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
 
     final = RunState.load(ws / "state.json")
-    assert rc == 0
+    assert rc == 1
+    assert final.status == "failed"
     assert final.used_theoretical_fallback is False, (
         "empirical projects must not silently rewrite as theoretical"
     )
@@ -460,10 +557,11 @@ def test_review_r_critical_high_triggers_bounded_analysis_fix_loop(
     assert final.r_review_critical_count == 0
 
 
-def test_unresolved_r_review_issues_do_not_abort_paper_generation(
+def test_unresolved_r_review_issues_block_empirical_draft(
     tmp_path: Path, fake_claude_bin: Path, monkeypatch
 ):
     monkeypatch.setenv("FAKE_CLAUDE_R_REVIEW", "critical")
+    monkeypatch.setenv("AUTO_RESEARCH_DATA_RETRY_MAX_LOOPS", "1")
     ws = tmp_path / "ws"
     create_workspace(ws, field="econ", author="A", project_name="P")
     _prime_workspace_post_ingest(ws)
@@ -473,10 +571,10 @@ def test_unresolved_r_review_issues_do_not_abort_paper_generation(
     rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
 
     final = RunState.load(ws / "state.json")
-    assert rc == 0
-    assert final.status == ThreadStatus.DONE.value
-    assert "draft" in final.stages_completed
-    assert final.manuscript_path is not None
+    assert rc == 1
+    assert final.status == ThreadStatus.FAILED.value
+    assert "draft" not in final.stages_completed
+    assert final.manuscript_path is None
     assert (final.r_review_critical_count or 0) > 0
     events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
     assert any(e["type"] == "analysis_review_unresolved" for e in events)

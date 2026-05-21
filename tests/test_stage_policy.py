@@ -1,4 +1,5 @@
 from auto_research.stage_policy import (
+    ANALYSIS_IDLE_TIMEOUT_S,
     CLAUDE_IDLE_TIMEOUT_S,
     DEFAULT_CLAUDE_WALL_TIMEOUT_S,
     output_budget_text,
@@ -42,14 +43,12 @@ def test_review_and_revise_budgets_use_stage_specific_limits():
     assert "Revision summary maximum: 1000 words" in output_budget_text("revise_paper_r1")
 
 
-def test_all_claude_stage_policies_use_thirty_minute_idle_timeout():
+def test_non_analysis_claude_stage_policies_use_thirty_minute_idle_timeout():
     stages = [
         "lit_review",
         "data_finder",
         "data_finder_backtrack",
         "provider_docs_ipums",
-        "analysis_r1",
-        "analysis_backtrack_r1",
         "draft",
         "review_r_r1",
         "quality_gate_r1",
@@ -60,3 +59,8 @@ def test_all_claude_stage_policies_use_thirty_minute_idle_timeout():
     ]
     for stage in stages:
         assert runner_kwargs(stage)["idle_timeout_s"] == CLAUDE_IDLE_TIMEOUT_S
+
+
+def test_analysis_stage_policy_uses_longer_activity_aware_idle_timeout():
+    assert runner_kwargs("analysis_r1")["idle_timeout_s"] == ANALYSIS_IDLE_TIMEOUT_S
+    assert runner_kwargs("analysis_backtrack_r1")["idle_timeout_s"] == ANALYSIS_IDLE_TIMEOUT_S

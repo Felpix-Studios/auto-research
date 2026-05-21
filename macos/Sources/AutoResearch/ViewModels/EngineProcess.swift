@@ -7,7 +7,8 @@ final class EngineProcess {
     private let pythonPath: String
     private let claudePath: String
     private let codexPath: String
-    private let codexPluginSourcePath: String
+    private let pluginSourceMode: String
+    private let installedPluginPath: String
     private let ingestModel: String
     private let reasoningModel: String
     private let pluginModel: String
@@ -38,7 +39,8 @@ final class EngineProcess {
         self.pythonPath = settings.pythonPath
         self.claudePath = settings.claudePath
         self.codexPath = settings.codexPath
-        self.codexPluginSourcePath = settings.codexPluginSourceURL.path
+        self.pluginSourceMode = settings.pluginSourceMode
+        self.installedPluginPath = settings.installedPluginURL.path
         switch providerMode {
         case .claudeCodeCLI:
             self.ingestModel = settings.ingestModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -77,8 +79,11 @@ final class EngineProcess {
             "--provider-mode", providerMode.rawValue,
             "--claude-bin", claudePath,
             "--codex-bin", codexPath,
-            "--codex-plugin-source-path", codexPluginSourcePath,
+            "--plugin-source-mode", pluginSourceMode,
         ]
+        if pluginSourceMode == "installed" {
+            arguments.append(contentsOf: ["--installed-plugin-path", installedPluginPath])
+        }
         if !ingestModel.isEmpty {
             arguments.append(contentsOf: ["--ingest-model", ingestModel])
         }
@@ -109,6 +114,12 @@ final class EngineProcess {
         if providerMode == .openAIAPI || providerMode == .codexCLI,
            let openAIKey = CredentialStore.shared.get("openai") {
             environment["OPENAI_API_KEY"] = openAIKey
+        }
+        if let bundleURL = Bundle.main.resourceURL?
+            .appendingPathComponent("BundledPlugins", isDirectory: true)
+            .appendingPathComponent("social-science-research", isDirectory: true),
+           FileManager.default.fileExists(atPath: bundleURL.appendingPathComponent(".claude-plugin/plugin.json").path) {
+            environment["AUTO_RESEARCH_PLUGIN_BUNDLE_ROOT"] = bundleURL.path
         }
         process.environment = environment
 

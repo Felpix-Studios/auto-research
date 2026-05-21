@@ -11,8 +11,10 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from auto_research.agent_routing import CODEX_54, CODEX_54_MINI, CODEX_55, route_for
 from auto_research.budget import BUDGETS, OPUS_47, SONNET_46
 from auto_research.budget import get as get_budget
+from auto_research.runners.base import ProviderMode, normalize_provider_mode
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -20,7 +22,7 @@ if TYPE_CHECKING:
     from auto_research.state import RunState
 
 HAIKU_45 = "claude-haiku-4-5"
-PRICE_SOURCE = "Anthropic pricing docs; bundled rates overrideable"
+PRICE_SOURCE = "Anthropic pricing docs plus bundled Codex proxy rates; rates overrideable"
 PRICE_SOURCE_URL = "https://docs.anthropic.com/en/docs/about-claude/pricing"
 PRICE_CHECKED_AT = "2026-05-17"
 PRICING_STALE_AFTER_DAYS = 90
@@ -131,6 +133,9 @@ _HAIKU_RATE = ModelRate(
     cache_write_1h_per_mtok=2.0,
     cache_hit_per_mtok=0.10,
 )
+_GPT_55_RATE = _OPUS_RATE
+_GPT_54_RATE = _SONNET_RATE
+_GPT_54_MINI_RATE = _HAIKU_RATE
 
 DEFAULT_RATES: dict[str, ModelRate] = {
     SONNET_46: _SONNET_RATE,
@@ -149,6 +154,9 @@ DEFAULT_RATES: dict[str, ModelRate] = {
     HAIKU_45: _HAIKU_RATE,
     "claude-haiku-4.5": _HAIKU_RATE,
     "haiku": _HAIKU_RATE,
+    CODEX_55: _GPT_55_RATE,
+    CODEX_54: _GPT_54_RATE,
+    CODEX_54_MINI: _GPT_54_MINI_RATE,
 }
 
 _BASE_STAGE_ESTIMATES_SONNET: dict[str, float] = {
@@ -302,6 +310,12 @@ def build_forecast(
     catalog = load_pricing_catalog()
     events = _read_events(workspace / "events.jsonl", getattr(state, "run_id", None))
     roles = model_roles or effective_model_roles(budget)
+    provider = normalize_provider_mode(getattr(state, "provider_mode", None))
+    route_models = model_roles is None and provider in {
+        ProviderMode.CLAUDE_CODE_CLI,
+        ProviderMode.CODEX_CLI,
+    }
+    model_overrides = getattr(state, "provider_model_overrides", {}) or {}
     actual = _actual_cost(events)
     stage_actual = _actual_by_stage(events)
     active_stage = current_stage or getattr(state, "current_stage", None)
@@ -316,6 +330,10 @@ def build_forecast(
         state,
         budget,
         roles,
+        provider,
+        getattr(state, "budget_mode", None) or budget.key,
+        model_overrides,
+        route_models,
         stage_actual,
         stage_inflight,
         history,
@@ -346,7 +364,7 @@ def build_forecast(
         active_call_stage=active_call.stage if active_call else None,
         confidence=confidence,
         basis=basis,
-        model_mix=_model_mix(events, roles),
+        model_mix=_model_mix(events, roles, provider, budget.key, model_overrides, route_models),
         stages=remaining,
         price_source=catalog.source,
         price_source_url=catalog.source_url,
@@ -378,24 +396,10 @@ def write_cost_forecast(
     payload["schema_version"] = SCHEMA_VERSION
     target = workspace / "control" / "cost_forecast.json"
     target.parent.mkdir(parents=True, exist_ok=True)
-    previous_payload: dict[str, Any] | None = None
-    if target.exists():
-        try:
-            previous_payload = json.loads(target.read_text())
-        except Exception:
-            previous_payload = None
     target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    if emit is not None and _forecast_event_changed(previous_payload, payload):
-        emit.emit(
-            "cost_forecast",
-            actual_cost_usd=forecast.actual_cost_usd,
-            estimated_inflight_usd_mid=forecast.estimated_inflight_usd_mid,
-            display_spend_usd_mid=forecast.display_spend_usd_mid,
-            projected_total_usd_mid=forecast.projected_total_usd_mid,
-            projected_remaining_usd_mid=forecast.projected_remaining_usd_mid,
-            confidence=forecast.confidence,
-            active_call_stage=forecast.active_call_stage,
-        )
+    # `emit` is intentionally retained for caller compatibility. Forecasts are
+    # live sidecar state now, not durable log events.
+    _ = emit
     return forecast
 
 
@@ -422,7 +426,7 @@ def budget_estimates(
         Path("__auto_research_no_workspace__"),
         state,
         budget,
-        model_roles=model_roles or effective_model_roles(budget),
+        model_roles=model_roles,
     )
     return {
         "schema_version": SCHEMA_VERSION,
@@ -560,25 +564,6 @@ def _pricing_stale(checked_at: str) -> bool:
     return (datetime.now(UTC).date() - checked).days > PRICING_STALE_AFTER_DAYS
 
 
-def _forecast_event_changed(previous: dict[str, Any] | None, current: dict[str, Any]) -> bool:
-    if previous is None:
-        return True
-    keys = (
-        "actual_cost_usd",
-        "estimated_inflight_usd_mid",
-        "display_spend_usd_mid",
-        "projected_total_usd_mid",
-        "projected_remaining_usd_mid",
-        "current_stage",
-        "active_call_stage",
-        "confidence",
-    )
-    for key in keys:
-        if previous.get(key) != current.get(key):
-            return True
-    return False
-
-
 def _rate_for_model(model: str, rates: dict[str, ModelRate]) -> ModelRate:
     if model in rates:
         return rates[model]
@@ -602,7 +587,7 @@ def _rate_known_for_model(model: str, rates: dict[str, ModelRate]) -> bool:
     normalized = lowered.replace("_", "-")
     if normalized in rates:
         return True
-    return any(token in lowered for token in ("haiku", "opus", "sonnet"))
+    return any(token in lowered for token in ("haiku", "opus", "sonnet", "gpt-5.5", "gpt-5.4"))
 
 
 def _read_events(path: Path, run_id: str | None) -> list[dict[str, Any]]:
@@ -639,7 +624,14 @@ def _actual_by_stage(events: list[dict[str, Any]]) -> dict[str, float]:
     return dict(actual)
 
 
-def _model_mix(events: list[dict[str, Any]], roles: ModelRoles) -> dict[str, float]:
+def _model_mix(
+    events: list[dict[str, Any]],
+    roles: ModelRoles,
+    provider: ProviderMode,
+    budget_mode: str,
+    overrides: dict[str, str | None],
+    route_models: bool,
+) -> dict[str, float]:
     cost_by_model: dict[str, float] = defaultdict(float)
     for ev in events:
         if ev.get("type") not in {"claude_done", "claude_call_finished"}:
@@ -652,7 +644,7 @@ def _model_mix(events: list[dict[str, Any]], roles: ModelRoles) -> dict[str, flo
         elif ev.get("model"):
             cost_by_model[str(ev["model"])] += float(ev.get("cost_usd", 0.0) or 0.0)
     if not cost_by_model:
-        cost_by_model[roles.plugin_model] = 1.0
+        cost_by_model[_model_for_stage("lit_review", roles, provider, budget_mode, overrides, route_models)] = 1.0
     total = sum(cost_by_model.values()) or 1.0
     return {model: round(cost / total, 4) for model, cost in sorted(cost_by_model.items())}
 
@@ -661,6 +653,10 @@ def _remaining_stage_forecasts(
     state: RunState,
     budget: BudgetConfig,
     roles: ModelRoles,
+    provider: ProviderMode,
+    budget_mode: str,
+    overrides: dict[str, str | None],
+    route_models: bool,
     actual_by_stage: dict[str, float],
     inflight_by_stage: dict[str, float],
     history: list[dict[str, Any]],
@@ -672,7 +668,7 @@ def _remaining_stage_forecasts(
             continue
         if _skip_stage(stage, state):
             continue
-        model = _model_for_stage(stage, roles)
+        model = _model_for_stage(stage, roles, provider, budget_mode, overrides, route_models)
         estimate, sample_count, basis = _stage_estimate(stage, model, budget, state, history)
         actual = float(actual_by_stage.get(stage, 0.0) or 0.0)
         inflight = float(inflight_by_stage.get(stage, 0.0) or 0.0)
@@ -703,7 +699,22 @@ def _skip_stage(stage: str, state: RunState) -> bool:
     return False
 
 
-def _model_for_stage(stage: str, roles: ModelRoles) -> str:
+def _model_for_stage(
+    stage: str,
+    roles: ModelRoles,
+    provider: ProviderMode | None = None,
+    budget_mode: str | None = None,
+    overrides: dict[str, str | None] | None = None,
+    route_models: bool = False,
+) -> str:
+    if route_models and provider is not None:
+        return route_for(
+            provider,
+            budget_mode or "caffeinated-post-doc",
+            _route_stage_for_cost_stage(stage),
+            "plugin_skill",
+            overrides=overrides or {},
+        ).model
     if stage == "ingest":
         return roles.ingest_model
     if stage == "lit_review":
@@ -715,6 +726,22 @@ def _model_for_stage(stage: str, roles: ModelRoles) -> str:
     if stage in {"topic_seed", "research_design"}:
         return roles.reasoning_model
     return roles.plugin_model
+
+
+def _route_stage_for_cost_stage(stage: str) -> str:
+    if stage == "ingest":
+        return "ingest:batch_1"
+    if stage == "topic_seed":
+        return "gap_finder"
+    if stage == "analysis_loop":
+        return "analysis_r1"
+    if stage == "proofread_revise":
+        return "revise_proofread"
+    if stage == "manuscript_review_loop":
+        return "review_paper_r1"
+    if stage == "final_polish":
+        return "validate_bib"
+    return stage
 
 
 def _stage_estimate(

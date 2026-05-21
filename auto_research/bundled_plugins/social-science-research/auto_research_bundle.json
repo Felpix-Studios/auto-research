@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "name": "social-science-research",
+  "canonical_provider": "claude",
+  "plugin_version": "1.0.4",
+  "origin_path": "/Users/kevin/Developer/2026/social-science-research",
+  "tree_hash": "1a07606f9270ab56694fab89f99a488c3e160851820d5ed44ac06000a32619dc",
+  "vendored_at": "2026-05-21T05:05:24Z",
+  "included_hidden_skills": [
+    ".claude/skills/deep-audit/SKILL.md"
+  ],
+  "excluded_paths": [
+    ".DS_Store",
+    "quality_reports/",
+    "manuscripts/",
+    "output/",
+    "scripts/",
+    "skills-eval-workspace/"
+  ]
+}

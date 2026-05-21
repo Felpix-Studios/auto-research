@@ -31,6 +31,8 @@ let _modelTests: Void = {
         try providerModeDecodingAndEventLabels()
         threadStatusFailedIsResumeable()
         try threadDecodesManuscriptPdfPath()
+        try threadPrefersExistingSiblingPdfForOldRuns()
+        try threadUsesExplicitManuscriptPdfPathFirst()
         qaIterationGroupsUnderManuscriptReviewLoop()
     } catch {
         fatalError("AutoResearch model tests failed: \(error)")
@@ -97,7 +99,7 @@ private func sidecarDecodeModels() throws {
     }
     """.data(using: .utf8)!
     let forecast = try JSONDecoder().decode(CostForecastDisk.self, from: forecastJSON)
-    check(forecast.valueText == "$12.34 spent · ~$20.44 total", "forecast value text")
+    check(forecast.valueText == "$12.34", "forecast value text")
     check(forecast.actualText == "$12.34", "forecast actual-only text")
     check(forecast.remainingText == "~$8.10 remaining", "forecast remaining text")
     check(forecast.modelMixCaption.contains("Opus 4.7"), "forecast model mix labels opus")
@@ -129,6 +131,7 @@ private func sidecarDecodeModels() throws {
     let forecastV2 = try JSONDecoder().decode(CostForecastDisk.self, from: forecastV2JSON)
     check(forecastV2.schemaVersion == 2, "forecast v2 schema decoded")
     check(forecastV2.estimatedInflightUSDMid == 0.44, "forecast v2 in-flight estimate decoded")
+    check(forecastV2.valueText == "$12.78", "forecast v2 display spend value text")
     check(forecastV2.tooltipText.contains("In-flight estimate"), "forecast v2 tooltip shows in-flight estimate")
 
     let activityJSON = """
@@ -222,7 +225,6 @@ private func threadReadsForecastLiveActivityAndCounts() throws {
     try """
     {"type":"stage_start","ts":"2026-01-01T00:00:00+00:00","stage":"lit_review"}
     {"type":"claude_tool_call","ts":"2026-01-01T00:00:01+00:00","stage":"lit_review","tool_name":"Read"}
-    {"type":"cost_forecast","ts":"2026-01-01T00:00:02+00:00","actual_cost_usd":1.0,"projected_total_usd_mid":2.0,"projected_remaining_usd_mid":1.0}
     """.write(to: workspace.appendingPathComponent("events.jsonl"), atomically: true, encoding: .utf8)
     let control = workspace.appendingPathComponent("control", isDirectory: true)
     try FileManager.default.createDirectory(at: control, withIntermediateDirectories: true)
@@ -239,8 +241,8 @@ private func threadReadsForecastLiveActivityAndCounts() throws {
 
     MainActor.assumeIsolated {
         let thread = ResearchThread(workspaceURL: workspace)
-        check(thread.rawEventCount == 3, "thread raw event count")
-        check(thread.compactEventCount == 2, "thread compact event count filters mid-call")
+        check(thread.rawEventCount == 2, "thread raw event count")
+        check(thread.compactEventCount == 1, "thread compact event count filters mid-call")
         check(thread.costForecast?.projectedTotalUSDMid == 2.0, "thread loads cost forecast")
         check(thread.liveActivity?.lastToolName == "Read", "thread loads live activity")
         check(thread.liveArtifacts?.latestPath == "quality_reports/lit_review.md", "thread loads live artifacts")
@@ -468,6 +470,20 @@ private func stageCatalogResolution() {
         StageCatalog.activityInfo(for: "ingest:batch_1")?.key == "ingest",
         "ingest batch sub-stage maps to ingest for activity grouping"
     )
+    for name in [
+        "render_pdf",
+        "proofread_final",
+        "revise_proofread_final",
+        "validate_bib",
+        "final_polish_latex_compile_initial",
+        "final_polish_latex_compile_r1",
+        "final_polish_latex_repair_r1",
+    ] {
+        check(
+            StageCatalog.activityInfo(for: name)?.key == "final_polish",
+            "\(name) maps to final polish for activity grouping"
+        )
+    }
     check(
         StageCatalog.displayName(forInvocation: "analysis_r1") == "Analysis round 1",
         "analysis invocation display name"
@@ -483,6 +499,14 @@ private func stageCatalogResolution() {
     check(
         StageCatalog.displayName(forInvocation: "quality_gate_r2") == "Quality gate round 2",
         "quality gate invocation display name"
+    )
+    check(
+        StageCatalog.displayName(forInvocation: "final_polish_latex_compile_r1") == "LaTeX compile",
+        "latex compile invocation display name"
+    )
+    check(
+        StageCatalog.displayName(forInvocation: "final_polish_latex_repair_r1") == "LaTeX repair round 1",
+        "latex repair invocation display name"
     )
 
     // Legacy alias resolves to the same stage
@@ -644,6 +668,27 @@ private func eventActivityGrouping() {
             ]
         ),
         EngineEvent(
+            type: "stage_start",
+            ts: "2026-01-01T00:00:02+00:00",
+            data: ["stage": AnyCodable("render_pdf")]
+        ),
+        EngineEvent(
+            type: "stage_degraded",
+            ts: "2026-01-01T00:00:02+00:00",
+            data: [
+                "stage": AnyCodable("final_polish_latex_compile_initial"),
+                "degradation_reason": AnyCodable("pdf_compile_failed"),
+            ]
+        ),
+        EngineEvent(
+            type: "claude_call_finished",
+            ts: "2026-01-01T00:00:02+00:00",
+            data: [
+                "stage": AnyCodable("final_polish_latex_repair_r1"),
+                "cost_usd": AnyCodable(0.75),
+            ]
+        ),
+        EngineEvent(
             type: "stage_end",
             ts: "2026-01-01T00:00:03+00:00",
             data: ["stage": AnyCodable("lit_review"), "duration_s": AnyCodable(2.0)]
@@ -676,6 +721,9 @@ private func eventActivityGrouping() {
         dataFinder?.artifactPaths == ["quality_reports/sidecars/artifact_summary_data_selection.json"],
         "activity groups map data selection artifacts"
     )
+    let finalPolish = groups.first { $0.stageKey == "final_polish" }
+    check(finalPolish?.events.count == 3, "render and latex repair events group under final polish")
+    check(finalPolish?.costUSD == 0.75, "final polish group keeps latex repair cost")
     let liveArtifacts = LiveArtifactDisk(
         schemaVersion: 1,
         active: true,
@@ -830,6 +878,13 @@ private func engineEventOneLineSummaryForMidCallEvents() {
     check(!toolCall.isCompactVisible, "tool_call hidden in compact filter")
     check(!toolCall.isDetailedVisible, "tool_call hidden in detailed filter")
     check(progress.oneLineSummary.contains("Data Finder"), "progress summary uses display stage name")
+    let historicalForecast = EngineEvent(
+        type: "cost_forecast",
+        ts: "2026-01-01T00:00:00+00:00",
+        data: ["actual_cost_usd": AnyCodable(1.0)]
+    )
+    check(!historicalForecast.isCompactVisible, "historical cost_forecast hidden in compact filter")
+    check(!historicalForecast.isDetailedVisible, "historical cost_forecast hidden in detailed filter")
     let activity = EngineEvent(
         type: "artifact_activity",
         ts: "2026-01-01T00:00:00+00:00",
@@ -959,6 +1014,66 @@ private func threadDecodesManuscriptPdfPath() throws {
         let thread = ResearchThread(workspaceURL: workspace)
         check(thread.manuscriptPath == "manuscripts/draft.tex", "thread sees manuscript_path")
         check(thread.manuscriptPdfPath == "manuscripts/draft.pdf", "thread sees manuscript_pdf_path")
+    }
+}
+
+private func threadPrefersExistingSiblingPdfForOldRuns() throws {
+    let workspace = try makeWorkspace()
+    let manuscripts = workspace.appendingPathComponent("manuscripts", isDirectory: true)
+    try FileManager.default.createDirectory(at: manuscripts, withIntermediateDirectories: true)
+    let tex = manuscripts.appendingPathComponent("draft.tex")
+    let pdf = manuscripts.appendingPathComponent("draft.pdf")
+    try "\\documentclass{article}".write(to: tex, atomically: true, encoding: .utf8)
+    try "%PDF-1.4".write(to: pdf, atomically: true, encoding: .utf8)
+    try writeState(
+        workspace,
+        """
+        {
+          "workspace_path": "\(workspace.path)",
+          "budget_mode": "fast-and-dirty",
+          "provider_mode": "claude_code_cli",
+          "status": "done",
+          "stages_completed": [],
+          "manuscript_path": "manuscripts/draft.tex",
+          "manuscript_pdf_path": null
+        }
+        """
+    )
+
+    MainActor.assumeIsolated {
+        let thread = ResearchThread(workspaceURL: workspace)
+        check(thread.preferredManuscriptURL()?.path == pdf.path, "old run opens sibling manuscript PDF")
+    }
+}
+
+private func threadUsesExplicitManuscriptPdfPathFirst() throws {
+    let workspace = try makeWorkspace()
+    let manuscripts = workspace.appendingPathComponent("manuscripts", isDirectory: true)
+    try FileManager.default.createDirectory(at: manuscripts, withIntermediateDirectories: true)
+    let tex = manuscripts.appendingPathComponent("draft.tex")
+    let siblingPDF = manuscripts.appendingPathComponent("draft.pdf")
+    let finalPDF = manuscripts.appendingPathComponent("final.pdf")
+    try "\\documentclass{article}".write(to: tex, atomically: true, encoding: .utf8)
+    try "%PDF draft".write(to: siblingPDF, atomically: true, encoding: .utf8)
+    try "%PDF final".write(to: finalPDF, atomically: true, encoding: .utf8)
+    try writeState(
+        workspace,
+        """
+        {
+          "workspace_path": "\(workspace.path)",
+          "budget_mode": "fast-and-dirty",
+          "provider_mode": "claude_code_cli",
+          "status": "done",
+          "stages_completed": [],
+          "manuscript_path": "manuscripts/draft.tex",
+          "manuscript_pdf_path": "manuscripts/final.pdf"
+        }
+        """
+    )
+
+    MainActor.assumeIsolated {
+        let thread = ResearchThread(workspaceURL: workspace)
+        check(thread.preferredManuscriptURL()?.path == finalPDF.path, "explicit manuscript_pdf_path wins")
     }
 }
 

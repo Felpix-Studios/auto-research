@@ -49,11 +49,26 @@ struct SettingsView: View {
                     text: $settings.pythonPath,
                     helper: "Must have auto_research installed (pip install -e ...)."
                 )
-                pathRow(
-                    label: "Codex plugin source",
-                    text: $settings.codexPluginSourcePath,
-                    helper: "Path to social-science-research-codex."
-                )
+            }
+            Section("Research Plugin") {
+                Toggle("Use installed plugin if present", isOn: $settings.useInstalledPlugin)
+                VStack(alignment: .leading, spacing: 4) {
+                    pathRow(
+                        label: "Installed plugin path",
+                        text: $settings.installedPluginPath,
+                        helper: "Optional development override for social-science-research."
+                    )
+                    .disabled(!settings.useInstalledPlugin)
+                    Text(pluginStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    if settings.useInstalledPlugin && !settings.installedPluginExists {
+                        Text("Installed plugin missing; engine runs fall back to the bundled plugin.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
             }
             Section("Library") {
                 pathRow(
@@ -254,6 +269,11 @@ struct SettingsView: View {
     private var ipumsConfigured: Bool {
         _ = credentialRevision
         return CredentialStore.shared.has("ipums")
+    }
+
+    private var pluginStatusText: String {
+        let version = settings.bundledPluginVersion ?? "unknown"
+        return "Bundled: Social Science Research \(version). Selected source: \(settings.selectedPluginSourceLabel). \(settings.bundledPluginStatus)."
     }
 
     private func saveCredential(provider: String, secret: String) {

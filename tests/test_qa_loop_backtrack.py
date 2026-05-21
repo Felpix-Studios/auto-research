@@ -262,6 +262,7 @@ def test_backtrack_budget_exhausted_still_writes_deferred_artifact(
 ):
     ws = tmp_path / "ws"
     state = _state(ws)
+    state.research_track = "theoretical"
     state.data_backtracks_run = 1
     review = _review(ws, "Reviewer still wants more data.")
 

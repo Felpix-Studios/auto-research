@@ -167,6 +167,7 @@ class TraceMixin:
             provider_label=self.provider_label,
             model=profile.model,
             reasoning_effort=profile.reasoning_effort,
+            route_key=profile.route_key,
             prompt_preview=prompt[:200] + ("..." if len(prompt) > 200 else ""),
             prompt_chars=len(prompt),
             prompt_path=prompt_path,
@@ -211,6 +212,7 @@ class TraceMixin:
             provider_label=self.provider_label,
             model=profile.model,
             reasoning_effort=profile.reasoning_effort,
+            route_key=profile.route_key,
             model_usage=result.model_usage,
             structured_output_seen=result.structured_output is not None,
             timed_out=result.transient_class == "idle_timeout",
@@ -269,6 +271,12 @@ class TraceMixin:
             "provider_label": self.provider_label,
         }
         target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        root = _analysis_root_workspace(workspace)
+        if root is not None:
+            mirrored = {**payload, "staging_path": str(workspace)}
+            mirror_target = root / "control" / "live_activity.json"
+            mirror_target.parent.mkdir(parents=True, exist_ok=True)
+            mirror_target.write_text(json.dumps(mirrored, indent=2, sort_keys=True) + "\n")
 
 
 def result_from_text(
@@ -311,7 +319,16 @@ def result_from_text(
         provider=provider,
         provider_label=provider_label(provider),
         model=profile.model,
+        reasoning_effort=profile.reasoning_effort,
+        route_key=profile.route_key,
     )
+
+
+def _analysis_root_workspace(workspace: Path) -> Path | None:
+    parts = workspace.parts
+    if len(parts) >= 3 and parts[-3:-1] == (".auto_research_cache", "analysis_staging"):
+        return workspace.parents[2]
+    return None
 
 
 def raise_if_cancelled(callback: Any | None) -> None:

@@ -29,7 +29,13 @@ include = ["auto_research*"]
 exclude = ["tests*", "scripts*", "macos*"]
 
 [tool.setuptools.package-data]
-auto_research = ["templates/*.md"]
+auto_research = [
+    "templates/*.md",
+    "bundled_plugins/social-science-research/**/*",
+    "bundled_plugins/social-science-research/.claude-plugin/*.json",
+    "bundled_plugins/social-science-research/.claude/skills/deep-audit/SKILL.md",
+    "bundled_plugins/social-science-research/.gitignore",
+]
 
 [tool.ruff]
 line-length = 100

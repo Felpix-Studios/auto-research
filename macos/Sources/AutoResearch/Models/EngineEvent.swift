@@ -113,7 +113,6 @@ struct EngineEvent: Identifiable, Hashable {
              "stage_retrying", "stage_recovered", "artifact_salvaged",
              "checkpoint_reused", "plugin_prompt_warning",
              "credential_required",
-             "cost_forecast",
              "claude_retry",
              "info":
             return true

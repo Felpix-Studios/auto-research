@@ -7,10 +7,21 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from auto_research.plugin_bundle import (
+    DEFAULT_INSTALLED_PLUGIN_SOURCE as BUNDLE_DEFAULT_INSTALLED_PLUGIN_SOURCE,
+)
+from auto_research.plugin_bundle import (
+    PluginBundleInfo,
+    PluginSourceMode,
+    materialize_plugin_for_workspace,
+    resolve_plugin_bundle,
+)
+
 PACKAGE_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_ROOT.parent
 TEMPLATES_DIR = REPO_ROOT / "templates"
-DEFAULT_CODEX_PLUGIN_SOURCE = Path("/Users/kevin/Developer/2026/social-science-research-codex")
+DEFAULT_INSTALLED_PLUGIN_SOURCE = BUNDLE_DEFAULT_INSTALLED_PLUGIN_SOURCE
+DEFAULT_CODEX_PLUGIN_SOURCE = DEFAULT_INSTALLED_PLUGIN_SOURCE
 
 # Per-workspace settings that enable the social-science-research plugin scoped to that folder.
 PLUGIN_SETTINGS = {
@@ -42,6 +53,8 @@ def create_workspace(
     field_label: str = "",
     research_idea: str = "",
     codex_plugin_source_path: str | Path | None = None,
+    plugin_source_mode: str | PluginSourceMode = PluginSourceMode.BUNDLED,
+    installed_plugin_path: str | Path | None = None,
 ) -> None:
     """Create a workspace directory ready to be driven by the plugin.
 
@@ -111,7 +124,10 @@ def create_workspace(
 
     # Plugin enablement scoped to this workspace
     ensure_plugin_settings(path)
-    ensure_codex_plugin_settings(path, codex_plugin_source_path)
+    if codex_plugin_source_path is not None and installed_plugin_path is None:
+        installed_plugin_path = codex_plugin_source_path
+        plugin_source_mode = PluginSourceMode.INSTALLED
+    ensure_plugin_bundle_settings(path, plugin_source_mode, installed_plugin_path)
 
 
 def ensure_plugin_settings(path: Path) -> None:
@@ -153,56 +169,23 @@ def ensure_codex_plugin_settings(
     path: Path,
     codex_plugin_source_path: str | Path | None = None,
 ) -> None:
-    """Create repo-scoped Codex plugin wiring for the Social Science Research plugin."""
-    path = Path(path)
-    source = Path(codex_plugin_source_path or DEFAULT_CODEX_PLUGIN_SOURCE).expanduser()
-    plugin_link = path / "plugins" / "social-science-research"
-    plugin_link.parent.mkdir(parents=True, exist_ok=True)
-    if not plugin_link.exists():
-        try:
-            plugin_link.symlink_to(source, target_is_directory=True)
-        except OSError:
-            # Filesystems that disallow symlinks can still use the marketplace path
-            # if the user has placed the plugin directory manually.
-            pass
+    """Compatibility wrapper for old callers that explicitly requested a Codex plugin path."""
+    ensure_plugin_bundle_settings(
+        path,
+        PluginSourceMode.INSTALLED,
+        installed_plugin_path=codex_plugin_source_path,
+    )
 
-    marketplace_path = path / ".agents" / "plugins" / "marketplace.json"
-    marketplace_path.parent.mkdir(parents=True, exist_ok=True)
-    marketplace = _read_json_object(marketplace_path) or {
-        "name": "felpix-research-repo",
-        "interface": {"displayName": "Felpix Research (Project)"},
-        "plugins": [],
-    }
-    marketplace.setdefault("name", "felpix-research-repo")
-    interface = marketplace.get("interface")
-    if not isinstance(interface, dict):
-        interface = {}
-    interface.setdefault("displayName", "Felpix Research (Project)")
-    marketplace["interface"] = interface
-    plugins = marketplace.get("plugins")
-    if not isinstance(plugins, list):
-        plugins = []
-    entry = {
-        "name": "social-science-research",
-        "source": {"source": "local", "path": "./plugins/social-science-research"},
-        "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
-        "category": "Productivity",
-    }
-    plugins = [p for p in plugins if not (isinstance(p, dict) and p.get("name") == entry["name"])]
-    plugins.append(entry)
-    marketplace["plugins"] = plugins
-    marketplace_path.write_text(json.dumps(marketplace, indent=2, sort_keys=True) + "\n")
 
-    hooks_src = source / ".codex" / "hooks.json"
-    hooks_dst = path / ".codex" / "hooks.json"
-    hooks_dst.parent.mkdir(parents=True, exist_ok=True)
-    if hooks_src.exists():
-        src = _read_json_object(hooks_src)
-        dst = _read_json_object(hooks_dst) or {}
-        merged = _merge_hooks(dst, src or {})
-        hooks_dst.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n")
-    elif not hooks_dst.exists():
-        hooks_dst.write_text(json.dumps({"hooks": {}}, indent=2, sort_keys=True) + "\n")
+def ensure_plugin_bundle_settings(
+    path: Path,
+    source_mode: str | PluginSourceMode = PluginSourceMode.BUNDLED,
+    installed_plugin_path: str | Path | None = None,
+) -> PluginBundleInfo:
+    """Materialize the selected plugin bundle into the workspace."""
+    bundle = resolve_plugin_bundle(source_mode, installed_plugin_path)
+    materialize_plugin_for_workspace(path, bundle)
+    return bundle
 
 
 def write_state_initial(

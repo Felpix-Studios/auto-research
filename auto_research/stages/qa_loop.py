@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -507,6 +508,19 @@ def _maybe_backtrack(
     if not (requires_new_data or requires_new_analysis):
         return state
 
+    if state.research_track == "empirical":
+        return _empirical_backtrack_until_clean(
+            state,
+            runner,
+            budget,
+            emit,
+            workspace,
+            review_text=_read(review_path, 8_000),
+            requires_new_data=requires_new_data,
+            requires_new_analysis=requires_new_analysis,
+            round_idx=round_idx,
+        )
+
     allowed = _max_data_backtracks(budget)
     review_text = _read(review_path, 8_000)
     if state.data_backtracks_run >= allowed:
@@ -597,6 +611,98 @@ def _maybe_backtrack(
             output_files=[str(artifact.relative_to(workspace))],
         )
     return state
+
+
+def _empirical_backtrack_until_clean(
+    state: RunState,
+    runner: ClaudeRunner,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+    workspace: Path,
+    *,
+    review_text: str,
+    requires_new_data: bool,
+    requires_new_analysis: bool,
+    round_idx: int,
+) -> RunState:
+    loops = 0
+    limit = _empirical_retry_loop_limit()
+    extra_context = review_text
+    while True:
+        loops += 1
+        if limit is not None and loops > limit:
+            raise RuntimeError(
+                f"empirical QA backtrack reached test retry limit ({limit}) without clean real-data analysis"
+            )
+        state.data_backtracks_run += 1
+        emit.emit(
+            "info",
+            stage="manuscript_review_loop",
+            message=f"running empirical real-data backtrack {state.data_backtracks_run}",
+        )
+        try:
+            if requires_new_data or not state.real_data_verified:
+                state = data_acquirer.run(
+                    state,
+                    runner,
+                    budget,
+                    emit,
+                    extra_context=extra_context,
+                    backtrack=True,
+                )
+                state = data_resolver.run(state, runner, budget, emit)
+            if requires_new_data or requires_new_analysis or state.real_data_verified:
+                state = analysis.run(
+                    state,
+                    runner,
+                    budget,
+                    emit,
+                    extra_context=extra_context,
+                    backtrack=True,
+                )
+        except TransientStageError as e:
+            artifact = _write_failed_backtrack(workspace, round_idx, review_text, _max_data_backtracks(budget), e)
+            _write_backtrack_outcome(
+                workspace,
+                emit,
+                round_idx,
+                status="transient_failed",
+                message=f"{e.stage} failed transiently: {e.transient_class}",
+                artifact=artifact,
+                transient_class=e.transient_class,
+            )
+            emit.emit(
+                "stage_degraded",
+                stage="manuscript_review_loop",
+                degradation_reason="backtrack_transient_failure",
+                transient_class=e.transient_class,
+                output_files=[str(artifact.relative_to(workspace))],
+            )
+            return state
+        if state.analysis_rounds_run > 0 and analysis.analysis_manifest_ok(workspace):
+            return state
+        requires_new_data = True
+        requires_new_analysis = True
+        extra_context = (
+            "The prior empirical backtrack did not produce a clean real-data analysis. "
+            "Retry with a fresh complete external real-data source group. Do not use "
+            "synthetic, simulated, placeholder, fabricated, model-generated, or internally "
+            "generated empirical observations.\n\n"
+            + _read(workspace / "quality_reports" / "sidecars" / "data_access_manifest.json", 4000)
+            + "\n\n"
+            + _read(workspace / "quality_reports" / "sidecars" / "analysis_manifest.json", 4000)
+        )
+
+
+def _empirical_retry_loop_limit() -> int | None:
+    raw = os.environ.get("AUTO_RESEARCH_DATA_RETRY_MAX_LOOPS", "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
 
 
 def _write_deferred_backtrack(workspace: Path, round_idx: int, review_text: str, allowed: int) -> Path:

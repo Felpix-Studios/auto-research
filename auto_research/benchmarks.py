@@ -52,7 +52,6 @@ COMPACT_UI_EVENTS = {
     "ipums_extract_started",
     "ipums_extract_finished",
     "synthetic_data_blocked",
-    "cost_forecast",
     "info",
 }
 DETAILED_UI_EVENTS = (
@@ -157,7 +156,7 @@ def summarize_events(events_path: Path) -> dict[str, Any]:
             "detailed": len(_ui_events(events, "detailed")),
             "raw": len(_ui_events(events, "raw")),
         },
-        "forecast_snapshots": _forecast_snapshots(events),
+        "forecast_snapshots": _forecast_snapshots(events_path, events),
     }
 
 
@@ -228,7 +227,24 @@ def _wall_time(events: list[dict[str, Any]]) -> float | None:
     return round((finished - started).total_seconds(), 2)
 
 
-def _forecast_snapshots(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _forecast_snapshots(events_path: Path, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    sidecar = events_path.parent / "control" / "cost_forecast.json"
+    if sidecar.exists():
+        try:
+            payload = json.loads(sidecar.read_text(errors="replace"))
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            return [
+                {
+                    "ts": payload.get("price_checked_at"),
+                    "actual_cost_usd": payload.get("actual_cost_usd"),
+                    "projected_total_usd_mid": payload.get("projected_total_usd_mid"),
+                    "projected_remaining_usd_mid": payload.get("projected_remaining_usd_mid"),
+                    "source": "control/cost_forecast.json",
+                }
+            ]
+
     snapshots: list[dict[str, Any]] = []
     for ev in events:
         if ev.get("type") != "cost_forecast":

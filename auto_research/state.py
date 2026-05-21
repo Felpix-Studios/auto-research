@@ -34,6 +34,11 @@ class RunState:
     budget_mode: str
     provider_mode: str = "claude_code_cli"
     provider_model_overrides: dict[str, str] = field(default_factory=dict)
+    plugin_source_mode: str = "bundled"
+    plugin_source_path: str | None = None
+    plugin_version: str | None = None
+    plugin_tree_hash: str | None = None
+    plugin_adapter_mode: str | None = None
     run_id: str | None = None
     status: str = ThreadStatus.IDLE.value
     current_stage: str | None = None

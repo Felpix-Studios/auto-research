@@ -46,6 +46,7 @@ class RunnerProfile:
     name: str
     model: str | None = None
     reasoning_effort: str | None = None
+    route_key: str | None = None
     tools_enabled: bool = True
     system_prompt: str | None = None
 
@@ -78,6 +79,8 @@ class RunnerResult:
     provider: str = ProviderMode.CLAUDE_CODE_CLI.value
     provider_label: str = PROVIDER_LABELS[ProviderMode.CLAUDE_CODE_CLI.value]
     model: str | None = None
+    reasoning_effort: str | None = None
+    route_key: str | None = None
 
 
 class RunnerJSONError(RuntimeError):

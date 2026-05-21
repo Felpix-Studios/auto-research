@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from auto_research.plugin_bundle import PluginBundleInfo
 from auto_research.runners.base import (
     ProviderMode,
     RunnerProfile,
@@ -39,6 +40,7 @@ class DirectAPIRunner(BasicProfileMixin, TraceMixin):
         reasoning_efforts: dict[str, str] | None = None,
         python_path: str | None = None,
         codex_plugin_source_path: str | None = None,
+        plugin_bundle_info: PluginBundleInfo | None = None,
         cancellation_requested: Any | None = None,
         on_child_start: Any | None = None,
         on_child_exit: Any | None = None,
@@ -47,7 +49,11 @@ class DirectAPIRunner(BasicProfileMixin, TraceMixin):
         self.provider_label = provider_label(provider)
         self.api_key = api_key
         self.python_path = python_path
-        self.skill_library = SkillLibrary(codex_plugin_source_path)
+        self.skill_library = SkillLibrary(
+            codex_plugin_source_path,
+            bundle=plugin_bundle_info,
+            provider_mode=provider.value,
+        )
         self.cancellation_requested = cancellation_requested
         self.on_child_start = on_child_start
         self.on_child_exit = on_child_exit
@@ -75,7 +81,7 @@ class DirectAPIRunner(BasicProfileMixin, TraceMixin):
             plugins=[{"name": "social-science-research", "source": str(self.skill_library.plugin_root)}]
             if ok
             else [],
-            stderr="" if ok else f"Codex plugin source missing: {self.skill_library.plugin_root}",
+            stderr="" if ok else f"Plugin bundle missing: {self.skill_library.plugin_root}",
             provider=self.provider,
             provider_label=self.provider_label,
         )

@@ -5,6 +5,7 @@ from pathlib import Path
 from auto_research.budget import get as get_budget
 from auto_research.claude_runner import ClaudeResult
 from auto_research.events import EventEmitter
+from auto_research.schemas import DATA_SELECTION_SCHEMA
 from auto_research.stage_policy import CLAUDE_IDLE_TIMEOUT_S
 from auto_research.stages import data_acquirer, lit_review
 from auto_research.state import RunState
@@ -61,12 +62,41 @@ def test_data_finder_prompt_contains_bounded_contract_and_retry_modes(tmp_path: 
     assert "Fast triage before Explorer fanout" in first
     assert "Use at most 3 WebSearch calls and 2 WebFetch calls" in first
     assert "Critique at most 5 candidates" in first
-    assert "Generated/API experiment handling" in first
+    assert "Synthetic/generated data handling" in first
     assert "Budget guidance for data-finder" in first
+    assert "Current IPUMS API collection map" in first
+    assert "collection=cps" in first
+    assert "collection=usa" in first
+    assert "collection=international" in first
+    assert "collection=nhgis" in first
+    assert "collection=ihgis" in first
+    assert 'source_kind="ipums_microdata"' in first
+    assert 'source_kind="ipums_nhgis"' in first
+    assert 'source_kind="ipums_ihgis"' in first
+    assert "Microdata requests require exact `collection`, exact `samples`, exact `variables`" in first
+    assert "NHGIS/IHGIS extract requests require" in first
     assert "follow citation chains" not in first
     assert "Retry mode: prior data-finder attempt" in second
     assert "Recovery mode: complete the required data-selection decision" in third
     assert "reviewer concern" in third
+
+
+def test_data_selection_schema_accepts_required_source_contract():
+    properties = DATA_SELECTION_SCHEMA["properties"]
+
+    assert "required_sources" in properties
+    assert "candidate_datasets" in properties
+    source_schema = properties["required_sources"]["items"]
+    assert source_schema["required"] == [
+        "role",
+        "name",
+        "access_type",
+        "source_kind",
+        "url_or_path",
+        "required",
+    ]
+    source_kinds = set(source_schema["properties"]["source_kind"]["enum"])
+    assert {"ipums_microdata", "ipums_nhgis", "ipums_ihgis"}.issubset(source_kinds)
 
 
 def test_lit_review_prompt_contains_low_effort_librarian_plan(tmp_path: Path):
@@ -83,6 +113,8 @@ def test_lit_review_prompt_contains_low_effort_librarian_plan(tmp_path: Path):
     assert "Effort mode: Low." in prompt
     assert "Requested total librarian agents: 3." in prompt
     assert "Anchor-paper target: roughly 3 most relevant papers" in prompt
+    assert "autoresearch-paper-sources" in prompt
+    assert "Do not invent URLs" in prompt
     assert "Use 1 librarian agent to browse the angle of top journals" in prompt
     assert "top 3 most relevant papers" in prompt
     assert "1 librarian agent on backwards citation chains" in prompt
@@ -265,6 +297,7 @@ class GeneratedDataRunner:
 
 def test_data_finder_generated_api_without_opt_in_marks_automatable_false(tmp_path: Path):
     state = _state(tmp_path)
+    state.allow_generated_data_collection = True
 
     result = data_acquirer.run(state, GeneratedDataRunner(), get_budget("fast-and-dirty"), _emitter(tmp_path))
 
@@ -272,7 +305,7 @@ def test_data_finder_generated_api_without_opt_in_marks_automatable_false(tmp_pa
     assert result.used_theoretical_fallback is False
     assert result.data_available is True
     assert result.data_automatable is False
-    assert list((tmp_path / "quality_reports").glob("data_collection_opt_in_required_*.md"))
+    assert list((tmp_path / "quality_reports").glob("synthetic_data_selection_rejected_*.md"))
     assert not list((tmp_path / "quality_reports").glob("data_fallback_*.md"))
     selection = json.loads((tmp_path / result.data_selection_path).read_text())
     assert selection["automatable"] is False

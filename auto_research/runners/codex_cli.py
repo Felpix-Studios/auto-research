@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import os
 import selectors
+import shutil
 import signal
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from auto_research.agent_routing import AgentRoute, route_for
+from auto_research.plugin_bundle import PluginBundleInfo, load_stage_plugin_context
 from auto_research.runners.base import (
     ProviderMode,
     RunnerProfile,
@@ -54,6 +58,9 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         writing_model: str | None = None,
         codex_model: str | None = None,
         reasoning_efforts: dict[str, str] | None = None,
+        budget_mode: str = "caffeinated-post-doc",
+        model_overrides: dict[str, str | None] | None = None,
+        plugin_bundle_info: PluginBundleInfo | None = None,
         cancellation_requested: Any | None = None,
         on_child_start: Any | None = None,
         on_child_exit: Any | None = None,
@@ -61,6 +68,13 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         self.codex_bin = codex_bin
         self.provider = ProviderMode.CODEX_CLI.value
         self.provider_label = provider_label(self.provider)
+        self.budget_mode = budget_mode
+        self.model_overrides = {
+            key: value
+            for key, value in (model_overrides or {}).items()
+            if (value or "").strip()
+        }
+        self.plugin_bundle_info = plugin_bundle_info
         self.cancellation_requested = cancellation_requested
         self.on_child_start = on_child_start
         self.on_child_exit = on_child_exit
@@ -81,22 +95,42 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         profile: str | RunnerProfile | None = None,
     ) -> RunnerResult:
         workspace = Path(workspace).resolve()
-        plugin_manifest = workspace / "plugins" / "social-science-research" / ".codex-plugin" / "plugin.json"
+        active_profile = self.profile(profile or "plugin_skill")
+        route = self._resolve_route("plugin_health", active_profile, profile)
+        plugin_root = workspace / ".auto_research" / "plugin" / "social-science-research"
+        plugin_manifest = plugin_root / ".codex-plugin" / "plugin.json"
+        if not plugin_manifest.exists():
+            plugin_manifest = (
+                workspace
+                / "plugins"
+                / "social-science-research"
+                / ".codex-plugin"
+                / "plugin.json"
+            )
+        executable = _resolve_executable(self.codex_bin)
+        errors: list[str] = []
+        if executable is None:
+            errors.append(f"Codex binary not executable: {self.codex_bin}")
+        if not plugin_manifest.exists():
+            errors.append(f"Codex plugin manifest missing: {plugin_manifest}")
         slash_commands = (
             [f"social-science-research:{name}" for name in sorted(CODEX_REQUIRED_SKILLS)]
-            if plugin_manifest.exists()
+            if not errors
             else []
         )
         return RunnerResult(
-            exit_code=0 if plugin_manifest.exists() else 1,
+            exit_code=0 if not errors else 1,
             profile="codex_health",
             slash_commands=slash_commands,
             plugins=[{"name": "social-science-research", "source": str(plugin_manifest.parent.parent)}]
-            if plugin_manifest.exists()
+            if not errors
             else [],
-            stderr="" if plugin_manifest.exists() else f"Codex plugin manifest missing: {plugin_manifest}",
+            stderr="\n".join(errors),
             provider=self.provider,
             provider_label=self.provider_label,
+            model=route.model,
+            reasoning_effort=route.reasoning_effort,
+            route_key=route.route_key,
         )
 
     def run(
@@ -114,7 +148,7 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         active_profile = self.profile(profile)
         if json_schema is not None:
             prompt = prompt.rstrip() + "\n\n" + schema_instruction(json_schema)
-        prompt = self._rewrite_slash_prompt(prompt)
+        prompt = self._rewrite_slash_prompt(prompt, stage)
         attempt = 1
         while True:
             result = self._invoke_once(
@@ -125,6 +159,7 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
                 emit=emit,
                 stage=stage,
                 profile=active_profile,
+                original_profile=profile,
                 attempt=attempt,
             )
             should_retry, backoff = retry_decision(result.transient_class, attempt)
@@ -175,8 +210,16 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         emit: Any | None,
         stage: str | None,
         profile: RunnerProfile,
+        original_profile: str | RunnerProfile | None,
         attempt: int,
     ) -> RunnerResult:
+        route = self._resolve_route(stage, profile, original_profile)
+        profile = replace(
+            profile,
+            model=route.model,
+            reasoning_effort=route.reasoning_effort,
+            route_key=route.route_key,
+        )
         trace_dir = self._next_trace_dir(workspace, emit, stage, attempt)
         prompt_path = trace_path = last_message_path = None
         if trace_dir is not None:
@@ -206,8 +249,7 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
             "--skip-git-repo-check",
             "--sandbox",
             "danger-full-access",
-            "--ask-for-approval",
-            "never",
+            "--dangerously-bypass-approvals-and-sandbox",
         ]
         if last_message_path is not None:
             cmd += ["--output-last-message", str(last_message_path)]
@@ -334,7 +376,23 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         )
         return result
 
-    def _rewrite_slash_prompt(self, prompt: str) -> str:
+    def _resolve_route(
+        self,
+        stage: str | None,
+        profile: RunnerProfile,
+        original_profile: str | RunnerProfile | None,
+    ) -> AgentRoute:
+        profile_model = profile.model if isinstance(original_profile, RunnerProfile) else None
+        return route_for(
+            self.provider,
+            self.budget_mode,
+            stage,
+            profile.name,
+            overrides=self.model_overrides,
+            profile_model=profile_model,
+        )
+
+    def _rewrite_slash_prompt(self, prompt: str, stage: str | None) -> str:
         stripped = prompt.lstrip()
         if not stripped.startswith("/"):
             return prompt
@@ -343,8 +401,24 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         skill = command.strip()
         arguments = (inline_args + ("\n" + rest if rest else "")).strip()
         if skill in CODEX_REQUIRED_SKILLS:
+            context = ""
+            if self.plugin_bundle_info is not None:
+                context = load_stage_plugin_context(
+                    self.plugin_bundle_info,
+                    stage or skill.replace("-", "_"),
+                    provider_mode=self.provider,
+                ).prompt_text
+            if context:
+                return (
+                    f"{context}\n\n"
+                    "# AutoResearch Stage Request\n\n"
+                    f"Run the bundled Social Science Research skill `{skill}`.\n\n"
+                    f"Arguments:\n{arguments}\n\n"
+                    "Run non-interactively. Apply all permitted workspace edits directly. "
+                    "Do not ask follow-up questions; use conservative defaults and write the required artifacts."
+                )
             return (
-                f"Use the Social Science Research Codex skill ${skill}. "
+                f"Use the bundled Social Science Research skill `{skill}`. "
                 f"Arguments:\n{arguments}\n\n"
                 "Run non-interactively. Apply all permitted workspace edits directly. "
                 "Do not ask follow-up questions; use conservative defaults and write the required artifacts."
@@ -391,3 +465,13 @@ def _terminate_process_group(proc: subprocess.Popen, sig: signal.Signals) -> Non
             proc.send_signal(sig)
         except Exception:
             pass
+
+
+def _resolve_executable(path_or_name: str) -> str | None:
+    value = (path_or_name or "").strip()
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if path.is_absolute() or "/" in value:
+        return str(path) if os.access(path, os.X_OK) else None
+    return shutil.which(value)

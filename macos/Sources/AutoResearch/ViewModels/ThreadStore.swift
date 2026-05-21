@@ -141,8 +141,11 @@ final class ThreadStore: ObservableObject {
             "--institution", settings.defaultInstitution,
             "--mode", budget.rawValue,
             "--provider-mode", providerMode.rawValue,
-            "--codex-plugin-source-path", settings.codexPluginSourceURL.path,
+            "--plugin-source-mode", settings.pluginSourceMode,
         ]
+        if settings.pluginSourceMode == "installed" {
+            arguments.append(contentsOf: ["--installed-plugin-path", settings.installedPluginURL.path])
+        }
         if field == .other {
             arguments.append(contentsOf: ["--field-label", trimmedFieldLabel])
         }
@@ -153,6 +156,14 @@ final class ThreadStore: ObservableObject {
         let stderrPipe = Pipe()
         initProcess.standardError = stderrPipe
         initProcess.standardOutput = Pipe()
+        var environment = ProcessInfo.processInfo.environment
+        if let bundleURL = Bundle.main.resourceURL?
+            .appendingPathComponent("BundledPlugins", isDirectory: true)
+            .appendingPathComponent("social-science-research", isDirectory: true),
+           FileManager.default.fileExists(atPath: bundleURL.appendingPathComponent(".claude-plugin/plugin.json").path) {
+            environment["AUTO_RESEARCH_PLUGIN_BUNDLE_ROOT"] = bundleURL.path
+        }
+        initProcess.environment = environment
 
         do {
             try initProcess.run()

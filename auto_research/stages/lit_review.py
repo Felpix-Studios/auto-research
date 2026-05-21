@@ -6,8 +6,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from auto_research.claude_profiles import plugin_skill
 from auto_research.claude_runner import require_clean_exit
+from auto_research.literature_downloads import download_lit_review_papers
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX, stage_output_contract
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stage_policy import runner_kwargs
@@ -52,6 +52,9 @@ Citation-chain handling:
 
 Final report contract:
 - Write quality_reports/lit_review_<sanitized_topic>.md.
+- Include a fenced JSON block labeled `autoresearch-paper-sources` before the BibTeX section. The JSON schema is exactly:
+  {{"papers":[{{"citation_key":"","title":"","doi":"","open_pdf_url":"","landing_url":"","access_status":"open|restricted|unknown"}}]}}
+  Include one object for every verified HIGH/MEDIUM paper when metadata is available. Use an empty string when DOI or open PDF URL is unknown. Do not invent URLs.
 - Target after deduplication: Low 20-24 papers; Medium 24-30 papers; High 30-36 papers. Quality beats filling the upper bound.
 - Do not discard relevant papers found within the bounded search merely to hit a count; synthesize compactly.
 - Whole Markdown report budget: Low 4000 words, Medium 5000 words, High 6500 words, including BibTeX where feasible.
@@ -99,7 +102,7 @@ def run(
             workspace,
             emit=emit,
             stage="lit_review",
-            profile=plugin_skill(budget.librarian_model),
+            profile="plugin_skill",
             **runner_kwargs("lit_review"),
         )
         if result.slash_commands is not None and "social-science-research:lit-review" not in result.slash_commands:
@@ -141,6 +144,8 @@ def run(
 
     state.lit_review_report_path = str(report.relative_to(workspace))
     appended = _merge_bibtex_entries(workspace, report)
+    download_manifest = download_lit_review_papers(workspace, report, emit=emit)
+    state.sidecar_paths["paper_download_manifest"] = str(download_manifest.relative_to(workspace))
     emit_report_budget_warnings(workspace, emit, "lit_review", report)
     _write_lit_review_manifest(state, workspace, emit, report, appended)
     emit.emit(

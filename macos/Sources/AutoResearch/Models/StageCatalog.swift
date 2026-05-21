@@ -123,7 +123,7 @@ enum StageCatalog {
         StageInfo(
             key: "final_polish",
             displayName: "Final Polish",
-            aliases: ["polish"],
+            aliases: ["polish", "render_pdf"],
             isLoop: false,
             loopInvocationPrefixes: []
         ),
@@ -178,6 +178,12 @@ enum StageCatalog {
             return info(for: "data_resolver")
         case "review_triage", "data_finder_backtrack":
             return info(for: "manuscript_review_loop")
+        case "proofread_final", "revise_proofread_final", "validate_bib":
+            return info(for: "final_polish")
+        case _ where name.hasPrefix("final_polish_latex_compile"):
+            return info(for: "final_polish")
+        case _ where name.hasPrefix("final_polish_latex_repair"):
+            return info(for: "final_polish")
         default:
             break
         }
@@ -224,11 +230,19 @@ enum StageCatalog {
         if name.hasPrefix("data_finder_backtrack") {
             return "Data finder backtrack"
         }
+        if name.hasPrefix("final_polish_latex_compile") {
+            return "LaTeX compile"
+        }
+        if let round = roundNumber(name, prefix: "final_polish_latex_repair_r") {
+            return "LaTeX repair round \(round)"
+        }
         switch name {
         case "data_selection":
             return "Data selection"
         case "validate_bib":
             return "Bibliography validation"
+        case "render_pdf":
+            return "PDF render"
         default:
             break
         }

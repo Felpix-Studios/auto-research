@@ -325,7 +325,7 @@ struct EventActivityGroup: Identifiable, Equatable {
     private static func isRunEvent(_ event: EngineEvent) -> Bool {
         switch event.type {
         case "engine_start", "engine_done", "pause_requested", "pause_acknowledged",
-             "cancel_requested", "cost_forecast", "info":
+             "cancel_requested", "info":
             return true
         default:
             return false

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX, stage_output_contract
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stage_policy import runner_kwargs
+from auto_research.stages.render_pdf import PDFRenderResult, compile_manuscript_pdf
 from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import emit_report_budget_warnings, write_validated_sidecar
 
@@ -22,6 +23,17 @@ if TYPE_CHECKING:
 REVISE_PROOFREAD_SUFFIX = (
     "Apply all proofreading corrections without asking. Do not stop for confirmation. "
     "Edit the manuscript in place and write a revision_summary_<paper-name>.md."
+)
+LATEX_REPAIR_CAPS = {
+    "fast-and-dirty": 3,
+    "caffeinated-post-doc": 5,
+    "tenure-track-professor": 10,
+}
+LATEX_REPAIR_SUFFIX = (
+    "Final polish LaTeX repair: Fix only LaTeX compilation blockers. "
+    "Use the latexmk failure report as the source of truth. Preserve the paper's "
+    "substantive claims, results, citations, tables, and interpretation. Edit the "
+    "manuscript in place and write a revision_summary_<paper-name>.md."
 )
 
 
@@ -166,7 +178,218 @@ def final_polish(
     vb = runner.run(vb_prompt, workspace, emit=emit, stage="validate_bib", **runner_kwargs("validate_bib"))
     if vb.exit_code != 0:
         emit.emit("info", stage="validate_bib", message=f"validate-bib exited {vb.exit_code}; continuing")
+    _verify_pdf_compiles_with_repairs(state, runner, budget, emit, workspace)
     return state
+
+
+def _verify_pdf_compiles_with_repairs(
+    state: RunState,
+    runner: ClaudeRunner,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+    workspace: Path,
+) -> None:
+    repair_cap = LATEX_REPAIR_CAPS.get(getattr(budget, "key", ""), 5)
+    compile_attempts = 0
+    repair_attempts = 0
+    failure_reports: list[str] = []
+    repair_exit_codes: list[int | None] = []
+
+    result = _compile_final_pdf(state, workspace, emit, stage="final_polish_latex_compile_initial")
+    compile_attempts += 1
+    _append_failure_report(failure_reports, result)
+    if result.status == "ok":
+        _write_final_polish_manifest(
+            state,
+            workspace,
+            emit,
+            pdf_result=result,
+            compile_attempts=compile_attempts,
+            repair_attempts=repair_attempts,
+            repair_cap=repair_cap,
+            failure_reports=failure_reports,
+            repair_exit_codes=repair_exit_codes,
+        )
+        return
+
+    if result.status == "tool_missing":
+        _write_final_polish_manifest(
+            state,
+            workspace,
+            emit,
+            pdf_result=result,
+            compile_attempts=compile_attempts,
+            repair_attempts=repair_attempts,
+            repair_cap=repair_cap,
+            failure_reports=failure_reports,
+            repair_exit_codes=repair_exit_codes,
+        )
+        raise RuntimeError("final polish could not verify PDF output: latexmk binary not found on PATH")
+
+    for attempt in range(1, repair_cap + 1):
+        repair_attempts = attempt
+        repair_stage = f"final_polish_latex_repair_r{attempt}"
+        repair_prompt = _latex_repair_prompt(state, workspace, result, attempt, repair_cap)
+        repair = runner.run(
+            repair_prompt,
+            workspace,
+            emit=emit,
+            stage=repair_stage,
+            **runner_kwargs("revise_paper"),
+        )
+        repair_exit_codes.append(repair.exit_code)
+        if repair.exit_code != 0:
+            emit.emit(
+                "stage_degraded",
+                stage=repair_stage,
+                degradation_reason="latex_repair_failed",
+                transient_class=repair.transient_class,
+                message=f"latex repair exited {repair.exit_code}; recompiling to verify current manuscript",
+            )
+        result = _compile_final_pdf(state, workspace, emit, stage=f"final_polish_latex_compile_r{attempt}")
+        compile_attempts += 1
+        _append_failure_report(failure_reports, result)
+        if result.status == "ok":
+            _write_final_polish_manifest(
+                state,
+                workspace,
+                emit,
+                pdf_result=result,
+                compile_attempts=compile_attempts,
+                repair_attempts=repair_attempts,
+                repair_cap=repair_cap,
+                failure_reports=failure_reports,
+                repair_exit_codes=repair_exit_codes,
+            )
+            return
+
+    _write_final_polish_manifest(
+        state,
+        workspace,
+        emit,
+        pdf_result=result,
+        compile_attempts=compile_attempts,
+        repair_attempts=repair_attempts,
+        repair_cap=repair_cap,
+        failure_reports=failure_reports,
+        repair_exit_codes=repair_exit_codes,
+    )
+    raise RuntimeError(
+        "final polish could not produce a compilable PDF after "
+        f"{repair_cap} LaTeX repair attempts; last status={result.status}, reason={result.reason}"
+    )
+
+
+def _compile_final_pdf(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    *,
+    stage: str,
+) -> PDFRenderResult:
+    suffix = stage.removeprefix("final_polish_latex_compile_")
+    safe_suffix = re.sub(r"[^A-Za-z0-9_-]+", "_", suffix).strip("_") or "attempt"
+    return compile_manuscript_pdf(
+        state,
+        workspace,
+        emit,
+        stage=stage,
+        sidecar_stage="final_polish",
+        manifest_key="pdf_render_manifest",
+        failure_report_name=f"pdf_render_failure_final_polish_{safe_suffix}.md",
+    )
+
+
+def _latex_repair_prompt(
+    state: RunState,
+    workspace: Path,
+    result: PDFRenderResult,
+    attempt: int,
+    repair_cap: int,
+) -> str:
+    failure_report = result.failure_report or ""
+    report_text = _read_failure_report_excerpt(workspace, failure_report)
+    report_arg = failure_report or state.manuscript_path or "manuscript"
+    prompt = (
+        f"/revise-paper {report_arg}\n\n"
+        f"{LATEX_REPAIR_SUFFIX}\n\n"
+        f"Repair attempt {attempt} of {repair_cap}.\n"
+        f"Manuscript path: `{state.manuscript_path}`\n"
+        f"Last compile status: `{result.status}`\n"
+        f"Last compile reason: `{result.reason}`\n"
+        f"Failure report path: `{failure_report or 'none'}`\n\n"
+        "Failure report excerpt:\n\n"
+        "```text\n"
+        f"{report_text}\n"
+        "```\n\n"
+        f"{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('revise_paper')}"
+    )
+    return append_context_to_prompt(prompt, workspace)
+
+
+def _read_failure_report_excerpt(workspace: Path, failure_report: str, limit: int = 12000) -> str:
+    if not failure_report:
+        return "No failure report was written."
+    path = workspace / failure_report
+    if not path.exists():
+        return f"Failure report not found: {failure_report}"
+    text = path.read_text(errors="replace")
+    if len(text) <= limit:
+        return text
+    return text[-limit:]
+
+
+def _append_failure_report(failure_reports: list[str], result: PDFRenderResult) -> None:
+    if result.failure_report and result.failure_report not in failure_reports:
+        failure_reports.append(result.failure_report)
+
+
+def _write_final_polish_manifest(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    *,
+    pdf_result: PDFRenderResult,
+    compile_attempts: int,
+    repair_attempts: int,
+    repair_cap: int,
+    failure_reports: list[str],
+    repair_exit_codes: list[int | None],
+) -> None:
+    artifacts: list[ArtifactRef] = []
+    if state.manuscript_path:
+        artifacts.append(ArtifactRef(path=state.manuscript_path, kind="manuscript", required=True))
+    if state.manuscript_pdf_path:
+        artifacts.append(ArtifactRef(path=state.manuscript_pdf_path, kind="manuscript_pdf", required=True))
+    for report in failure_reports:
+        artifacts.append(ArtifactRef(path=report, kind="latex_failure_report", required=False))
+    status = "ok" if pdf_result.status == "ok" else "degraded"
+    sidecar = SidecarEnvelope(
+        sidecar_type="final_polish_manifest",
+        stage="final_polish",
+        status=status,
+        summary=(
+            "Final polish verified a compiled PDF."
+            if pdf_result.status == "ok"
+            else "Final polish could not verify a compiled PDF."
+        ),
+        artifacts=artifacts,
+        caveats=[] if pdf_result.status == "ok" else [pdf_result.reason],
+        payload={
+            "manuscript_path": state.manuscript_path,
+            "manuscript_pdf_path": state.manuscript_pdf_path,
+            "pdf_compile_status": pdf_result.status,
+            "pdf_compile_attempts": compile_attempts,
+            "latex_repair_attempts": repair_attempts,
+            "latex_repair_cap": repair_cap,
+            "failure_reports": failure_reports,
+            "terminal_reason": pdf_result.reason,
+            "repair_exit_codes": repair_exit_codes,
+        },
+    )
+    path = write_validated_sidecar(workspace, sidecar, emit=emit)
+    state.sidecar_paths["final_polish_manifest"] = str(path.relative_to(workspace))
+    state.validation_status = sidecar.validation.get("status")
 
 
 def _proofread_report_has_actionable_issues(report: Path) -> bool:

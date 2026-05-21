@@ -50,7 +50,7 @@ struct CostForecastDisk: Decodable, Equatable {
     }
 
     var valueText: String {
-        "\(Self.money(actualCostUSD)) spent · ~\(Self.money(projectedTotalUSDMid)) total"
+        Self.money(displaySpendUSDMid ?? actualCostUSD)
     }
 
     var actualText: String {
