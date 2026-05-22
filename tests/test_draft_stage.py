@@ -1,5 +1,5 @@
-from pathlib import Path
 import json
+from pathlib import Path
 
 from auto_research.budget import get as get_budget
 from auto_research.claude_runner import ClaudeResult
@@ -52,7 +52,7 @@ def test_draft_uses_writing_profile(tmp_path: Path):
     assert runner.calls[0]["profile"] == "plugin_writing"
 
 
-def test_draft_blocks_empirical_without_clean_analysis_manifest(tmp_path: Path):
+def test_draft_continues_as_proposal_without_clean_analysis_manifest(tmp_path: Path):
     state = RunState(
         workspace_path=str(tmp_path),
         budget_mode="caffeinated-post-doc",
@@ -60,10 +60,12 @@ def test_draft_blocks_empirical_without_clean_analysis_manifest(tmp_path: Path):
         real_data_verified=True,
         analysis_rounds_run=0,
     )
+    runner = RecordingRunner()
 
-    try:
-        draft.run(state, RecordingRunner(), get_budget("caffeinated-post-doc"), EventEmitter())
-    except RuntimeError as e:
-        assert "empirical draft blocked" in str(e)
-    else:
-        raise AssertionError("draft should block empirical runs without clean analysis")
+    result = draft.run(state, runner, get_budget("caffeinated-post-doc"), EventEmitter())
+
+    assert result.manuscript_path == "manuscripts/test-draft.tex"
+    assert "empirical research paper idea/proposal" in runner.calls[0]["prompt"]
+    manifest = json.loads((tmp_path / "quality_reports" / "sidecars" / "draft_manifest.json").read_text())
+    assert manifest["payload"]["draft_disposition"] == "proposal_only"
+    assert manifest["payload"]["empirical_claims_allowed"] is False

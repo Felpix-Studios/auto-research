@@ -64,6 +64,7 @@ def run(
             emit,
             status="skipped",
             caveats=["Theoretical fallback path; no original empirical analysis was run."],
+            failure_class="theoretical_fallback",
         )
         return state
     if state.research_track == "empirical" and state.data_automatable is False:
@@ -79,6 +80,7 @@ def run(
             emit,
             status="blocked",
             caveats=["Empirical data collection was not automatable or not explicitly enabled for this run."],
+            failure_class="data_unverified",
         )
         return state
     if state.research_track == "empirical" and not state.real_data_verified:
@@ -94,6 +96,7 @@ def run(
             emit,
             status="blocked",
             caveats=["Empirical real data access was not verified by data_resolver."],
+            failure_class="data_unverified",
         )
         return state
 
@@ -202,7 +205,7 @@ def run(
 
         if state.r_review_critical_count == 0 and state.r_review_high_count == 0:
             emit.emit("info", stage="analysis_loop", message=f"analysis accepted after round {round_idx}")
-            _write_analysis_manifest(state, workspace, emit, status="ok", caveats=[])
+            _write_analysis_manifest(state, workspace, emit, status="ok", caveats=[], failure_class="none")
             return state
 
         last_error = (
@@ -211,6 +214,8 @@ def run(
         )
         emit.emit("info", stage="analysis_loop", message=last_error)
         if round_idx == max_rounds:
+            review_failure_class = _classify_r_review_blocker(summary, _read(review_report, 60_000))
+            issue_categories = _issue_categories(summary)
             emit.emit(
                 "analysis_review_unresolved",
                 stage="analysis_loop",
@@ -218,6 +223,14 @@ def run(
                 high_count=state.r_review_high_count,
                 review_report_path=str(review_report.relative_to(workspace)),
                 rounds_run=round_idx,
+                failure_class=review_failure_class,
+                issue_categories=issue_categories,
+                draft_disposition=_draft_disposition_for_failure(
+                    "degraded",
+                    review_failure_class,
+                    state,
+                    output_count=len(_output_files(workspace)),
+                ),
                 message="analysis review still has severe findings after repair budget; proceeding with caveats",
             )
             _write_analysis_manifest(
@@ -226,6 +239,9 @@ def run(
                 emit,
                 status="degraded",
                 caveats=["R review still has severe findings after repair budget."],
+                failure_class=review_failure_class,
+                review_summary=summary,
+                review_report_path=str(review_report.relative_to(workspace)),
             )
             return state
         extra_context = _read(review_report, 30_000)
@@ -251,6 +267,7 @@ def run(
         status="blocked" if state.research_track == "empirical" else "degraded",
         caveats=[last_error or "analysis did not complete cleanly after repair budget"],
         rejected_artifacts=rejected_artifacts,
+        failure_class=last_failure_class,
     )
     return state
 
@@ -289,6 +306,13 @@ Write data provenance only to `output/analysis/data_provenance.json`. Do not wri
 
 The analysis goal is: {analysis_goal}
 
+Claim-strength and identification gate:
+- Estimate the strongest defensible empirical claim supported by the verified data, not necessarily the strongest claim implied by the initial question.
+- For any causal interpretation, run the design-specific credibility diagnostics and decide whether the claim can remain causal, must be narrowed, or must be demoted to exploratory/descriptive.
+- If pre-trends, placebo tests, weak-IV diagnostics, balance checks, or other design diagnostics fail, first try a better supported estimand/specification using the same verified data. If no credible causal design is supported, keep the real-data results but label them exploratory and write the limitation plainly.
+- Write `output/diagnostics/causal_credibility.json` with keys `claim_strength`, `diagnostic_failures`, `recommended_framing`, `needs_new_data`, and `needs_new_analysis`.
+- Do not fabricate a clean causal result. A candid exploratory result with caveats is preferable to an over-claimed causal estimate.
+
 Round: {round_idx}
 Budget guidance: {budget.rigor_hint}
 {ARTIFACT_FIRST_SUFFIX}
@@ -314,12 +338,17 @@ DATA-FINDER REPORT
             "\nREPAIR INSTRUCTIONS\n---\n"
             "This is a repair round. Prioritize fixing every Critical and High issue below. "
             "Edit the R scripts, rerun the run-all script, and regenerate outputs. "
+            "If the issue is an identification or causal-credibility blocker, repair by "
+            "narrowing the estimand, adding the missing diagnostic, changing to a better "
+            "supported design with the verified data, or demoting the claim to exploratory "
+            "with machine-readable caveats. Do not keep forcing the original causal claim "
+            "if the verified data cannot support it. "
             "If an issue cannot be fixed because the needed data or system dependency is unavailable, "
             "make the limitation explicit in `output/diagnostics/run_status.txt`, but do not "
             "fabricate, simulate, synthesize, mock, or create placeholder empirical data. "
             "If real data cannot be used, leave the analysis unsupported rather than producing "
             "synthetic estimates.\n\n"
-            + extra_context[:8_000]
+            + extra_context[:15_000]
             + "\n---\n"
         )
     return append_context_to_prompt(prompt, workspace)
@@ -846,16 +875,25 @@ def _run_r_review(
 ) -> Path:
     prompt = "/review-r all\n\nReview every R script in `scripts/R/` and the analysis outputs. "
     prompt += "Classify findings as Critical, High, Medium, or Low. "
+    prompt += (
+        "For each Critical or High issue, classify the issue category as one of "
+        "execution, data_provenance, identification, manuscript_handoff, artifact_size, "
+        "style, or other. Treat failed causal credibility diagnostics, unsupported "
+        "causal language, missing pretrend/placebo evidence, weak-IV evidence, or an "
+        "unidentified estimand as identification issues. "
+    )
     prompt += "Write a report to `quality_reports/<slug>_r_review.md`. "
     prompt += (
         f"Also write a machine-readable summary to "
         f"`quality_reports/r_review_summary_round_{round_idx}.json` with keys "
         "critical_count, high_count, medium_count, low_count, requires_rerun, issues, and reasoning. "
+        "Each issue should include severity, summary, category, transient, allows_draft, "
+        "requires_new_data, requires_new_analysis, and recommended_disposition when known. "
     )
     prompt += budget.rigor_hint + "."
     prompt += "\n\n" + ARTIFACT_FIRST_SUFFIX + stage_output_contract("review_r")
     if extra_context:
-        prompt += "\n\nRelevant context:\n---\n" + extra_context[:8_000] + "\n---\n"
+        prompt += "\n\nRelevant context:\n---\n" + extra_context[:15_000] + "\n---\n"
     prompt = append_context_to_prompt(prompt, workspace)
     before = _snapshot(workspace, "quality_reports/*_r_review.md")
     result = runner.run(prompt, workspace, emit=emit, stage=f"review_r_r{round_idx}", **runner_kwargs("review_r"))
@@ -898,6 +936,17 @@ def _summarize_r_review(
 
 Count Critical, High, Medium, and Low findings. Set requires_rerun true if any
 Critical or High issue remains.
+
+For every Critical or High issue, assign:
+- category: execution, data_provenance, identification, manuscript_handoff, artifact_size, style, or other
+- transient: true only for infrastructure or execution failures that another run may fix
+- allows_draft: true if the manuscript can proceed with caveats and weaker claim language
+- requires_new_data / requires_new_analysis when the reviewer explicitly requires them
+- recommended_disposition: rerun_analysis, rerun_data, proceed_with_caveats, or stop_for_attention
+
+Use category="identification" for substantive causal-credibility blockers such as
+failed pre-trends, failed placebo checks, weak identification, unsupported causal
+language, or a design that cannot identify the claimed estimand.
 
 Budget guidance: {budget.rigor_hint}
 
@@ -959,23 +1008,50 @@ def _write_analysis_manifest(
     status: str,
     caveats: list[str],
     rejected_artifacts: list[dict] | None = None,
+    failure_class: str | None = None,
+    review_summary: dict | None = None,
+    review_report_path: str | None = None,
 ) -> None:
-    scripts = _analysis_scripts(workspace) if status == "ok" else []
-    outputs = _output_files(workspace) if status == "ok" else []
+    include_result_artifacts = status in {"ok", "degraded"}
+    scripts = _analysis_scripts(workspace) if include_result_artifacts else []
+    outputs = _output_files(workspace) if include_result_artifacts else []
     script_paths = [p.relative_to(workspace).as_posix() for p in scripts]
     output_paths = [p.relative_to(workspace).as_posix() for p in outputs]
+    failure_class = failure_class or _manifest_failure_class(status, caveats, rejected_artifacts)
+    draft_disposition = _draft_disposition_for_failure(
+        status,
+        failure_class,
+        state,
+        output_count=len(output_paths),
+    )
+    claim_strength = _claim_strength_for_disposition(draft_disposition, failure_class)
+    allows_draft = draft_disposition in {
+        "clean_empirical",
+        "degraded_empirical",
+        "proposal_only",
+        "theoretical",
+    }
     artifacts = [
-        *[ArtifactRef(path=path, kind="script", required=True) for path in script_paths],
+        *[ArtifactRef(path=path, kind="script", required=status == "ok") for path in script_paths],
         *[ArtifactRef(path=path, kind=_artifact_kind(path), required=status == "ok") for path in output_paths],
     ]
-    if status == "ok" and (workspace / "output" / "diagnostics" / "analysis_exec.log").exists():
+    if include_result_artifacts and (workspace / "output" / "diagnostics" / "analysis_exec.log").exists():
         artifacts.append(ArtifactRef(path="output/diagnostics/analysis_exec.log", kind="log", required=False))
-    provenance_path = "output/analysis/data_provenance.json" if (workspace / "output" / "analysis" / "data_provenance.json").exists() and status == "ok" else None
+    provenance_path = (
+        "output/analysis/data_provenance.json"
+        if (workspace / "output" / "analysis" / "data_provenance.json").exists()
+        and include_result_artifacts
+        else None
+    )
+    review_manifest_path = state.sidecar_paths.get(f"r_review_manifest_round_{state.analysis_rounds_run}")
     sidecar = SidecarEnvelope(
         sidecar_type="analysis_manifest",
         stage="analysis_loop",
         status=status,
-        summary=f"Analysis rounds run: {state.analysis_rounds_run}; outputs: {len(output_paths)}.",
+        summary=(
+            f"Analysis rounds run: {state.analysis_rounds_run}; outputs: {len(output_paths)}; "
+            f"disposition: {draft_disposition}."
+        ),
         artifacts=artifacts,
         caveats=caveats,
         metrics={
@@ -988,16 +1064,25 @@ def _write_analysis_manifest(
             "language": state.analysis_language,
             "execution_status": status,
             "empirical_data_policy": "real_data_only",
-            "promoted_from_staging": status == "ok",
+            "failure_class": failure_class,
+            "draft_disposition": draft_disposition,
+            "claim_strength": claim_strength,
+            "allows_draft": allows_draft,
+            "requires_attention": status != "ok",
+            "promoted_from_staging": include_result_artifacts and bool(script_paths or output_paths),
             "provenance_path": provenance_path,
             "rejected_artifacts": rejected_artifacts or [],
             "scripts": script_paths,
-            "run_script": _run_script_rel(workspace) if status == "ok" else None,
+            "run_script": _run_script_rel(workspace) if include_result_artifacts else None,
             "tables": [p for p in output_paths if p.startswith("output/tables/")],
             "figures": [p for p in output_paths if p.startswith("output/figures/")],
             "diagnostics": [p for p in output_paths if p.startswith("output/diagnostics/")],
             "model_files": [p for p in output_paths if p.startswith("output/analysis/")],
             "r_review_reports": state.r_review_report_paths,
+            "latest_r_review_manifest": review_manifest_path,
+            "latest_r_review_report": review_report_path,
+            "r_review_issue_categories": _issue_categories(review_summary),
+            "r_review_summary": _compact_review_summary(review_summary),
             "limitations": caveats,
         },
     )
@@ -1015,6 +1100,8 @@ def _write_r_review_manifest(
     round_idx: int,
 ) -> None:
     rel = report.relative_to(workspace).as_posix()
+    failure_class = _classify_r_review_blocker(summary, _read(report, 60_000))
+    issue_categories = _issue_categories(summary)
     sidecar = SidecarEnvelope(
         sidecar_type="r_review_manifest",
         stage="analysis_loop",
@@ -1031,6 +1118,9 @@ def _write_r_review_manifest(
             "round": round_idx,
             "requires_rerun": bool(summary.get("requires_rerun")),
             "issues": summary.get("issues", []),
+            "issue_categories": issue_categories,
+            "failure_class": failure_class,
+            "allows_draft": _allows_draft_for_failure_class(failure_class),
             "reasoning": summary.get("reasoning") or summary.get("summary"),
             "report_path": rel,
         },
@@ -1038,6 +1128,139 @@ def _write_r_review_manifest(
     path = write_validated_sidecar(workspace, sidecar, emit=emit)
     state.sidecar_paths[f"r_review_manifest_round_{round_idx}"] = str(path.relative_to(workspace))
     state.validation_status = sidecar.validation.get("status")
+
+
+def _manifest_failure_class(
+    status: str,
+    caveats: list[str],
+    rejected_artifacts: list[dict] | None,
+) -> str:
+    if status == "ok":
+        return "none"
+    if status == "skipped":
+        return "theoretical_fallback"
+    text = " ".join(caveats).lower()
+    if rejected_artifacts:
+        return "synthetic_data"
+    if "real data access was not verified" in text or "not automatable" in text:
+        return "data_unverified"
+    if "r review" in text or "severe findings" in text:
+        return "review_requires_attention"
+    return "analysis_failed"
+
+
+def _draft_disposition_for_failure(
+    status: str,
+    failure_class: str,
+    state: RunState,
+    *,
+    output_count: int,
+) -> str:
+    if state.used_theoretical_fallback or state.research_track == "theoretical" or status == "skipped":
+        return "theoretical"
+    if status == "ok":
+        return "clean_empirical"
+    if status == "degraded" and output_count > 0 and _allows_draft_for_failure_class(failure_class):
+        return "degraded_empirical"
+    return "proposal_only"
+
+
+def _claim_strength_for_disposition(disposition: str, failure_class: str) -> str:
+    if disposition == "clean_empirical":
+        return "clean_empirical"
+    if disposition == "degraded_empirical":
+        if failure_class == "substantive_identification_blocker":
+            return "exploratory_or_descriptive"
+        return "caveated_empirical"
+    if disposition == "theoretical":
+        return "no_original_empirical_claims"
+    return "proposal_only_no_empirical_results"
+
+
+def _compact_review_summary(summary: dict | None) -> dict:
+    if not isinstance(summary, dict):
+        return {}
+    keys = {
+        "critical_count",
+        "high_count",
+        "medium_count",
+        "low_count",
+        "requires_rerun",
+        "reasoning",
+    }
+    compact = {key: summary.get(key) for key in keys if key in summary}
+    issues = summary.get("issues")
+    if isinstance(issues, list):
+        compact["issues"] = issues[:10]
+    return compact
+
+
+def _issue_categories(summary: dict | None) -> list[str]:
+    if not isinstance(summary, dict):
+        return []
+    categories: list[str] = []
+    for issue in summary.get("issues", []) or []:
+        if not isinstance(issue, dict):
+            continue
+        category = str(issue.get("category") or "").strip().lower()
+        if category and category not in categories:
+            categories.append(category)
+    return categories
+
+
+def _classify_r_review_blocker(summary: dict, report_text: str) -> str:
+    categories = set(_issue_categories(summary))
+    text_parts = [
+        str(summary.get("reasoning") or summary.get("summary") or ""),
+        report_text,
+    ]
+    for issue in summary.get("issues", []) or []:
+        if isinstance(issue, dict):
+            text_parts.extend(str(issue.get(key) or "") for key in ("summary", "category", "recommended_disposition"))
+    lower = " ".join(text_parts).lower()
+    if "identification" in categories or any(
+        marker in lower
+        for marker in (
+            "causal credibility",
+            "causal-credibility",
+            "identification",
+            "pretrend",
+            "pre-trend",
+            "placebo",
+            "parallel trends",
+            "weak instrument",
+            "weak iv",
+            "unsupported causal",
+            "cannot support a causal",
+            "not support the causal",
+            "not manuscript-ready causal",
+        )
+    ):
+        return "substantive_identification_blocker"
+    if "data_provenance" in categories:
+        return "missing_provenance"
+    if "execution" in categories:
+        return "analysis_failed"
+    if "manuscript_handoff" in categories:
+        return "manuscript_handoff_blocker"
+    if "artifact_size" in categories:
+        return "artifact_size_warning"
+    if int(summary.get("critical_count", 0) or 0) > 0 or int(summary.get("high_count", 0) or 0) > 0:
+        return "review_requires_attention"
+    return "none"
+
+
+def _allows_draft_for_failure_class(failure_class: str) -> bool:
+    return failure_class in {
+        "none",
+        "review_requires_attention",
+        "substantive_identification_blocker",
+        "manuscript_handoff_blocker",
+        "artifact_size_warning",
+        "data_unverified",
+        "analysis_failed",
+        "theoretical_fallback",
+    }
 
 
 def _verify_analysis_outputs(
@@ -1270,3 +1493,68 @@ def analysis_manifest_ok(workspace: Path) -> bool:
     except json.JSONDecodeError:
         return False
     return isinstance(data, dict) and data.get("status") == "ok"
+
+
+def analysis_manifest_data(workspace: Path) -> dict:
+    path = Path(workspace) / "quality_reports" / "sidecars" / "analysis_manifest.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def analysis_draft_disposition(workspace: Path) -> str:
+    data = analysis_manifest_data(workspace)
+    if not data:
+        return "missing"
+    payload = data.get("payload", {}) if isinstance(data.get("payload"), dict) else {}
+    disposition = str(payload.get("draft_disposition") or "").strip()
+    if disposition:
+        return disposition
+    status = str(data.get("status") or "")
+    if status == "ok":
+        return "clean_empirical"
+    if status == "degraded":
+        return "degraded_empirical"
+    if status in {"blocked", "skipped"}:
+        return "proposal_only"
+    return "missing"
+
+
+def analysis_manifest_allows_draft(workspace: Path) -> bool:
+    data = analysis_manifest_data(workspace)
+    if not data:
+        return False
+    payload = data.get("payload", {}) if isinstance(data.get("payload"), dict) else {}
+    if isinstance(payload.get("allows_draft"), bool):
+        return bool(payload["allows_draft"])
+    status = str(data.get("status") or "")
+    if status == "ok":
+        return True
+    if status == "degraded":
+        return analysis_draft_disposition(workspace) in {"degraded_empirical", "theoretical"}
+    return False
+
+
+def write_empirical_continuation_manifest(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    *,
+    reason: str,
+    failure_class: str,
+) -> None:
+    """Record a bounded-retry continuation point so drafting can proceed honestly."""
+    if analysis_manifest_allows_draft(workspace):
+        return
+    _write_analysis_manifest(
+        state,
+        workspace,
+        emit,
+        status="blocked",
+        caveats=[reason],
+        failure_class=failure_class,
+    )

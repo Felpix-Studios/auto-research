@@ -23,6 +23,7 @@ Find and assess datasets for your research question. Two Explorer agents search 
    - Time period of interest
    - Geography (national, state, county, individual)
    - Unit of observation (individual, household, firm, establishment)
+   - Identification diagnostics the proposed claim would require (pre-periods, placebo variables, treatment timing variation, controls, instruments, balance variables)
 
 2. Read `references/domain-profile.md` if it exists — extract the Common Datasets section (domain-specific datasets to check first).
 
@@ -88,6 +89,8 @@ Apply the 5-point critique to each dataset:
 4. Identification compatibility
 5. Known issues
 
+For identification compatibility, explicitly state whether the data can support a causal, descriptive, exploratory, or proposal-only claim. A source that is easy to download but cannot support the required diagnostics should not be ranked above a harder but identification-compatible source.
+
 Produce adjusted feasibility grades and deal-breaker flags.
 Follow the Explorer-Critic agent instructions."
 ```
@@ -133,6 +136,7 @@ Save to `quality_reports/data_exploration_[sanitized_topic].md`:
 - Sample selection: [1-2 sentences]
 - External validity: [1-2 sentences]
 - Identification compatibility: [focused on the proposed strategy]
+- Claim strength supported: [causal / descriptive / exploratory / proposal]
 - Known issues: [specific documented problems]
 
 **Bottom line:** [1-2 sentences — viable and under what conditions]

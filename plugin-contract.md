@@ -59,20 +59,20 @@ For each: input precondition (files that must exist), output postcondition (file
 - **Writes:** `quality_reports/data_exploration_<topic>.md`
 - **Launches agents:** `explorer`, `explorer-critic`
 - **Postcondition:** new `data_exploration_*.md` file exists with ranked candidates, recommended path forward, access path, and R ingest recipe
-- **Gotcha:** Auto-research only proceeds empirically when the selected data are public and automatable. Restricted/manual-access data trigger an autonomous theoretical/literature-synthesis fallback.
+- **Gotcha:** Auto-research only treats original empirical estimates as supported when the selected data are public and automatable. Restricted/manual-access data keep the run empirical but continue as a caveated proposal/analysis note after bounded retries rather than silently switching to theory.
 
 ### `/data-analysis <description>`
 - **Reads:** `rules/r-code-conventions.md` (auto-loaded via path matcher), dataset path/access recipe from `/data-finder`
 - **Writes:** `scripts/R/<name>.R`, `output/analysis/`, `output/diagnostics/`, `output/figures/`, `output/tables/`
 - **Postcondition:** at least one R script and at least one output artifact exist
-- **Gotcha:** Auto-research forces R by default and verifies artifacts before drafting.
+- **Gotcha:** Auto-research forces R by default and verifies artifacts before drafting. Degraded real-data artifacts may still be passed forward with explicit caveats and disabled clean causal claims.
 
 ### `/review-r all`
 - **Reads:** `scripts/R/*.R`, `output/**`
 - **Writes:** `quality_reports/*_r_review.md`
 - **Launches agent:** `r-reviewer`
 - **Postcondition:** new R review report exists
-- **Gotcha:** Critical or High findings trigger a bounded `/data-analysis` fix loop: Low 1 attempt, Medium 2, High 3.
+- **Gotcha:** Critical or High findings trigger a bounded `/data-analysis` fix loop: Low 1 repair, Medium 2 repairs, High 3 repairs. Substantive identification/causal-credibility blockers should be classified separately from transient execution failures and may proceed with caveats.
 
 ### `/write-paper`
 - **Reads:** `CLAUDE.md`, `quality_reports/specs/`, `quality_reports/lit_review_*.md`, `output/tables/**`, `output/figures/**`, `output/**/*.rds|*.pkl|*.parquet`

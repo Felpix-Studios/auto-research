@@ -125,7 +125,11 @@ def test_run_waits_between_rapid_invocations(tmp_path: Path, fake_claude_bin: Pa
 def test_run_parses_result_event(tmp_path: Path, fake_claude_bin: Path):
     runner = ClaudeRunner(claude_bin=str(fake_claude_bin))
     result = runner.run("hello", workspace=tmp_path)
-    assert result.cost_usd == pytest.approx(0.001)
+    assert result.cost_usd == pytest.approx(100 * 5 / 1_000_000 + 200 * 25 / 1_000_000)
+    assert result.api_rate_estimate_usd == pytest.approx(result.cost_usd)
+    assert result.provider_reported_cost_usd == pytest.approx(0.001)
+    assert result.cost_kind == "api_rate_estimate"
+    assert result.billing_mode == "subscription"
     assert result.tokens_in == 100
     assert result.tokens_out == 200
 

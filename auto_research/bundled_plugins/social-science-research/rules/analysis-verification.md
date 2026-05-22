@@ -23,6 +23,7 @@ Rscript path/to/script.R 2>&1 | tail -30
 - [ ] Expected output files exist in `output/` with size > 0
 - [ ] Spot-check one estimate for reasonable magnitude (not NA, Inf, or 0 everywhere)
 - [ ] No warnings about missing packages or unresolved references
+- [ ] For causal claims, `output/diagnostics/causal_credibility.json` exists and its `claim_strength` matches the diagnostics
 
 ## For Python Scripts (.py)
 
@@ -33,6 +34,7 @@ python path/to/script.py 2>&1 | tail -30
 - [ ] Exit code is 0
 - [ ] Expected output files exist with size > 0
 - [ ] No unhandled exception tracebacks in output
+- [ ] For causal claims, `output/diagnostics/causal_credibility.json` exists and its `claim_strength` matches the diagnostics
 
 ## For Jupyter Notebooks (.ipynb)
 
@@ -70,4 +72,5 @@ grep -oP '\\\\cite\{[^}]+\}|@\K\w+' manuscripts/*.tex manuscripts/*.qmd 2>/dev/n
 [ ] Spot-check: estimates are plausible
 [ ] Bibliography: no missing citation keys
 [ ] No unreferenced output files (or omission is intentional)
+[ ] Causal claim strength has been demoted when identification diagnostics fail
 ```

@@ -15,6 +15,16 @@ from auto_research.agent_routing import CODEX_54, CODEX_54_MINI, CODEX_55, route
 from auto_research.budget import BUDGETS, OPUS_47, SONNET_46
 from auto_research.budget import get as get_budget
 from auto_research.runners.base import ProviderMode, normalize_provider_mode
+from auto_research.usage_accounting import (
+    PRICE_CHECKED_AT,
+    PRICE_SOURCE,
+    PRICE_SOURCE_URL,
+    canonical_model_usage_from_event,
+    estimate_event_api_rate_cost,
+    estimate_event_api_rate_total,
+    rollup_billing_mode,
+    rollup_cost_kind,
+)
 
 if TYPE_CHECKING:
     from auto_research.budget import BudgetConfig
@@ -22,9 +32,6 @@ if TYPE_CHECKING:
     from auto_research.state import RunState
 
 HAIKU_45 = "claude-haiku-4-5"
-PRICE_SOURCE = "Anthropic pricing docs plus bundled Codex proxy rates; rates overrideable"
-PRICE_SOURCE_URL = "https://docs.anthropic.com/en/docs/about-claude/pricing"
-PRICE_CHECKED_AT = "2026-05-17"
 PRICING_STALE_AFTER_DAYS = 90
 SCHEMA_VERSION = 2
 
@@ -38,6 +45,11 @@ class ModelRate:
     cache_hit_per_mtok: float
     web_search_per_1k: float = 10.0
     tokenizer_multiplier: float = 1.0
+    long_context_threshold_tokens: int | None = None
+    long_input_per_mtok: float | None = None
+    long_output_per_mtok: float | None = None
+    long_cache_hit_per_mtok: float | None = None
+    long_cache_write_5m_per_mtok: float | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +121,10 @@ class CostForecast:
     price_source_url: str = PRICE_SOURCE_URL
     price_checked_at: str = PRICE_CHECKED_AT
     pricing_stale: bool = False
+    cost_kind: str = "unavailable"
+    billing_mode: str = "unknown"
+    api_rate_estimate_usd: float = 0.0
+    provider_reported_cost_usd: float = 0.0
 
 
 _SONNET_RATE = ModelRate(
@@ -133,9 +149,37 @@ _HAIKU_RATE = ModelRate(
     cache_write_1h_per_mtok=2.0,
     cache_hit_per_mtok=0.10,
 )
-_GPT_55_RATE = _OPUS_RATE
-_GPT_54_RATE = _SONNET_RATE
-_GPT_54_MINI_RATE = _HAIKU_RATE
+_GPT_55_RATE = ModelRate(
+    input_per_mtok=5.0,
+    output_per_mtok=30.0,
+    cache_write_5m_per_mtok=5.0,
+    cache_write_1h_per_mtok=5.0,
+    cache_hit_per_mtok=0.50,
+    long_context_threshold_tokens=272_000,
+    long_input_per_mtok=10.0,
+    long_output_per_mtok=45.0,
+    long_cache_hit_per_mtok=1.0,
+    long_cache_write_5m_per_mtok=10.0,
+)
+_GPT_54_RATE = ModelRate(
+    input_per_mtok=2.5,
+    output_per_mtok=15.0,
+    cache_write_5m_per_mtok=2.5,
+    cache_write_1h_per_mtok=2.5,
+    cache_hit_per_mtok=0.25,
+    long_context_threshold_tokens=272_000,
+    long_input_per_mtok=5.0,
+    long_output_per_mtok=22.5,
+    long_cache_hit_per_mtok=0.50,
+    long_cache_write_5m_per_mtok=5.0,
+)
+_GPT_54_MINI_RATE = ModelRate(
+    input_per_mtok=0.75,
+    output_per_mtok=4.5,
+    cache_write_5m_per_mtok=0.75,
+    cache_write_1h_per_mtok=0.75,
+    cache_hit_per_mtok=0.075,
+)
 
 DEFAULT_RATES: dict[str, ModelRate] = {
     SONNET_46: _SONNET_RATE,
@@ -222,12 +266,23 @@ def calculate_usage_cost(
     rates: dict[str, ModelRate] | None = None,
 ) -> float:
     rate = _rate_for_model(model, rates or load_rates())
+    if rate is None:
+        return 0.0
     uncached_input = max(0, int(input_tokens) - int(cache_read_tokens) - int(cache_creation_tokens))
+    input_rate = rate.input_per_mtok
+    output_rate = rate.output_per_mtok
+    cache_hit_rate = rate.cache_hit_per_mtok
+    cache_write_rate = rate.cache_write_5m_per_mtok
+    if rate.long_context_threshold_tokens and int(input_tokens) > rate.long_context_threshold_tokens:
+        input_rate = rate.long_input_per_mtok or input_rate
+        output_rate = rate.long_output_per_mtok or output_rate
+        cache_hit_rate = rate.long_cache_hit_per_mtok or cache_hit_rate
+        cache_write_rate = rate.long_cache_write_5m_per_mtok or cache_write_rate
     return (
-        uncached_input * rate.input_per_mtok / 1_000_000
-        + int(output_tokens) * rate.output_per_mtok / 1_000_000
-        + int(cache_read_tokens) * rate.cache_hit_per_mtok / 1_000_000
-        + int(cache_creation_tokens) * rate.cache_write_5m_per_mtok / 1_000_000
+        uncached_input * input_rate / 1_000_000
+        + int(output_tokens) * output_rate / 1_000_000
+        + int(cache_read_tokens) * cache_hit_rate / 1_000_000
+        + int(cache_creation_tokens) * cache_write_rate / 1_000_000
         + int(web_search_requests) * rate.web_search_per_1k / 1_000
     )
 
@@ -317,6 +372,8 @@ def build_forecast(
     }
     model_overrides = getattr(state, "provider_model_overrides", {}) or {}
     actual = _actual_cost(events)
+    api_rate_estimate = _api_rate_estimate_cost(events)
+    provider_reported = _provider_reported_cost(events)
     stage_actual = _actual_by_stage(events)
     active_stage = current_stage or getattr(state, "current_stage", None)
     active_estimate = _estimate_active_call(active_call, roles, catalog.rates) if active_call else None
@@ -370,6 +427,10 @@ def build_forecast(
         price_source_url=catalog.source_url,
         price_checked_at=catalog.source_checked_at,
         pricing_stale=catalog.stale,
+        cost_kind=rollup_cost_kind(events),
+        billing_mode=rollup_billing_mode(events),
+        api_rate_estimate_usd=round(api_rate_estimate, 4),
+        provider_reported_cost_usd=round(provider_reported, 4),
     )
 
 
@@ -475,7 +536,7 @@ def append_cost_history(
         lines.append(
             json.dumps(
                 {
-                    "schema_version": 1,
+                    "schema_version": 2,
                     "recorded_at": now,
                     "run_id": state.run_id,
                     "budget_mode": budget.key,
@@ -483,6 +544,9 @@ def append_cost_history(
                     "stage": stage,
                     "model": model_by_stage.get(stage) or _model_for_stage(stage, roles),
                     "cost_usd": round(cost, 4),
+                    "api_rate_estimate_usd": round(cost, 4),
+                    "cost_kind": getattr(state, "cost_kind", "unavailable"),
+                    "billing_mode": getattr(state, "billing_mode", "unknown"),
                 },
                 sort_keys=True,
             )
@@ -564,20 +628,26 @@ def _pricing_stale(checked_at: str) -> bool:
     return (datetime.now(UTC).date() - checked).days > PRICING_STALE_AFTER_DAYS
 
 
-def _rate_for_model(model: str, rates: dict[str, ModelRate]) -> ModelRate:
+def _rate_for_model(model: str, rates: dict[str, ModelRate]) -> ModelRate | None:
     if model in rates:
         return rates[model]
     lowered = model.lower()
     normalized = lowered.replace("_", "-")
     if normalized in rates:
         return rates[normalized]
+    if "gpt-5.5" in lowered or "gpt-5-5" in lowered:
+        return rates.get(CODEX_55)
+    if "gpt-5.4-mini" in lowered or "gpt-5-4-mini" in lowered:
+        return rates.get(CODEX_54_MINI)
+    if "gpt-5.4" in lowered or "gpt-5-4" in lowered:
+        return rates.get(CODEX_54)
     if "haiku" in lowered:
-        return rates.get(HAIKU_45) or rates["haiku"]
+        return rates.get(HAIKU_45) or rates.get("haiku")
     if "opus" in lowered:
-        return rates.get(OPUS_47) or rates["opus"]
+        return rates.get(OPUS_47) or rates.get("opus")
     if "sonnet" in lowered:
-        return rates.get(SONNET_46) or rates["sonnet"]
-    return rates.get(SONNET_46) or rates["sonnet"]
+        return rates.get(SONNET_46) or rates.get("sonnet")
+    return None
 
 
 def _rate_known_for_model(model: str, rates: dict[str, ModelRate]) -> bool:
@@ -587,7 +657,7 @@ def _rate_known_for_model(model: str, rates: dict[str, ModelRate]) -> bool:
     normalized = lowered.replace("_", "-")
     if normalized in rates:
         return True
-    return any(token in lowered for token in ("haiku", "opus", "sonnet", "gpt-5.5", "gpt-5.4"))
+    return _rate_for_model(model, rates) is not None
 
 
 def _read_events(path: Path, run_id: str | None) -> list[dict[str, Any]]:
@@ -607,7 +677,23 @@ def _read_events(path: Path, run_id: str | None) -> list[dict[str, Any]]:
 
 def _actual_cost(events: list[dict[str, Any]]) -> float:
     return sum(
-        float(ev.get("cost_usd", 0.0) or 0.0)
+        estimate_event_api_rate_cost(ev)
+        for ev in events
+        if ev.get("type") in {"claude_done", "claude_call_finished"}
+    )
+
+
+def _api_rate_estimate_cost(events: list[dict[str, Any]]) -> float:
+    return sum(
+        estimate_event_api_rate_total(ev)
+        for ev in events
+        if ev.get("type") in {"claude_done", "claude_call_finished"}
+    )
+
+
+def _provider_reported_cost(events: list[dict[str, Any]]) -> float:
+    return sum(
+        float(ev.get("provider_reported_cost_usd", 0.0) or 0.0)
         for ev in events
         if ev.get("type") in {"claude_done", "claude_call_finished"}
     )
@@ -620,7 +706,7 @@ def _actual_by_stage(events: list[dict[str, Any]]) -> dict[str, float]:
             continue
         stage = canonical_stage_for_cost(str(ev.get("stage") or ""))
         if stage:
-            actual[stage] += float(ev.get("cost_usd", 0.0) or 0.0)
+            actual[stage] += estimate_event_api_rate_cost(ev)
     return dict(actual)
 
 
@@ -636,13 +722,22 @@ def _model_mix(
     for ev in events:
         if ev.get("type") not in {"claude_done", "claude_call_finished"}:
             continue
-        usage = ev.get("model_usage")
-        if isinstance(usage, dict) and usage:
+        usage = canonical_model_usage_from_event(ev)
+        if usage:
             for model, values in usage.items():
-                if isinstance(values, dict):
-                    cost_by_model[str(model)] += float(values.get("costUSD", 0.0) or 0.0)
+                value_cost = float(values.get("costUSD", 0.0) or 0.0)
+                if value_cost <= 0:
+                    value_cost = calculate_usage_cost(
+                        str(model),
+                        input_tokens=int(values.get("inputTokens", 0) or 0),
+                        output_tokens=int(values.get("outputTokens", 0) or 0),
+                        cache_read_tokens=int(values.get("cacheReadInputTokens", 0) or 0),
+                        cache_creation_tokens=int(values.get("cacheCreationInputTokens", 0) or 0),
+                        web_search_requests=int(values.get("webSearchRequests", 0) or 0),
+                    )
+                cost_by_model[str(model)] += value_cost
         elif ev.get("model"):
-            cost_by_model[str(ev["model"])] += float(ev.get("cost_usd", 0.0) or 0.0)
+            cost_by_model[str(ev["model"])] += estimate_event_api_rate_cost(ev)
     if not cost_by_model:
         cost_by_model[_model_for_stage("lit_review", roles, provider, budget_mode, overrides, route_models)] = 1.0
     total = sum(cost_by_model.values()) or 1.0
@@ -762,6 +857,8 @@ def _stage_estimate(
         return 0.0, len(samples), f"pricing unavailable for model {model}"
     rate = _rate_for_model(model, rates)
     sonnet = _rate_for_model(SONNET_46, rates)
+    if rate is None or sonnet is None:
+        return 0.0, len(samples), f"pricing unavailable for model {model}"
     multiplier = (rate.input_per_mtok + rate.output_per_mtok) / (
         sonnet.input_per_mtok + sonnet.output_per_mtok
     )
@@ -811,6 +908,8 @@ def _estimate_active_call(
     if not _rate_known_for_model(model, rates):
         return 0.0, 0.0, 0.0
     rate = _rate_for_model(model, rates)
+    if rate is None:
+        return 0.0, 0.0, 0.0
     prompt_tokens = max(0, int(active.prompt_chars / 4 * rate.tokenizer_multiplier))
     observed_output_tokens = max(0, int(active.text_chars / 4 * rate.tokenizer_multiplier))
     activity_output_tokens = int(
@@ -911,15 +1010,24 @@ def _dominant_model_by_stage(events: list[dict[str, Any]], roles: ModelRoles) ->
         stage = canonical_stage_for_cost(str(ev.get("stage") or ""))
         if not stage:
             continue
-        usage = ev.get("model_usage")
-        if isinstance(usage, dict) and usage:
+        usage = canonical_model_usage_from_event(ev)
+        if usage:
             for model, values in usage.items():
-                if isinstance(values, dict):
-                    by_stage_model[stage][str(model)] += float(values.get("costUSD") or 0.0)
+                value_cost = float(values.get("costUSD") or 0.0)
+                if value_cost <= 0:
+                    value_cost = calculate_usage_cost(
+                        str(model),
+                        input_tokens=int(values.get("inputTokens", 0) or 0),
+                        output_tokens=int(values.get("outputTokens", 0) or 0),
+                        cache_read_tokens=int(values.get("cacheReadInputTokens", 0) or 0),
+                        cache_creation_tokens=int(values.get("cacheCreationInputTokens", 0) or 0),
+                        web_search_requests=int(values.get("webSearchRequests", 0) or 0),
+                    )
+                by_stage_model[stage][str(model)] += value_cost
         elif ev.get("model"):
-            by_stage_model[stage][str(ev["model"])] += float(ev.get("cost_usd") or 0.0)
+            by_stage_model[stage][str(ev["model"])] += estimate_event_api_rate_cost(ev)
         else:
-            by_stage_model[stage][_model_for_stage(stage, roles)] += float(ev.get("cost_usd") or 0.0)
+            by_stage_model[stage][_model_for_stage(stage, roles)] += estimate_event_api_rate_cost(ev)
     return {
         stage: max(values.items(), key=lambda item: item[1])[0]
         for stage, values in by_stage_model.items()

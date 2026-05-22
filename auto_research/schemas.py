@@ -264,6 +264,16 @@ RESEARCH_DESIGN_SCHEMA: dict[str, Any] = {
         "unit_of_analysis": {"type": "string"},
         "data_requirements": {"type": "string"},
         "theoretical_contribution": {"type": "string"},
+        "identification_risk": {
+            "type": "string",
+            "enum": ["low", "medium", "high", "not_applicable"],
+        },
+        "claim_strength": {
+            "type": "string",
+            "enum": ["causal", "descriptive", "exploratory", "proposal", "theoretical"],
+        },
+        "diagnostic_plan": {"type": "string"},
+        "fallback_framing": {"type": "string"},
         "reasoning": {"type": "string"},
     },
     "required": [
@@ -431,6 +441,31 @@ R_REVIEW_SUMMARY_SCHEMA: dict[str, Any] = {
                         "enum": ["Critical", "High", "Medium", "Low"],
                     },
                     "summary": {"type": "string"},
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            "execution",
+                            "data_provenance",
+                            "identification",
+                            "manuscript_handoff",
+                            "artifact_size",
+                            "style",
+                            "other",
+                        ],
+                    },
+                    "transient": {"type": "boolean"},
+                    "allows_draft": {"type": "boolean"},
+                    "requires_new_data": {"type": "boolean"},
+                    "requires_new_analysis": {"type": "boolean"},
+                    "recommended_disposition": {
+                        "type": "string",
+                        "enum": [
+                            "rerun_analysis",
+                            "rerun_data",
+                            "proceed_with_caveats",
+                            "stop_for_attention",
+                        ],
+                    },
                 },
                 "required": ["severity", "summary"],
                 "additionalProperties": False,

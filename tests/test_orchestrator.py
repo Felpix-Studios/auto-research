@@ -210,6 +210,40 @@ def test_empirical_retry_classifier_keeps_analysis_failures_in_analysis_loop(tmp
     )
 
 
+def test_empirical_retry_classifier_stops_on_substantive_identification_blocker(tmp_path: Path):
+    ws = tmp_path / "ws"
+    sidecars = ws / "quality_reports" / "sidecars"
+    sidecars.mkdir(parents=True)
+    (sidecars / "analysis_manifest.json").write_text(
+        json.dumps(
+            {
+                "status": "degraded",
+                "caveats": ["R review still has severe findings after repair budget."],
+                "payload": {
+                    "failure_class": "substantive_identification_blocker",
+                    "draft_disposition": "degraded_empirical",
+                    "allows_draft": True,
+                    "limitations": ["failed pretrend and placebo checks"],
+                },
+            }
+        )
+        + "\n"
+    )
+    state = RunState(
+        workspace_path=str(ws),
+        budget_mode="fast-and-dirty",
+        research_track="empirical",
+        real_data_verified=True,
+        analysis_rounds_run=1,
+    )
+
+    assert orchestrator_module._analysis_failure_class(ws) == "substantive_identification_blocker"
+    assert (
+        orchestrator_module._empirical_retry_decision(state, ws)
+        is orchestrator_module.EmpiricalRetryDecision.NEEDS_ATTENTION
+    )
+
+
 def test_medium_routes_use_stage_aware_opus_efforts(
     tmp_path: Path, fake_claude_bin: Path
 ):
@@ -524,8 +558,8 @@ def test_restricted_data_selection_never_falls_back_to_theoretical(
     rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
 
     final = RunState.load(ws / "state.json")
-    assert rc == 1
-    assert final.status == "failed"
+    assert rc == 0
+    assert final.status == ThreadStatus.DONE.value
     assert final.used_theoretical_fallback is False, (
         "empirical projects must not silently rewrite as theoretical"
     )
@@ -536,6 +570,11 @@ def test_restricted_data_selection_never_falls_back_to_theoretical(
     assert not list((ws / "quality_reports").glob("data_fallback_*.md"))
     # Data acquisition attempts were recorded (engine did try).
     assert final.data_acquisition_attempts >= 1
+    assert "draft" in final.stages_completed
+    assert final.manuscript_path is not None
+    analysis_manifest = json.loads((ws / "quality_reports" / "sidecars" / "analysis_manifest.json").read_text())
+    assert analysis_manifest["payload"]["draft_disposition"] == "proposal_only"
+    assert analysis_manifest["payload"]["failure_class"] == "data_unverified"
 
 
 def test_review_r_critical_high_triggers_bounded_analysis_fix_loop(
@@ -557,7 +596,7 @@ def test_review_r_critical_high_triggers_bounded_analysis_fix_loop(
     assert final.r_review_critical_count == 0
 
 
-def test_unresolved_r_review_issues_block_empirical_draft(
+def test_unresolved_r_review_issues_continue_to_caveated_draft(
     tmp_path: Path, fake_claude_bin: Path, monkeypatch
 ):
     monkeypatch.setenv("FAKE_CLAUDE_R_REVIEW", "critical")
@@ -571,13 +610,24 @@ def test_unresolved_r_review_issues_block_empirical_draft(
     rc = orchestrator_run(ws, "fast-and-dirty", claude_bin=str(fake_claude_bin))
 
     final = RunState.load(ws / "state.json")
-    assert rc == 1
-    assert final.status == ThreadStatus.FAILED.value
-    assert "draft" not in final.stages_completed
-    assert final.manuscript_path is None
+    assert rc == 0
+    assert final.status == ThreadStatus.DONE.value
+    assert "draft" in final.stages_completed
+    assert final.manuscript_path is not None
     assert (final.r_review_critical_count or 0) > 0
+    analysis_manifest = json.loads((ws / "quality_reports" / "sidecars" / "analysis_manifest.json").read_text())
+    assert analysis_manifest["status"] == "degraded"
+    assert analysis_manifest["payload"]["draft_disposition"] == "degraded_empirical"
+    assert analysis_manifest["payload"]["allows_draft"] is True
+    draft_manifest = json.loads((ws / "quality_reports" / "sidecars" / "draft_manifest.json").read_text())
+    assert draft_manifest["payload"]["empirical_claims_allowed"] is False
     events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
     assert any(e["type"] == "analysis_review_unresolved" for e in events)
+    assert any(
+        e["type"] == "stage_degraded"
+        and e.get("degradation_reason") == "empirical_review_blocker_continuing_with_caveats"
+        for e in events
+    )
 
 
 def test_proofread_runs_before_first_review_paper(tmp_path: Path, fake_claude_bin: Path):

@@ -30,6 +30,13 @@ Run the comprehensive R code review protocol.
    - Total issues found per script
    - Breakdown by severity (Critical / High / Medium / Low)
    - Top 3 most critical issues
+   - For every Critical or High issue, include a structured category:
+     `execution`, `data_provenance`, `identification`, `manuscript_handoff`,
+     `artifact_size`, `style`, or `other`
+   - State whether each severe issue is transient, whether a caveated draft is
+     allowed, whether new data or new analysis is required, and the recommended
+     disposition: `rerun_analysis`, `rerun_data`, `proceed_with_caveats`, or
+     `stop_for_attention`
 
 4. **IMPORTANT: Do NOT edit any R source files.**
    Only produce reports. Fixes are applied after user review.

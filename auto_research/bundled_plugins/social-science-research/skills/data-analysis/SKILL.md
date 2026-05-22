@@ -73,8 +73,8 @@ If the source is ambiguous (which table, which page, which date range), ask once
 ### Constraints
 - Follow `rules/r-code-conventions.md` for all standards
 - Save scripts to `scripts/R/` with descriptive names
-- Save all outputs (figures, tables, RDS) to `output/`
-- Use `saveRDS()` for every computed object
+- Save all outputs (figures, tables, lean RDS summaries) to `output/`
+- Use `saveRDS()` for compact objects needed downstream; do not serialize giant model environments by default
 - Run `r-reviewer` on the generated script before presenting results
 
 ### Phase 1: Setup and Data Loading
@@ -102,6 +102,29 @@ If the source is ambiguous (which table, which page, which date range), ask once
 Run the design-specific diagnostics referees expect to see *for the design being claimed*. This phase is mandatory for any analysis with a causal interpretation. Detect the design from the analysis goal and the model call (`feols(... | id + t)` with treatment-timing → DiD; `rdrobust` → RDD; `feols(y ~ ... | 0 | endog ~ instr)` → IV). Ask once with AskUserQuestion only if the design is genuinely ambiguous.
 
 Save every diagnostic figure to `output/diagnostics/` and every numerical result to RDS for `/quality-gate` and `/write-paper` to consume.
+
+### Causal-Claim Gate
+
+After running the relevant diagnostics, decide the strongest defensible claim:
+
+- `causal` only if the design diagnostics support the identifying assumptions well enough for the claimed estimand.
+- `descriptive` when the estimates are real and useful but identification assumptions are not credible.
+- `exploratory` when diagnostics are mixed or fail but the exercise still informs feasibility or patterns.
+- `proposal` when the available data cannot support interpretable estimates.
+
+If diagnostics fail, first try a better supported estimand/specification using the verified data. If no credible causal design is supported, demote the framing instead of forcing the original causal claim. Write `output/diagnostics/causal_credibility.json` with:
+
+```json
+{
+  "claim_strength": "causal | descriptive | exploratory | proposal",
+  "diagnostic_failures": ["..."],
+  "recommended_framing": "...",
+  "needs_new_data": false,
+  "needs_new_analysis": false
+}
+```
+
+The manuscript may use descriptive or exploratory real-data results, but must not describe them as clean causal evidence unless `claim_strength` is `causal`.
 
 **DiD / event study:**
 - Pre-trends event-study coefficients with 95% CI via `fixest::iplot()` (or `ggiplot::ggiplot()`)
@@ -144,7 +167,7 @@ Detected design → run the corresponding block automatically. Multiple designs 
 **Figures:** `ggplot2` with project theme; explicit `ggsave(width = X, height = Y)`; save as `.pdf` and `.png`; add `bg = "transparent"` only if output is for Beamer slides
 
 ### Phase 5: Save and Review
-1. `saveRDS()` for all key objects
+1. Save lean RDS summaries for key objects that downstream stages need. Do not serialize giant fitted-model environments or full intermediate panels unless explicitly necessary for reproducibility.
 2. Dispatch the `r-reviewer` agent via Task:
    ```
    Task prompt: "Review the R script at scripts/R/[script_name].R against

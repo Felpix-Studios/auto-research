@@ -20,6 +20,10 @@ struct CostForecastDisk: Decodable, Equatable {
     let priceSourceURL: String?
     let priceCheckedAt: String?
     let pricingStale: Bool?
+    let costKind: String?
+    let billingMode: String?
+    let apiRateEstimateUSD: Double?
+    let providerReportedCostUSD: Double?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -41,6 +45,10 @@ struct CostForecastDisk: Decodable, Equatable {
         case priceSourceURL = "price_source_url"
         case priceCheckedAt = "price_checked_at"
         case pricingStale = "pricing_stale"
+        case costKind = "cost_kind"
+        case billingMode = "billing_mode"
+        case apiRateEstimateUSD = "api_rate_estimate_usd"
+        case providerReportedCostUSD = "provider_reported_cost_usd"
     }
 
     static func load(from workspaceURL: URL) -> CostForecastDisk? {
@@ -50,11 +58,11 @@ struct CostForecastDisk: Decodable, Equatable {
     }
 
     var valueText: String {
-        Self.money(displaySpendUSDMid ?? actualCostUSD)
+        Self.costLabel(displaySpendUSDMid ?? actualCostUSD, kind: costKind)
     }
 
     var actualText: String {
-        Self.money(actualCostUSD)
+        Self.costLabel(actualCostUSD, kind: costKind)
     }
 
     var remainingText: String {
@@ -71,6 +79,15 @@ struct CostForecastDisk: Decodable, Equatable {
         }
         if let confidence {
             parts.append("Confidence: \(confidence).")
+        }
+        if costKind == "api_rate_estimate" {
+            parts.append("Costs are API-rate estimates for subscription-authenticated CLI usage.")
+        }
+        if let billingMode {
+            parts.append("Billing mode: \(billingMode).")
+        }
+        if let providerReportedCostUSD, providerReportedCostUSD > 0 {
+            parts.append("Provider-reported cost: \(Self.money(providerReportedCostUSD)).")
         }
         if let basis, !basis.isEmpty {
             parts.append("Basis: \(basis).")
@@ -96,6 +113,14 @@ struct CostForecastDisk: Decodable, Equatable {
 
     private static func money(_ value: Double) -> String {
         String(format: "$%.2f", value)
+    }
+
+    private static func costLabel(_ value: Double, kind: String?) -> String {
+        let money = Self.money(value)
+        if kind == "api_rate_estimate" {
+            return "~\(money) API-rate"
+        }
+        return money
     }
 
     private static func modelLabel(_ model: String) -> String {

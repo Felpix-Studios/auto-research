@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from auto_research.costing import canonical_stage_for_cost
+from auto_research.usage_accounting import (
+    estimate_event_api_rate_cost,
+    rollup_billing_mode,
+    rollup_cost_kind,
+)
 
 CLAUDE_FINISH_EVENTS = {"claude_done", "claude_call_finished"}
 MID_CALL_EVENTS = {
@@ -114,12 +119,16 @@ def summarize_events(events_path: Path) -> dict[str, Any]:
             continue
         stage = canonical_stage_for_cost(str(ev.get("stage") or "unknown")) or "unknown"
         calls_by_stage[stage] += 1
-        costs_by_stage[stage] += float(ev.get("cost_usd") or 0.0)
+        costs_by_stage[stage] += estimate_event_api_rate_cost(ev)
         duration_by_stage[stage] += float(ev.get("duration_s") or 0.0)
         tokens_by_stage[stage]["tokens_in"] += int(ev.get("tokens_in") or 0)
         tokens_by_stage[stage]["tokens_out"] += int(ev.get("tokens_out") or 0)
         tokens_by_stage[stage]["cache_read_tokens"] += int(ev.get("cache_read_tokens") or 0)
         tokens_by_stage[stage]["cache_creation_tokens"] += int(ev.get("cache_creation_tokens") or 0)
+        tokens_by_stage[stage]["reasoning_output_tokens"] += int(
+            ev.get("reasoning_output_tokens") or 0
+        )
+        tokens_by_stage[stage]["web_search_requests"] += int(ev.get("web_search_requests") or 0)
         transient_class = ev.get("transient_class")
         if transient_class:
             transients_by_stage[f"{stage}:{transient_class}"] += 1
@@ -137,6 +146,8 @@ def summarize_events(events_path: Path) -> dict[str, Any]:
         "claude_calls": sum(calls_by_stage.values()),
         "claude_calls_by_stage": dict(sorted(calls_by_stage.items())),
         "cost_usd": round(sum(costs_by_stage.values()), 4),
+        "cost_kind": rollup_cost_kind(events),
+        "billing_mode": rollup_billing_mode(events),
         "cost_usd_by_stage": {k: round(v, 4) for k, v in sorted(costs_by_stage.items())},
         "duration_s_by_stage": {k: round(v, 2) for k, v in sorted(duration_by_stage.items())},
         "transients_by_stage": dict(sorted(transients_by_stage.items())),
@@ -239,6 +250,9 @@ def _forecast_snapshots(events_path: Path, events: list[dict[str, Any]]) -> list
                 {
                     "ts": payload.get("price_checked_at"),
                     "actual_cost_usd": payload.get("actual_cost_usd"),
+                    "cost_kind": payload.get("cost_kind"),
+                    "billing_mode": payload.get("billing_mode"),
+                    "api_rate_estimate_usd": payload.get("api_rate_estimate_usd"),
                     "projected_total_usd_mid": payload.get("projected_total_usd_mid"),
                     "projected_remaining_usd_mid": payload.get("projected_remaining_usd_mid"),
                     "source": "control/cost_forecast.json",
@@ -253,6 +267,9 @@ def _forecast_snapshots(events_path: Path, events: list[dict[str, Any]]) -> list
             {
                 "ts": ev.get("ts"),
                 "actual_cost_usd": ev.get("actual_cost_usd"),
+                "cost_kind": ev.get("cost_kind"),
+                "billing_mode": ev.get("billing_mode"),
+                "api_rate_estimate_usd": ev.get("api_rate_estimate_usd"),
                 "projected_total_usd_mid": ev.get("projected_total_usd_mid"),
                 "projected_remaining_usd_mid": ev.get("projected_remaining_usd_mid"),
             }

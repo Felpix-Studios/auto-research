@@ -63,6 +63,8 @@ def test_data_finder_prompt_contains_bounded_contract_and_retry_modes(tmp_path: 
     assert "Use at most 3 WebSearch calls and 2 WebFetch calls" in first
     assert "Critique at most 5 candidates" in first
     assert "Synthetic/generated data handling" in first
+    assert "identification-compatible" in first
+    assert "claim strength as exploratory/descriptive" in first
     assert "Budget guidance for data-finder" in first
     assert "Current IPUMS API collection map" in first
     assert "collection=cps" in first

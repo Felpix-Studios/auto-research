@@ -18,6 +18,12 @@ struct EngineEvent: Identifiable, Hashable {
     var costUSD: Double? { data["cost_usd"]?.asDouble ?? data["actual_cost_usd"]?.asDouble }
     var tokensIn: Int? { data["tokens_in"]?.asInt }
     var tokensOut: Int? { data["tokens_out"]?.asInt }
+    var reasoningOutputTokens: Int? { data["reasoning_output_tokens"]?.asInt }
+    var webSearchRequests: Int? { data["web_search_requests"]?.asInt }
+    var costKind: String? { data["cost_kind"]?.asString }
+    var billingMode: String? { data["billing_mode"]?.asString }
+    var apiRateEstimateUSD: Double? { data["api_rate_estimate_usd"]?.asDouble }
+    var providerReportedCostUSD: Double? { data["provider_reported_cost_usd"]?.asDouble }
     var durationSeconds: Double? { data["duration_s"]?.asDouble }
     var round: Int? { data["round"]?.asInt }
     var score: Int? { data["score"]?.asInt }
@@ -264,7 +270,7 @@ struct EngineEvent: Identifiable, Hashable {
             }
             return "Analysis execution completed (\(dur))"
         case "cost_forecast":
-            let actual = costUSD.map { String(format: "$%.2f", $0) } ?? "$0.00"
+            let actual = formatCostLabel(costUSD, kind: costKind)
             let total = projectedTotalUSDMid.map { String(format: "~$%.2f", $0) } ?? "?"
             let remaining = projectedRemainingUSDMid.map { String(format: "~$%.2f", $0) } ?? "?"
             return "cost forecast \(actual) / \(total) (\(remaining) remaining)"
@@ -319,8 +325,10 @@ struct EngineEvent: Identifiable, Hashable {
         let usage: String
         if failed, (costUSD ?? 0) <= 0 {
             usage = "usage unavailable"
+        } else if (costUSD ?? 0) <= 0, ((tokensIn ?? 0) > 0 || (tokensOut ?? 0) > 0) {
+            usage = "usage captured, cost unavailable"
         } else {
-            usage = costUSD.map { String(format: "$%.4f", $0) } ?? "usage unavailable"
+            usage = formatCostLabel(costUSD, kind: costKind, decimals: 4)
         }
         if let toolCalls = toolCallsCount, toolCalls > 0 {
             return "\(dur), \(usage), \(toolCalls) tools"
@@ -346,6 +354,15 @@ struct EngineEvent: Identifiable, Hashable {
             return "\(Int(seconds.rounded()) / 60)m"
         }
         return formatStageDuration(seconds)
+    }
+
+    private func formatCostLabel(_ value: Double?, kind: String?, decimals: Int = 2) -> String {
+        guard let value else { return "usage unavailable" }
+        let money = String(format: "$%.\(decimals)f", value)
+        if kind == "api_rate_estimate" {
+            return "~\(money) API-rate"
+        }
+        return money
     }
 
     static func decode(from line: String) -> EngineEvent? {

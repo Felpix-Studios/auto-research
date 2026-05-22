@@ -239,6 +239,12 @@ def test_unresolved_r_review_issues_proceed_with_caveats(
     assert result.analysis_rounds_run == 2
     assert len(result.r_review_report_paths) == 2
     assert (result.r_review_critical_count or 0) > 0
+    manifest = json.loads((ws / "quality_reports" / "sidecars" / "analysis_manifest.json").read_text())
+    assert manifest["status"] == "degraded"
+    assert manifest["artifacts"], "degraded real-data analysis should retain caveated artifacts"
+    assert manifest["payload"]["allows_draft"] is True
+    assert manifest["payload"]["draft_disposition"] == "degraded_empirical"
+    assert manifest["payload"]["tables"]
     events = _events(ws)
     assert any(e["type"] == "analysis_review_unresolved" for e in events)
 

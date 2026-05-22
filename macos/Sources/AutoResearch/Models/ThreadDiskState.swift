@@ -10,6 +10,10 @@ struct ThreadDiskState: Decodable, Equatable {
     let costUSD: Double?
     let tokensIn: Int?
     let tokensOut: Int?
+    let costKind: String?
+    let billingMode: String?
+    let apiRateEstimateUSD: Double?
+    let providerReportedCostUSD: Double?
     let qaRoundsRun: Int?
     let qualityGateScore: Int?
     let fatalFlawsCount: Int?
@@ -34,6 +38,10 @@ struct ThreadDiskState: Decodable, Equatable {
         case costUSD = "cost_usd"
         case tokensIn = "tokens_in"
         case tokensOut = "tokens_out"
+        case costKind = "cost_kind"
+        case billingMode = "billing_mode"
+        case apiRateEstimateUSD = "api_rate_estimate_usd"
+        case providerReportedCostUSD = "provider_reported_cost_usd"
         case qaRoundsRun = "qa_rounds_run"
         case qualityGateScore = "quality_gate_score"
         case fatalFlawsCount = "fatal_flaws_count"

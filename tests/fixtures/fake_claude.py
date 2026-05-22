@@ -394,6 +394,19 @@ def _synth_response(workspace: Path, prompt: str) -> str:
         )
         write_file(
             workspace,
+            "output/diagnostics/causal_credibility.json",
+            json.dumps(
+                {
+                    "claim_strength": "descriptive",
+                    "diagnostic_failures": [],
+                    "recommended_framing": "Descriptive fake analysis.",
+                    "needs_new_data": False,
+                    "needs_new_analysis": False,
+                }
+            ),
+        )
+        write_file(
+            workspace,
             f"output/analysis/model_{idx}.rds",
             "fakerds",
         )
@@ -409,7 +422,7 @@ def _synth_response(workspace: Path, prompt: str) -> str:
         idx = len(existing) + 1
         mode = os.environ.get("FAKE_CLAUDE_R_REVIEW", "clean")
         if mode == "critical" or (mode == "critical_once" and idx == 1):
-            body = "# R Review\n\n## Critical\n\n- Critical: fake issue.\n"
+            body = "# R Review\n\n## Critical\n\n- Critical: causal credibility fake issue with failed pretrend diagnostics.\n"
             critical = 1
         else:
             body = "# R Review\n\nNo severe issues.\n"
@@ -426,7 +439,18 @@ def _synth_response(workspace: Path, prompt: str) -> str:
                         "medium_count": 0,
                         "low_count": 0,
                         "requires_rerun": critical > 0,
-                        "issues": [],
+                        "issues": [
+                            {
+                                "severity": "Critical",
+                                "summary": "Causal credibility fake issue with failed pretrend diagnostics.",
+                                "category": "identification",
+                                "transient": False,
+                                "allows_draft": True,
+                                "requires_new_data": False,
+                                "requires_new_analysis": True,
+                                "recommended_disposition": "proceed_with_caveats",
+                            }
+                        ] if critical else [],
                         "reasoning": "Fake R review summary.",
                     }
                 ),

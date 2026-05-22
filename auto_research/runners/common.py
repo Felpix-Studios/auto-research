@@ -207,6 +207,12 @@ class TraceMixin:
             tokens_out=result.tokens_out,
             cache_read_tokens=result.cache_read_tokens,
             cache_creation_tokens=result.cache_creation_tokens,
+            reasoning_output_tokens=result.reasoning_output_tokens,
+            web_search_requests=result.web_search_requests,
+            cost_kind=result.cost_kind,
+            billing_mode=result.billing_mode,
+            api_rate_estimate_usd=result.api_rate_estimate_usd,
+            provider_reported_cost_usd=result.provider_reported_cost_usd,
             profile=profile.name,
             provider=self.provider,
             provider_label=self.provider_label,
@@ -214,6 +220,10 @@ class TraceMixin:
             reasoning_effort=profile.reasoning_effort,
             route_key=profile.route_key,
             model_usage=result.model_usage,
+            raw_model_usage=result.raw_model_usage,
+            price_source=result.price_source,
+            price_source_url=result.price_source_url,
+            price_checked_at=result.price_checked_at,
             structured_output_seen=result.structured_output is not None,
             timed_out=result.transient_class == "idle_timeout",
             transient_class=result.transient_class,
@@ -223,7 +233,7 @@ class TraceMixin:
             prompt_path=prompt_path,
             assistant_text_path=assistant_text_path,
             result_text_path=result_text_path,
-            tool_calls=result.model_usage.get("tool_calls", 0) if isinstance(result.model_usage, dict) else 0,
+            tool_calls=_result_tool_calls(result),
             text_events=1 if result.assistant_text else 0,
             subagents=0,
         )
@@ -290,7 +300,19 @@ def result_from_text(
     tokens_in: int = 0,
     tokens_out: int = 0,
     cost_usd: float = 0.0,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+    reasoning_output_tokens: int = 0,
+    web_search_requests: int = 0,
+    cost_kind: str = "unavailable",
+    billing_mode: str = "unknown",
+    api_rate_estimate_usd: float = 0.0,
+    provider_reported_cost_usd: float | None = None,
     model_usage: dict[str, Any] | None = None,
+    raw_model_usage: dict[str, Any] | None = None,
+    price_source: str = "",
+    price_source_url: str = "",
+    price_checked_at: str = "",
     trace_path: str | None = None,
     structured_output: dict[str, Any] | None = None,
     all_events: list[dict] | None = None,
@@ -302,12 +324,24 @@ def result_from_text(
         cost_usd=cost_usd,
         tokens_in=tokens_in,
         tokens_out=tokens_out,
+        cache_read_tokens=cache_read_tokens,
+        cache_creation_tokens=cache_creation_tokens,
+        reasoning_output_tokens=reasoning_output_tokens,
+        web_search_requests=web_search_requests,
+        cost_kind=cost_kind,
+        billing_mode=billing_mode,
+        api_rate_estimate_usd=api_rate_estimate_usd,
+        provider_reported_cost_usd=provider_reported_cost_usd,
         duration_s=duration_s,
         final_text=text,
         assistant_text=text,
         result_text=text,
         structured_output=structured_output,
         model_usage=model_usage or {},
+        raw_model_usage=raw_model_usage or {},
+        price_source=price_source,
+        price_source_url=price_source_url,
+        price_checked_at=price_checked_at,
         profile=profile.name,
         is_error=exit_code != 0,
         errors=[stderr] if stderr and exit_code != 0 else [],
@@ -322,6 +356,20 @@ def result_from_text(
         reasoning_effort=profile.reasoning_effort,
         route_key=profile.route_key,
     )
+
+
+def _result_tool_calls(result: RunnerResult) -> int:
+    if isinstance(result.raw_model_usage, dict):
+        try:
+            return int(result.raw_model_usage.get("tool_calls", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+    if isinstance(result.model_usage, dict):
+        try:
+            return int(result.model_usage.get("tool_calls", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 0
 
 
 def _analysis_root_workspace(workspace: Path) -> Path | None:

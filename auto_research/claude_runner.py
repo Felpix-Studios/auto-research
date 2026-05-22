@@ -45,6 +45,14 @@ from auto_research.stage_policy import (
     DEFAULT_CLAUDE_WALL_TIMEOUT_S,
     STRUCTURED_CLAUDE_WALL_TIMEOUT_S,
 )
+from auto_research.usage_accounting import (
+    PRICE_CHECKED_AT,
+    PRICE_SOURCE,
+    PRICE_SOURCE_URL,
+    BillingMode,
+    CostKind,
+    account_model_usage_map,
+)
 
 if TYPE_CHECKING:
     from auto_research.events import EventEmitter
@@ -58,6 +66,16 @@ class ClaudeResult:
     tokens_out: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
+    reasoning_output_tokens: int = 0
+    web_search_requests: int = 0
+    cost_kind: str = "unavailable"
+    billing_mode: str = "unknown"
+    api_rate_estimate_usd: float = 0.0
+    provider_reported_cost_usd: float | None = None
+    raw_model_usage: dict[str, Any] = field(default_factory=dict)
+    price_source: str = ""
+    price_source_url: str = ""
+    price_checked_at: str = ""
     duration_s: float = 0.0
     final_text: str = ""
     assistant_text: str = ""
@@ -631,11 +649,13 @@ class ClaudeRunner:
                 pass
 
         all_events: list[dict] = []
-        cost_usd = 0.0
+        provider_reported_cost_usd: float | None = None
         tokens_in = 0
         tokens_out = 0
         cache_read_tokens = 0
         cache_creation_tokens = 0
+        reasoning_output_tokens = 0
+        web_search_requests = 0
         assistant_chunks: list[str] = []
         result_text = ""
         structured_output: dict[str, Any] | None = None
@@ -715,11 +735,13 @@ class ClaudeRunner:
             write_live_activity(force=True)
 
         def handle_event(ev: dict[str, Any]) -> None:
-            nonlocal cost_usd
+            nonlocal provider_reported_cost_usd
             nonlocal tokens_in
             nonlocal tokens_out
             nonlocal cache_read_tokens
             nonlocal cache_creation_tokens
+            nonlocal reasoning_output_tokens
+            nonlocal web_search_requests
             nonlocal result_text
             nonlocal structured_output
             nonlocal model_usage
@@ -732,7 +754,7 @@ class ClaudeRunner:
 
             ev_type = ev.get("type")
             if ev_type == "result":
-                cost_usd = float(ev.get("total_cost_usd", 0.0) or 0.0)
+                provider_reported_cost_usd = float(ev.get("total_cost_usd", 0.0) or 0.0)
                 is_error = bool(ev.get("is_error", False))
                 errors = [str(e) for e in (ev.get("errors") or [])]
                 model_usage = ev.get("modelUsage", {}) or {}
@@ -747,12 +769,23 @@ class ClaudeRunner:
                         int(v.get("cacheCreationInputTokens", 0) or 0)
                         for v in model_usage.values()
                     )
+                    reasoning_output_tokens = sum(
+                        int(v.get("reasoningOutputTokens", 0) or 0)
+                        for v in model_usage.values()
+                    )
+                    web_search_requests = sum(
+                        int(v.get("webSearchRequests", 0) or 0)
+                        for v in model_usage.values()
+                    )
                 else:
                     usage = ev.get("usage", {}) or {}
                     tokens_in = int(usage.get("input_tokens", 0) or 0)
                     tokens_out = int(usage.get("output_tokens", 0) or 0)
                     cache_read_tokens = int(usage.get("cache_read_input_tokens", 0) or 0)
                     cache_creation_tokens = int(usage.get("cache_creation_input_tokens", 0) or 0)
+                    reasoning_output_tokens = int(usage.get("reasoning_output_tokens", 0) or 0)
+                    server_tool_use = usage.get("server_tool_use", {}) or {}
+                    web_search_requests = int(server_tool_use.get("web_search_requests", 0) or 0)
                 if isinstance(ev.get("structured_output"), dict):
                     structured_output = ev["structured_output"]
                 final = ev.get("result")
@@ -990,20 +1023,47 @@ class ClaudeRunner:
             if timeout_kind is not None and "last_activity_at" in locals()
             else None
         )
+        accounting = account_model_usage_map(
+            provider=self.provider,
+            fallback_model=route.model,
+            raw_model_usage=model_usage,
+            fallback_usage={
+                "input_tokens": tokens_in,
+                "output_tokens": tokens_out,
+                "cache_read_input_tokens": cache_read_tokens,
+                "cache_creation_input_tokens": cache_creation_tokens,
+                "reasoning_output_tokens": reasoning_output_tokens,
+                "web_search_requests": web_search_requests,
+            },
+            cost_kind=CostKind.API_RATE_ESTIMATE.value,
+            billing_mode=BillingMode.SUBSCRIPTION.value,
+            source="claude_code_cli.stream-json.result",
+            provider_reported_cost_usd=provider_reported_cost_usd,
+        )
 
         result = ClaudeResult(
             exit_code=exit_code,
-            cost_usd=cost_usd,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            cache_read_tokens=cache_read_tokens,
-            cache_creation_tokens=cache_creation_tokens,
+            cost_usd=accounting.cost_usd,
+            tokens_in=accounting.tokens_in,
+            tokens_out=accounting.tokens_out,
+            cache_read_tokens=accounting.cache_read_tokens,
+            cache_creation_tokens=accounting.cache_creation_tokens,
+            reasoning_output_tokens=accounting.reasoning_output_tokens,
+            web_search_requests=accounting.web_search_requests,
+            cost_kind=accounting.cost_kind,
+            billing_mode=accounting.billing_mode,
+            api_rate_estimate_usd=accounting.api_rate_estimate_usd,
+            provider_reported_cost_usd=accounting.provider_reported_cost_usd,
             duration_s=duration,
             final_text=final_text,
             assistant_text=assistant_text,
             result_text=result_text.strip(),
             structured_output=structured_output,
-            model_usage=model_usage,
+            model_usage=accounting.model_usage,
+            raw_model_usage=accounting.raw_model_usage,
+            price_source=PRICE_SOURCE,
+            price_source_url=PRICE_SOURCE_URL,
+            price_checked_at=PRICE_CHECKED_AT,
             claude_version=claude_version,
             profile=active_profile.name,
             is_error=is_error,
@@ -1034,6 +1094,12 @@ class ClaudeRunner:
                 tokens_out=result.tokens_out,
                 cache_read_tokens=result.cache_read_tokens,
                 cache_creation_tokens=result.cache_creation_tokens,
+                reasoning_output_tokens=result.reasoning_output_tokens,
+                web_search_requests=result.web_search_requests,
+                cost_kind=result.cost_kind,
+                billing_mode=result.billing_mode,
+                api_rate_estimate_usd=result.api_rate_estimate_usd,
+                provider_reported_cost_usd=result.provider_reported_cost_usd,
                 profile=result.profile,
                 provider=result.provider,
                 provider_label=result.provider_label,
@@ -1042,6 +1108,10 @@ class ClaudeRunner:
                 route_key=route.route_key,
                 claude_version=result.claude_version,
                 model_usage=result.model_usage,
+                raw_model_usage=result.raw_model_usage,
+                price_source=result.price_source,
+                price_source_url=result.price_source_url,
+                price_checked_at=result.price_checked_at,
                 structured_output_seen=result.structured_output is not None,
                 timed_out=timed_out or idle_timed_out,
                 timeout_kind=timeout_kind,

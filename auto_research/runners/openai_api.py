@@ -11,6 +11,7 @@ from typing import Any
 from auto_research.runners.api_base import DirectAPIRunner
 from auto_research.runners.base import ProviderMode, RunnerProfile, RunnerResult
 from auto_research.runners.common import result_from_text
+from auto_research.usage_accounting import BillingMode, CostKind, account_usage
 
 
 class OpenAIAPIRunner(DirectAPIRunner):
@@ -56,7 +57,7 @@ class OpenAIAPIRunner(DirectAPIRunner):
         previous_response_id: str | None = None
         text_parts: list[str] = []
         events: list[dict[str, Any]] = []
-        input_tokens = output_tokens = cached_tokens = tool_calls = 0
+        input_tokens = output_tokens = cached_tokens = reasoning_tokens = tool_calls = 0
         t0 = time.time()
         for _turn in range(20):
             kwargs: dict[str, Any] = {
@@ -79,6 +80,8 @@ class OpenAIAPIRunner(DirectAPIRunner):
                 output_tokens += int(_get(usage, "output_tokens") or 0)
                 details = _get(usage, "input_tokens_details") or {}
                 cached_tokens += int(_get(details, "cached_tokens") or 0)
+                output_details = _get(usage, "output_tokens_details") or {}
+                reasoning_tokens += int(_get(output_details, "reasoning_tokens") or 0)
             output_text = str(_get(response, "output_text") or "")
             if output_text:
                 text_parts.append(output_text)
@@ -105,19 +108,45 @@ class OpenAIAPIRunner(DirectAPIRunner):
                 )
             input_items = output_items
         final_text = "\n".join(part for part in text_parts if part).strip()
+        accounting = account_usage(
+            provider=self.provider,
+            model=profile.model or self.default_model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cached_tokens,
+            reasoning_output_tokens=reasoning_tokens,
+            cost_kind=CostKind.CALCULATED_API.value,
+            billing_mode=BillingMode.API_KEY.value,
+            source="openai_api.responses.usage",
+            raw_usage={
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cached_tokens": cached_tokens,
+                "reasoning_output_tokens": reasoning_tokens,
+                "tool_calls": tool_calls,
+            },
+        )
         return result_from_text(
             provider=self.provider,
             text=final_text,
             profile=profile,
             duration_s=time.time() - t0,
-            tokens_in=input_tokens,
-            tokens_out=output_tokens,
-            model_usage={
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cached_tokens": cached_tokens,
-                "tool_calls": tool_calls,
-            },
+            cost_usd=accounting.cost_usd,
+            tokens_in=accounting.tokens_in,
+            tokens_out=accounting.tokens_out,
+            cache_read_tokens=accounting.cache_read_tokens,
+            cache_creation_tokens=accounting.cache_creation_tokens,
+            reasoning_output_tokens=accounting.reasoning_output_tokens,
+            web_search_requests=accounting.web_search_requests,
+            cost_kind=accounting.cost_kind,
+            billing_mode=accounting.billing_mode,
+            api_rate_estimate_usd=accounting.api_rate_estimate_usd,
+            provider_reported_cost_usd=accounting.provider_reported_cost_usd,
+            model_usage=accounting.model_usage,
+            raw_model_usage=accounting.raw_model_usage,
+            price_source=accounting.price_source,
+            price_source_url=accounting.price_source_url,
+            price_checked_at=accounting.price_checked_at,
             all_events=events,
             trace_path=trace_path,
         )

@@ -37,7 +37,7 @@ _POLICIES: dict[str, StagePolicy] = {
     "analysis_loop": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=ANALYSIS_IDLE_TIMEOUT_S),
     "analysis_backtrack": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=ANALYSIS_IDLE_TIMEOUT_S, max_retries=1),
     "draft": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S),
-    "review_r": StagePolicy(timeout_s=STRUCTURED_CLAUDE_WALL_TIMEOUT_S * 2, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, output=OutputBudget(max_words=1500, max_findings=20)),
+    "review_r": StagePolicy(timeout_s=STRUCTURED_CLAUDE_WALL_TIMEOUT_S * 2, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, output=OutputBudget(max_words=2500, max_findings=30)),
     "quality_gate": StagePolicy(timeout_s=STRUCTURED_CLAUDE_WALL_TIMEOUT_S * 2, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, output=OutputBudget(max_words=1200)),
     "review_paper": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, output=OutputBudget(max_words=5000, max_findings=20)),
     "revise_paper": StagePolicy(timeout_s=DEFAULT_CLAUDE_WALL_TIMEOUT_S, idle_timeout_s=CLAUDE_IDLE_TIMEOUT_S, output=OutputBudget(max_words=1000)),

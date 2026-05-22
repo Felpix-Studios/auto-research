@@ -288,8 +288,43 @@ def test_backtrack_budget_exhausted_still_writes_deferred_artifact(
     assert artifact.exists()
     text = artifact.read_text()
     assert "Allowed backtracks for this budget: 1." in text
-    assert "Reviewer still wants more data." in text
-    assert (ws / "quality_reports" / "sidecars" / "backtrack_outcome_round_2.json").exists()
+
+
+def test_empirical_backtrack_retry_limit_continues_with_caveats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ws = tmp_path / "ws"
+    state = _state(ws)
+    state.real_data_verified = False
+
+    monkeypatch.setenv("AUTO_RESEARCH_DATA_RETRY_MAX_LOOPS", "1")
+    monkeypatch.setattr(qa_loop.data_acquirer, "run", lambda state, *args, **kwargs: state)
+    monkeypatch.setattr(qa_loop.data_resolver, "run", lambda state, *args, **kwargs: state)
+    monkeypatch.setattr(qa_loop.analysis, "run", lambda state, *args, **kwargs: state)
+
+    out = qa_loop._empirical_backtrack_until_clean(
+        state,
+        runner=object(),
+        budget=get_budget("fast-and-dirty"),
+        emit=_emitter(ws),
+        workspace=ws,
+        review_text="Needs new data.",
+        requires_new_data=True,
+        requires_new_analysis=True,
+        round_idx=1,
+    )
+
+    assert out is state
+    manifest = json.loads((ws / "quality_reports" / "sidecars" / "analysis_manifest.json").read_text())
+    assert manifest["payload"]["draft_disposition"] == "proposal_only"
+    assert manifest["payload"]["failure_class"] == "qa_backtrack_retry_limit"
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    assert any(
+        e["type"] == "stage_degraded"
+        and e.get("degradation_reason") == "empirical_backtrack_retry_limit_continuing_with_caveats"
+        for e in events
+    )
+    assert (ws / "quality_reports" / "sidecars" / "backtrack_outcome_round_1.json").exists()
 
 
 def test_caveats_include_backtrack_failure_artifact(tmp_path: Path):

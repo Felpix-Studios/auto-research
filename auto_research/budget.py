@@ -41,7 +41,9 @@ class BudgetConfig:
 
 SONNET_46 = "claude-sonnet-4-6"
 OPUS_47 = "claude-opus-4-7"
-COMMON_ANALYSIS_REPAIR_ATTEMPTS = 1
+LOW_ANALYSIS_REPAIR_ATTEMPTS = 1
+MEDIUM_ANALYSIS_REPAIR_ATTEMPTS = 2
+HIGH_ANALYSIS_REPAIR_ATTEMPTS = 3
 COMMON_DATA_BACKTRACKS = 1
 COMMON_DATA_SEARCH_REDOS = 1
 QA_SCORE_THRESHOLD_DEFAULT = 90
@@ -67,7 +69,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         ),
         qa_max_attempts=3,
         qa_score_threshold=QA_SCORE_THRESHOLD_DEFAULT,
-        analysis_rounds=COMMON_ANALYSIS_REPAIR_ATTEMPTS,
+        analysis_rounds=LOW_ANALYSIS_REPAIR_ATTEMPTS,
         data_backtracks=COMMON_DATA_BACKTRACKS,
         data_search_redos=COMMON_DATA_SEARCH_REDOS,
         ingest_model=SONNET_46,
@@ -98,7 +100,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         ),
         qa_max_attempts=5,
         qa_score_threshold=QA_SCORE_THRESHOLD_DEFAULT,
-        analysis_rounds=COMMON_ANALYSIS_REPAIR_ATTEMPTS,
+        analysis_rounds=MEDIUM_ANALYSIS_REPAIR_ATTEMPTS,
         data_backtracks=COMMON_DATA_BACKTRACKS,
         data_search_redos=COMMON_DATA_SEARCH_REDOS,
         ingest_model=SONNET_46,
@@ -108,7 +110,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         analysis_model=OPUS_47,
         writing_model=OPUS_47,
         rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
-        description="Medium - 4 lit-review librarian agents, up to 5 review-revise attempts, deeper reasoning for data analysis and drafting; standard profile elsewhere.",
+        description="Medium - 4 lit-review librarian agents, up to 5 review-revise attempts, up to 2 analysis repairs, deeper reasoning for data analysis and drafting; standard profile elsewhere.",
     ),
     "tenure-track-professor": BudgetConfig(
         key="tenure-track-professor",
@@ -129,7 +131,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         ),
         qa_max_attempts=8,
         qa_score_threshold=QA_SCORE_THRESHOLD_DEFAULT,
-        analysis_rounds=COMMON_ANALYSIS_REPAIR_ATTEMPTS,
+        analysis_rounds=HIGH_ANALYSIS_REPAIR_ATTEMPTS,
         data_backtracks=COMMON_DATA_BACKTRACKS,
         data_search_redos=COMMON_DATA_SEARCH_REDOS,
         ingest_model=OPUS_47,
@@ -139,7 +141,7 @@ BUDGETS: dict[str, BudgetConfig] = {
         analysis_model=OPUS_47,
         writing_model=OPUS_47,
         rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
-        description="High - 5 lit-review librarian agents, up to 8 review-revise attempts, deeper reasoning profile for all workflow calls.",
+        description="High - 5 lit-review librarian agents, up to 8 review-revise attempts, up to 3 analysis repairs, deeper reasoning profile for all workflow calls.",
     ),
 }
 

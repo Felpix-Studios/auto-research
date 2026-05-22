@@ -35,6 +35,12 @@ Include:
 - access path with URL or local path,
 - and an R ingest recipe.
 Only recommend an empirical path if the data are public and automatable in this workspace.
+The selected data must be identification-compatible with the proposed claim.
+Explicitly check whether coverage, pre/post periods, treatment timing variation,
+comparison groups, outcome measurement, controls, and placebo/diagnostic variables
+are sufficient for the proposed empirical strategy. If they are not sufficient for
+a causal claim but can support descriptive or exploratory analysis, say so in
+`analysis_goal` and `reasoning` instead of overselling the design.
 Save the report to `quality_reports/data_exploration_<sanitized_topic>.md`.
 Also write the data-selection decision to `quality_reports/data_selection_<sanitized_topic>.json`
 with keys matching the structured data-selection schema.
@@ -76,6 +82,7 @@ Fast triage before Explorer fanout:
 
 Search bounds:
 - Search only categories that match the spec's unit, geography, time period, variables, and empirical strategy.
+- Do not choose a source just because it is easy to fetch; it must support the intended diagnostic checks or the claim must be demoted.
 - Do not search every canonical category by default.
 - Skip CPS/ACS/NHIS/admin/panel/international/satellite/proprietary/RCT sources unless the spec makes that category plausible.
 - Assess at most 5 candidate datasets in detail.
@@ -108,6 +115,7 @@ Credentialed/fallback provider handling:
 {ipums_provider_guidance}
 - If the primary source is BLS OEWS or another government table/download, set source_kind when known (for example bls_oews or bls_timeseries) and include fallback_candidates when there is a credible alternative.
 - Do not recommend synthetic, simulated, placeholder, fabricated, mocked, or generated empirical data as a fallback. If only such data are possible, mark automatable=false.
+- For causal designs, prefer sources with enough pre-period observations, credible comparison groups, and variables needed for placebo, balance, or robustness diagnostics. If those diagnostics are structurally impossible, mark the recommended claim strength as exploratory/descriptive in `reasoning`.
 
 Backtrack mode:
 If reviewer/backtrack context is present, do not restart general discovery. Reassess only the existing selected source and the specific reviewer concern; search at most 2 targeted alternatives.""".replace(

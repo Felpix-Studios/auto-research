@@ -16,6 +16,8 @@ final class ResearchThread: ObservableObject, Identifiable {
     @Published var currentStage: String? = nil
     @Published var events: [EngineEvent] = []
     @Published var costUSD: Double = 0.0
+    @Published var costKind: String = "unavailable"
+    @Published var billingMode: String = "unknown"
     @Published var tokensIn: Int = 0
     @Published var tokensOut: Int = 0
     @Published var manuscriptPath: String? = nil
@@ -108,6 +110,8 @@ final class ResearchThread: ObservableObject, Identifiable {
         let fallbackStage = runtime?.isLive() == true ? runtime?.activeStage : nil
         assignIfChanged(\.currentStage, effective == .interrupted ? nil : (diskState.currentStage ?? fallbackStage))
         assignIfChanged(\.costUSD, diskState.costUSD ?? 0.0)
+        assignIfChanged(\.costKind, diskState.costKind ?? "unavailable")
+        assignIfChanged(\.billingMode, diskState.billingMode ?? "unknown")
         assignIfChanged(\.tokensIn, diskState.tokensIn ?? 0)
         assignIfChanged(\.tokensOut, diskState.tokensOut ?? 0)
         assignIfChanged(\.manuscriptPath, diskState.manuscriptPath)
@@ -450,6 +454,8 @@ final class ResearchThread: ObservableObject, Identifiable {
             }
         case "claude_done", "claude_call_finished":
             if let c = event.costUSD { costUSD += c }
+            if let kind = event.costKind { costKind = kind }
+            if let mode = event.billingMode { billingMode = mode }
             if let i = event.tokensIn { tokensIn += i }
             if let o = event.tokensOut { tokensOut += o }
         case "cost_forecast":

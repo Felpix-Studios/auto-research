@@ -28,14 +28,25 @@ def build_context(workspace: Path, target_stage: str, *, markdown_excerpt_chars:
             continue
         data = sidecar.to_dict()
         if sidecar_type == "analysis_manifest" and data.get("status") != "ok":
-            data["artifacts"] = []
             payload = data.get("payload")
+            allows_draft = False
             if isinstance(payload, dict):
-                for key in ("scripts", "run_script", "tables", "figures", "diagnostics", "model_files"):
-                    if key == "run_script":
-                        payload[key] = None
-                    else:
-                        payload[key] = []
+                disposition = str(payload.get("draft_disposition") or "")
+                allows_draft = bool(payload.get("allows_draft")) or disposition in {
+                    "degraded_empirical",
+                    "proposal_only",
+                    "theoretical",
+                }
+            if allows_draft:
+                data.setdefault("caveats", [])
+            else:
+                data["artifacts"] = []
+                if isinstance(payload, dict):
+                    for key in ("scripts", "run_script", "tables", "figures", "diagnostics", "model_files"):
+                        if key == "run_script":
+                            payload[key] = None
+                        else:
+                            payload[key] = []
         data["artifacts"] = [
             item
             for item in data.get("artifacts", [])

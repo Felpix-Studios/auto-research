@@ -10,6 +10,7 @@ from typing import Any
 from auto_research.runners.api_base import DirectAPIRunner
 from auto_research.runners.base import ProviderMode, RunnerProfile, RunnerResult
 from auto_research.runners.common import result_from_text
+from auto_research.usage_accounting import BillingMode, CostKind, account_usage
 
 
 class AnthropicAPIRunner(DirectAPIRunner):
@@ -49,7 +50,7 @@ class AnthropicAPIRunner(DirectAPIRunner):
         tool_defs = [_anthropic_tool_schema(defn) for defn in tools.definitions]
         text_parts: list[str] = []
         events: list[dict[str, Any]] = []
-        input_tokens = output_tokens = tool_calls = 0
+        input_tokens = output_tokens = cache_read_tokens = cache_creation_tokens = web_search_requests = tool_calls = 0
         t0 = time.time()
         for _turn in range(20):
             response = client.messages.create(
@@ -64,6 +65,10 @@ class AnthropicAPIRunner(DirectAPIRunner):
             if usage is not None:
                 input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
                 output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
+                cache_read_tokens += int(getattr(usage, "cache_read_input_tokens", 0) or 0)
+                cache_creation_tokens += int(getattr(usage, "cache_creation_input_tokens", 0) or 0)
+                server_tool_use = getattr(usage, "server_tool_use", None) or {}
+                web_search_requests += int(_get(server_tool_use, "web_search_requests") or 0)
             content = list(getattr(response, "content", []) or [])
             messages.append({"role": "assistant", "content": [_block_to_param(block) for block in content]})
             tool_results: list[dict[str, Any]] = []
@@ -92,14 +97,47 @@ class AnthropicAPIRunner(DirectAPIRunner):
                 break
             messages.append({"role": "user", "content": tool_results})
         final_text = "\n".join(part for part in text_parts if part).strip()
+        accounting = account_usage(
+            provider=self.provider,
+            model=profile.model or self.default_model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            web_search_requests=web_search_requests,
+            cost_kind=CostKind.CALCULATED_API.value,
+            billing_mode=BillingMode.API_KEY.value,
+            source="anthropic_api.messages.usage",
+            raw_usage={
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_input_tokens": cache_read_tokens,
+                "cache_creation_input_tokens": cache_creation_tokens,
+                "web_search_requests": web_search_requests,
+                "tool_calls": tool_calls,
+            },
+        )
         return result_from_text(
             provider=self.provider,
             text=final_text,
             profile=profile,
             duration_s=time.time() - t0,
-            tokens_in=input_tokens,
-            tokens_out=output_tokens,
-            model_usage={"input_tokens": input_tokens, "output_tokens": output_tokens, "tool_calls": tool_calls},
+            cost_usd=accounting.cost_usd,
+            tokens_in=accounting.tokens_in,
+            tokens_out=accounting.tokens_out,
+            cache_read_tokens=accounting.cache_read_tokens,
+            cache_creation_tokens=accounting.cache_creation_tokens,
+            reasoning_output_tokens=accounting.reasoning_output_tokens,
+            web_search_requests=accounting.web_search_requests,
+            cost_kind=accounting.cost_kind,
+            billing_mode=accounting.billing_mode,
+            api_rate_estimate_usd=accounting.api_rate_estimate_usd,
+            provider_reported_cost_usd=accounting.provider_reported_cost_usd,
+            model_usage=accounting.model_usage,
+            raw_model_usage=accounting.raw_model_usage,
+            price_source=accounting.price_source,
+            price_source_url=accounting.price_source_url,
+            price_checked_at=accounting.price_checked_at,
             all_events=events,
             trace_path=trace_path,
         )

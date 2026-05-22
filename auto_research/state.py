@@ -48,6 +48,12 @@ class RunState:
     tokens_out: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
+    reasoning_output_tokens: int = 0
+    web_search_requests: int = 0
+    cost_kind: str = "unavailable"
+    billing_mode: str = "unknown"
+    api_rate_estimate_usd: float = 0.0
+    provider_reported_cost_usd: float = 0.0
     qa_rounds_run: int = 0
     quality_gate_score: int | None = None
     fatal_flaws_count: int | None = None

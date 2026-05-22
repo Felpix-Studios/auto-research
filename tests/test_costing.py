@@ -58,7 +58,7 @@ def test_pricing_lookup_supports_aliases_and_unknown_model():
 
     assert sonnet == pytest.approx(18.0)
     assert opus_alias == pytest.approx(30.0)
-    assert unknown == pytest.approx(sonnet)
+    assert unknown == pytest.approx(0.0)
 
 
 def test_pricing_catalog_supports_v2_override_and_staleness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -103,6 +103,25 @@ def test_usage_cost_includes_tokens_cache_and_web_search():
     )
 
     assert cost == pytest.approx(1_000_000 * 3 / 1_000_000 + 2_000_000 * 15 / 1_000_000 + 0.03 + 0.375 + 0.03)
+
+
+def test_openai_usage_cost_uses_current_api_rates_and_long_context():
+    short = calculate_usage_cost(
+        CODEX_54,
+        input_tokens=100_000,
+        output_tokens=10_000,
+        cache_read_tokens=20_000,
+        web_search_requests=2,
+    )
+    long = calculate_usage_cost(
+        CODEX_54,
+        input_tokens=300_000,
+        output_tokens=10_000,
+        cache_read_tokens=20_000,
+    )
+
+    assert short == pytest.approx(80_000 * 2.5 / 1_000_000 + 20_000 * 0.25 / 1_000_000 + 10_000 * 15 / 1_000_000 + 0.02)
+    assert long == pytest.approx(280_000 * 5.0 / 1_000_000 + 20_000 * 0.50 / 1_000_000 + 10_000 * 22.5 / 1_000_000)
 
 
 def test_canonical_stage_rollup_names():
@@ -226,6 +245,42 @@ def test_codex_forecast_uses_route_models_and_nonzero_rates(tmp_path: Path):
     assert stages["analysis_loop"].model == CODEX_54
     assert stages["analysis_loop"].projected_remaining_usd_mid > 0
     assert forecast.projected_total_usd_mid > 0
+
+
+def test_forecast_calculates_actual_from_codex_usage_event(tmp_path: Path):
+    events = tmp_path / "events.jsonl"
+    _write_event(
+        events,
+        {
+            "type": "claude_call_finished",
+            "stage": "analysis_backtrack_r1",
+            "provider": "codex_cli",
+            "model": CODEX_54,
+            "cost_usd": 0.0,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "model_usage": {
+                "input_tokens": 300_000,
+                "cached_input_tokens": 100_000,
+                "output_tokens": 10_000,
+                "reasoning_output_tokens": 4_000,
+            },
+            "run_id": "run-1",
+        },
+    )
+    state = RunState(
+        workspace_path=str(tmp_path),
+        budget_mode="fast-and-dirty",
+        provider_mode="codex_cli",
+        run_id="run-1",
+        research_track="empirical",
+    )
+
+    forecast = build_forecast(tmp_path, state, get_budget("fast-and-dirty"))
+
+    assert forecast.actual_cost_usd > 0
+    assert forecast.cost_kind == "api_rate_estimate"
+    assert forecast.api_rate_estimate_usd == pytest.approx(forecast.actual_cost_usd)
 
 
 def test_active_call_estimate_is_separate_from_actual(tmp_path: Path):

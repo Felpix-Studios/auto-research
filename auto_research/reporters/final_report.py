@@ -8,7 +8,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from auto_research.sidecars import ArtifactRef, SidecarEnvelope
+from auto_research.sidecars import ArtifactRef, SidecarEnvelope, load_sidecar
+from auto_research.usage_accounting import (
+    calculate_api_rate_cost,
+    canonical_model_usage_from_event,
+    estimate_event_api_rate_cost,
+    rollup_cost_kind,
+)
 from auto_research.validators import write_validated_sidecar
 
 if TYPE_CHECKING:
@@ -69,6 +75,8 @@ def _aggregate_by_stage(events: list[dict]) -> dict[str, dict]:
             "tokens_out": 0,
             "cache_read_tokens": 0,
             "cache_creation_tokens": 0,
+            "reasoning_output_tokens": 0,
+            "web_search_requests": 0,
             "claude_calls": 0,
             "prompt_chars": 0,
             "retry_events": 0,
@@ -87,11 +95,13 @@ def _aggregate_by_stage(events: list[dict]) -> dict[str, dict]:
             continue
         # claude_done is the legacy event name; claude_call_finished is the compact event.
         if ev.get("type") in {"claude_done", "claude_call_finished"}:
-            agg[stage]["cost_usd"] += float(ev.get("cost_usd", 0.0) or 0.0)
+            agg[stage]["cost_usd"] += estimate_event_api_rate_cost(ev)
             agg[stage]["tokens_in"] += int(ev.get("tokens_in", 0) or 0)
             agg[stage]["tokens_out"] += int(ev.get("tokens_out", 0) or 0)
             agg[stage]["cache_read_tokens"] += int(ev.get("cache_read_tokens", 0) or 0)
             agg[stage]["cache_creation_tokens"] += int(ev.get("cache_creation_tokens", 0) or 0)
+            agg[stage]["reasoning_output_tokens"] += int(ev.get("reasoning_output_tokens", 0) or 0)
+            agg[stage]["web_search_requests"] += int(ev.get("web_search_requests", 0) or 0)
             agg[stage]["claude_calls"] += 1
         if ev.get("type") == "claude_call_started":
             agg[stage]["prompt_chars"] += int(ev.get("prompt_chars", 0) or 0)
@@ -124,26 +134,41 @@ def _aggregate_model_usage(events: list[dict]) -> dict[str, dict]:
             "output_tokens": 0,
             "cache_read_tokens": 0,
             "cache_creation_tokens": 0,
+            "reasoning_output_tokens": 0,
             "web_search_requests": 0,
+            "cost_kind": "",
         }
     )
     for ev in events:
         if ev.get("type") not in {"claude_done", "claude_call_finished"}:
             continue
-        model_usage = ev.get("model_usage") or {}
-        if not isinstance(model_usage, dict):
-            continue
+        model_usage = canonical_model_usage_from_event(ev)
         for model, values in model_usage.items():
-            if not isinstance(values, dict):
-                continue
-            agg[model]["cost_usd"] += float(values.get("costUSD", 0.0) or 0.0)
+            value_cost = float(values.get("costUSD", 0.0) or 0.0)
+            if value_cost <= 0:
+                value_cost = float(
+                    calculate_api_rate_cost(
+                        ev.get("provider"),
+                        model,
+                        input_tokens=int(values.get("inputTokens", 0) or 0),
+                        output_tokens=int(values.get("outputTokens", 0) or 0),
+                        cache_read_tokens=int(values.get("cacheReadInputTokens", 0) or 0),
+                        cache_creation_tokens=int(values.get("cacheCreationInputTokens", 0) or 0),
+                        web_search_requests=int(values.get("webSearchRequests", 0) or 0),
+                    )
+                    or 0.0
+                )
+            agg[model]["cost_usd"] += value_cost
             agg[model]["input_tokens"] += int(values.get("inputTokens", 0) or 0)
             agg[model]["output_tokens"] += int(values.get("outputTokens", 0) or 0)
             agg[model]["cache_read_tokens"] += int(values.get("cacheReadInputTokens", 0) or 0)
             agg[model]["cache_creation_tokens"] += int(
                 values.get("cacheCreationInputTokens", 0) or 0
             )
+            agg[model]["reasoning_output_tokens"] += int(values.get("reasoningOutputTokens", 0) or 0)
             agg[model]["web_search_requests"] += int(values.get("webSearchRequests", 0) or 0)
+            if values.get("costKind"):
+                agg[model]["cost_kind"] = str(values.get("costKind"))
     return agg
 
 
@@ -161,8 +186,11 @@ def _write_run_report(
     total_tokens_out = sum(s["tokens_out"] for s in by_stage.values())
     total_cache_read = sum(s["cache_read_tokens"] for s in by_stage.values())
     total_cache_creation = sum(s["cache_creation_tokens"] for s in by_stage.values())
+    total_reasoning = sum(s["reasoning_output_tokens"] for s in by_stage.values())
+    total_web_searches = sum(s["web_search_requests"] for s in by_stage.values())
     total_duration = sum(s["duration_s"] for s in by_stage.values())
     by_model = _aggregate_model_usage(events)
+    cost_kind = rollup_cost_kind(events)
     sidecars = _sidecar_summaries(workspace)
     validation_counts = _validation_counts(sidecars)
     output_hotspots = _output_token_hotspots(by_stage)
@@ -197,9 +225,11 @@ def _write_run_report(
         "",
         "## Totals",
         f"- duration: {total_duration:.1f}s",
-        f"- cost: ${total_cost:.4f}",
+        f"- cost: ${total_cost:.4f} ({cost_kind})",
         f"- tokens (in/out): {total_tokens_in:,} / {total_tokens_out:,}",
         f"- cache tokens (read/created): {total_cache_read:,} / {total_cache_creation:,}",
+        f"- reasoning output tokens: {total_reasoning:,}",
+        f"- provider web searches: {total_web_searches:,}",
         f"- sidecars: {len(sidecars)}",
         f"- validation issues: {validation_counts['errors']} errors, {validation_counts['warnings']} warnings, {validation_counts['caveats']} caveats",
         f"- retry events: {retry_total}",
@@ -230,6 +260,10 @@ def _write_run_report(
         f"- R review reports: {_join_paths(state.r_review_report_paths)}",
         f"- R review Critical count: {state.r_review_critical_count}",
         f"- R review High count: {state.r_review_high_count}",
+        f"- analysis_status: {_analysis_payload_field(workspace, 'execution_status') or _analysis_sidecar_status(workspace)}",
+        f"- failure_class: {_analysis_payload_field(workspace, 'failure_class') or 'None'}",
+        f"- draft_disposition: {_analysis_payload_field(workspace, 'draft_disposition') or 'None'}",
+        f"- claim_strength: {_analysis_payload_field(workspace, 'claim_strength') or 'None'}",
         "",
         "## QA loop",
         f"- rounds run: {state.qa_rounds_run}",
@@ -306,15 +340,21 @@ def _write_run_report(
             "",
             "## Model Usage",
             "",
-            "| Model | Cost (USD) | Input | Output | Cache read | Cache created | Web searches |",
-            "|---|---:|---:|---:|---:|---:|---:|",
+            "| Model | Cost (USD) | Cost kind | Input | Output | Reasoning | Cache read | Cache created | Web searches |",
+            "|---|---:|---|---:|---:|---:|---:|---:|---:|",
         ]
         for model, s in sorted(by_model.items()):
             lines.append(
-                f"| {model} | ${s['cost_usd']:.4f} | {s['input_tokens']:,}"
-                f" | {s['output_tokens']:,} | {s['cache_read_tokens']:,}"
+                f"| {model} | ${s['cost_usd']:.4f} | {s['cost_kind'] or cost_kind}"
+                f" | {s['input_tokens']:,} | {s['output_tokens']:,}"
+                f" | {s['reasoning_output_tokens']:,} | {s['cache_read_tokens']:,}"
                 f" | {s['cache_creation_tokens']:,} | {s['web_search_requests']:,} |"
             )
+        if cost_kind == "api_rate_estimate":
+            lines += [
+                "",
+                "Costs marked api_rate_estimate are API-rate estimates, not confirmed incremental subscription charges.",
+            ]
 
     lines += [
         "",
@@ -504,9 +544,23 @@ def _qa_stop_reason(workspace: Path) -> str | None:
     return str(reason) if reason else None
 
 
+def _analysis_sidecar_status(workspace: Path) -> str | None:
+    sidecar = load_sidecar(workspace, "analysis_manifest")
+    return sidecar.status if sidecar is not None else None
+
+
+def _analysis_payload_field(workspace: Path, key: str) -> str | None:
+    sidecar = load_sidecar(workspace, "analysis_manifest")
+    if sidecar is None or not isinstance(sidecar.payload, dict):
+        return None
+    value = sidecar.payload.get(key)
+    return str(value) if value not in (None, "") else None
+
+
 def _write_caveats(workspace: Path, state: RunState) -> None:
     target = workspace / "CAVEATS.md"
     lines = ["# Caveats", ""]
+    analysis_manifest = load_sidecar(workspace, "analysis_manifest")
 
     if state.used_theoretical_fallback:
         lines.append("- " + _fallback_caveat(state))
@@ -515,6 +569,18 @@ def _write_caveats(workspace: Path, state: RunState) -> None:
             "- The project was classified as empirical, but no completed R analysis round is "
             "recorded. Treat empirical claims as unsupported unless output artifacts show otherwise."
         )
+    elif state.research_track == "empirical" and analysis_manifest is not None and analysis_manifest.status != "ok":
+        payload = analysis_manifest.payload if isinstance(analysis_manifest.payload, dict) else {}
+        failure_class = str(payload.get("failure_class") or "analysis_degraded")
+        disposition = str(payload.get("draft_disposition") or "proposal_only")
+        claim_strength = str(payload.get("claim_strength") or "caveated")
+        lines.append(
+            "- The empirical analysis did not pass cleanly. "
+            f"failure_class={failure_class}; draft_disposition={disposition}; "
+            f"claim_strength={claim_strength}. Treat empirical claims according to these caveats."
+        )
+        for caveat in analysis_manifest.caveats:
+            lines.append(f"- Analysis caveat: {caveat}")
 
     data_fallback = _latest(workspace, "quality_reports/data_fallback_*.md")
     if data_fallback:
@@ -569,6 +635,8 @@ def _write_caveats(workspace: Path, state: RunState) -> None:
 
 def _write_final_manifest(workspace: Path, state: RunState, emit) -> None:
     sidecars = _sidecar_summaries(workspace)
+    analysis_manifest = load_sidecar(workspace, "analysis_manifest")
+    analysis_payload = analysis_manifest.payload if analysis_manifest is not None and isinstance(analysis_manifest.payload, dict) else {}
     sidecar = SidecarEnvelope(
         sidecar_type="final_manifest",
         stage="report",
@@ -594,6 +662,15 @@ def _write_final_manifest(workspace: Path, state: RunState, emit) -> None:
             "manuscript_pdf_path": state.manuscript_pdf_path,
             "run_report_path": "run-report.md",
             "caveats_path": "CAVEATS.md",
+            "analysis_status": analysis_manifest.status if analysis_manifest is not None else None,
+            "analysis_failure_class": analysis_payload.get("failure_class"),
+            "analysis_draft_disposition": analysis_payload.get("draft_disposition"),
+            "empirical_claim_strength": analysis_payload.get("claim_strength"),
+            "completed_with_caveats": bool(
+                state.status == "done"
+                and analysis_manifest is not None
+                and analysis_manifest.status != "ok"
+            ),
             "validation_summary": sidecars,
         },
     )

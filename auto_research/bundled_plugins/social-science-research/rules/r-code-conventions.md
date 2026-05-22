@@ -68,11 +68,13 @@ ggsave(filepath, width = WIDTH, height = HEIGHT)
 
 ## 5. RDS Data Pattern
 
-**Heavy computations saved as RDS; slide rendering loads pre-computed data.**
+**Heavy computations saved as lean RDS summaries; slide/manuscript rendering loads pre-computed summaries.**
 
 ```r
-saveRDS(result, file.path(out_dir, "descriptive_name.rds"))
+saveRDS(summary_tbl, file.path(out_dir, "descriptive_name_summary.rds"))
 ```
+
+Do not save giant fitted-model environments, full raw panels, or every object in memory by default. Prefer coefficient tables, diagnostics, model summaries, prediction grids, and other compact objects needed for downstream writing. Save a full object only when it is explicitly required for reproducibility and document why.
 
 ## 6. Common Pitfalls
 

@@ -56,6 +56,7 @@ from auto_research.stages import (
     spec_writer,
 )
 from auto_research.state import RunState, ThreadStatus, utcnow_iso
+from auto_research.usage_accounting import BillingMode, CostKind
 from auto_research.workspace import ensure_plugin_bundle_settings, ensure_plugin_settings
 
 StageFn = Callable[[RunState, ModelRunner, BudgetConfig, EventEmitter], RunState]
@@ -335,6 +336,12 @@ def run(
                 state.tokens_out += int(event.get("tokens_out") or 0)
                 state.cache_read_tokens += int(event.get("cache_read_tokens") or 0)
                 state.cache_creation_tokens += int(event.get("cache_creation_tokens") or 0)
+                state.reasoning_output_tokens += int(event.get("reasoning_output_tokens") or 0)
+                state.web_search_requests += int(event.get("web_search_requests") or 0)
+                state.api_rate_estimate_usd += float(event.get("api_rate_estimate_usd") or 0.0)
+                state.provider_reported_cost_usd += float(event.get("provider_reported_cost_usd") or 0.0)
+                state.cost_kind = _merge_cost_kind(state.cost_kind, event.get("cost_kind"))
+                state.billing_mode = _merge_billing_mode(state.billing_mode, event.get("billing_mode"))
             except (TypeError, ValueError):
                 pass
 
@@ -709,17 +716,20 @@ def _run_empirical_real_data_loop(
     while True:
         loop_attempt += 1
         if max_loops is not None and loop_attempt > max_loops:
-            emit.emit(
-                "analysis_retry_decision",
-                stage="analysis_loop",
-                decision=EmpiricalRetryDecision.NEEDS_ATTENTION.value,
+            failure_class = "data_unverified" if not state.real_data_verified else _analysis_failure_class(workspace)
+            return _continue_empirical_loop_with_caveats(
+                workspace,
+                state,
+                state_path,
+                emit,
                 loop_attempt=loop_attempt,
                 max_loops=max_loops,
-                failure_class=_analysis_failure_class(workspace),
-                message="empirical real-data retry loop reached limit",
-            )
-            raise RuntimeError(
-                f"empirical real-data retry loop reached limit ({max_loops}) without clean real-data analysis"
+                failure_class=failure_class,
+                degradation_reason="empirical_retry_limit_continuing_with_caveats",
+                reason=(
+                    f"empirical real-data retry loop reached limit ({max_loops}) "
+                    "without clean real-data analysis"
+                ),
             )
         _raise_if_cancelled(workspace, cancel_event)
         if pause_requested(workspace):
@@ -817,6 +827,19 @@ def _run_empirical_real_data_loop(
             runtime.update_runtime(workspace, active_stage=None)
             return state, False
 
+        if decision is EmpiricalRetryDecision.NEEDS_ATTENTION:
+            return _continue_empirical_loop_with_caveats(
+                workspace,
+                state,
+                state_path,
+                emit,
+                loop_attempt=loop_attempt,
+                max_loops=max_loops,
+                failure_class=_analysis_failure_class(workspace),
+                degradation_reason="empirical_review_blocker_continuing_with_caveats",
+                reason="empirical analysis requires attention; continuing with caveats",
+            )
+
         if decision is EmpiricalRetryDecision.RERUN_DATA:
             state.data_search_redos_run += 1
             retry_context = _empirical_retry_context(workspace, "analysis invalidated the verified data selection")
@@ -843,6 +866,50 @@ def _run_empirical_real_data_loop(
         )
         retry_data = False
         _sleep_empirical_retry(loop_attempt)
+
+
+def _continue_empirical_loop_with_caveats(
+    workspace: Path,
+    state: RunState,
+    state_path: Path,
+    emit: EventEmitter,
+    *,
+    loop_attempt: int,
+    max_loops: int | None,
+    failure_class: str,
+    degradation_reason: str,
+    reason: str,
+) -> tuple[RunState, bool]:
+    emit.emit(
+        "analysis_retry_decision",
+        stage="analysis_loop",
+        decision=EmpiricalRetryDecision.NEEDS_ATTENTION.value,
+        loop_attempt=loop_attempt,
+        max_loops=max_loops,
+        failure_class=failure_class,
+        message=reason,
+    )
+    analysis.write_empirical_continuation_manifest(
+        state,
+        workspace,
+        emit,
+        reason=reason,
+        failure_class=failure_class,
+    )
+    emit.emit(
+        "stage_degraded",
+        stage="analysis_loop",
+        degradation_reason=degradation_reason,
+        failure_class=failure_class,
+        message=reason,
+    )
+    for stage_name in ("data_finder", "data_resolver", "analysis_loop"):
+        if not _stage_already_completed(stage_name, state.stages_completed):
+            state.stages_completed.append(stage_name)
+    state.current_stage = None
+    state.save(state_path)
+    runtime.update_runtime(workspace, active_stage=None)
+    return state, False
 
 
 def _run_loop_stage(
@@ -875,11 +942,9 @@ def _run_loop_stage(
 
 
 def _empirical_analysis_ready(state: RunState, workspace: Path) -> bool:
-    return (
-        state.real_data_verified
-        and state.analysis_rounds_run > 0
-        and analysis.analysis_manifest_ok(workspace)
-    )
+    if analysis.analysis_manifest_ok(workspace):
+        return True
+    return analysis.analysis_manifest_allows_draft(workspace)
 
 
 def _empirical_retry_context(workspace: Path, reason: str) -> str:
@@ -899,11 +964,18 @@ def _empirical_retry_context(workspace: Path, reason: str) -> str:
 
 
 def _empirical_retry_decision(state: RunState, workspace: Path) -> EmpiricalRetryDecision:
-    if _empirical_analysis_ready(state, workspace):
+    if analysis.analysis_manifest_ok(workspace):
         return EmpiricalRetryDecision.DONE
     if not state.real_data_verified:
         return EmpiricalRetryDecision.RERUN_DATA
     failure_class = _analysis_failure_class(workspace)
+    if analysis.analysis_manifest_allows_draft(workspace) or failure_class in {
+        "substantive_identification_blocker",
+        "review_requires_attention",
+        "manuscript_handoff_blocker",
+        "artifact_size_warning",
+    }:
+        return EmpiricalRetryDecision.NEEDS_ATTENTION
     if failure_class in {
         "synthetic_data",
         "missing_provenance",
@@ -930,13 +1002,36 @@ def _analysis_failure_class(workspace: Path) -> str:
         return "invalid_analysis_manifest"
     payload = data.get("payload", {}) if isinstance(data, dict) else {}
     caveats = data.get("caveats", []) if isinstance(data, dict) else []
+    if isinstance(payload, dict):
+        payload_class = str(payload.get("failure_class") or "").strip()
+        if payload_class and payload_class != "none":
+            return payload_class
     text = " ".join(str(item) for item in [data.get("summary", ""), *list(caveats or [])])
     if isinstance(payload, dict):
         text += " " + " ".join(str(item) for item in payload.get("limitations", []) or [])
+        text += " " + str(payload.get("r_review_summary") or "")
+        text += " " + str(payload.get("r_review_issue_categories") or "")
         rejected = payload.get("rejected_artifacts")
         if rejected:
             text += " synthetic"
     lower = text.lower()
+    if any(
+        marker in lower
+        for marker in (
+            "causal credibility",
+            "causal-credibility",
+            "identification",
+            "pretrend",
+            "pre-trend",
+            "placebo",
+            "parallel trends",
+            "unsupported causal",
+            "not manuscript-ready causal",
+        )
+    ):
+        return "substantive_identification_blocker"
+    if "r review" in lower and ("critical" in lower or "high" in lower or "severe" in lower):
+        return "review_requires_attention"
     if "synthetic" in lower or "simulated" in lower or "placeholder" in lower:
         return "synthetic_data"
     if "workspace root" in lower and "data_provenance.json" in lower:
@@ -1250,6 +1345,38 @@ def _pause_at_boundary(
         last_completed_stage=state.stages_completed[-1] if state.stages_completed else None,
     )
     return 0
+
+
+def _merge_cost_kind(current: str | None, incoming: object) -> str:
+    incoming_text = str(incoming or "")
+    current_text = str(current or "")
+    if not incoming_text:
+        return current_text or CostKind.UNAVAILABLE.value
+    if incoming_text == CostKind.API_RATE_ESTIMATE.value:
+        return incoming_text
+    if current_text in {"", CostKind.UNAVAILABLE.value}:
+        return incoming_text
+    if current_text == incoming_text:
+        return current_text
+    if current_text == CostKind.API_RATE_ESTIMATE.value:
+        return current_text
+    return incoming_text
+
+
+def _merge_billing_mode(current: str | None, incoming: object) -> str:
+    incoming_text = str(incoming or "")
+    current_text = str(current or "")
+    if not incoming_text:
+        return current_text or BillingMode.UNKNOWN.value
+    if incoming_text == BillingMode.SUBSCRIPTION.value:
+        return incoming_text
+    if current_text in {"", BillingMode.UNKNOWN.value}:
+        return incoming_text
+    if current_text == incoming_text:
+        return current_text
+    if current_text == BillingMode.SUBSCRIPTION.value:
+        return current_text
+    return incoming_text
 
 
 def _pause_for_credential(

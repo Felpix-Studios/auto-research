@@ -31,6 +31,11 @@ from auto_research.runners.common import (
     run_json_from_text,
 )
 from auto_research.runtime import RunCancelled
+from auto_research.usage_accounting import (
+    BillingMode,
+    CostKind,
+    account_usage,
+)
 
 CODEX_REQUIRED_SKILLS = {
     "lit-review",
@@ -343,6 +348,7 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         if not final_text:
             final_text = _extract_codex_text(events) or "".join(stdout_lines)
         exit_code = -1 if timed_out else int(proc.returncode or 0)
+        accounting = _account_codex_usage(events, profile.model)
         result = result_from_text(
             provider=self.provider,
             text=final_text,
@@ -352,7 +358,22 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
             stderr=stderr_text,
             all_events=events,
             trace_path=trace_path,
-            model_usage=_extract_usage(events),
+            cost_usd=accounting.cost_usd,
+            tokens_in=accounting.tokens_in,
+            tokens_out=accounting.tokens_out,
+            cache_read_tokens=accounting.cache_read_tokens,
+            cache_creation_tokens=accounting.cache_creation_tokens,
+            reasoning_output_tokens=accounting.reasoning_output_tokens,
+            web_search_requests=accounting.web_search_requests,
+            cost_kind=accounting.cost_kind,
+            billing_mode=accounting.billing_mode,
+            api_rate_estimate_usd=accounting.api_rate_estimate_usd,
+            provider_reported_cost_usd=accounting.provider_reported_cost_usd,
+            model_usage=accounting.model_usage,
+            raw_model_usage=accounting.raw_model_usage,
+            price_source=accounting.price_source,
+            price_source_url=accounting.price_source_url,
+            price_checked_at=accounting.price_checked_at,
         )
         if timed_out and result.transient_class is None:
             result.transient_class = "idle_timeout"
@@ -455,6 +476,55 @@ def _extract_usage(events: list[dict[str, Any]]) -> dict[str, Any]:
             if isinstance(candidate, dict):
                 usage.update(candidate)
     return usage
+
+
+def _account_codex_usage(events: list[dict[str, Any]], model: str | None):
+    usage = _extract_usage(events)
+    billing_mode = _codex_billing_mode()
+    cost_kind = (
+        CostKind.CALCULATED_API.value
+        if billing_mode == BillingMode.API_KEY.value
+        else CostKind.API_RATE_ESTIMATE.value
+    )
+    return account_usage(
+        provider=ProviderMode.CODEX_CLI.value,
+        model=model,
+        input_tokens=int(usage.get("input_tokens", 0) or 0),
+        output_tokens=int(usage.get("output_tokens", 0) or 0),
+        cache_read_tokens=int(usage.get("cached_input_tokens", 0) or 0),
+        cache_creation_tokens=int(usage.get("cache_creation_input_tokens", 0) or 0),
+        reasoning_output_tokens=int(usage.get("reasoning_output_tokens", 0) or 0),
+        web_search_requests=_count_completed_web_searches(events),
+        cost_kind=cost_kind,
+        billing_mode=billing_mode,
+        source="codex_cli.turn.completed.usage",
+        raw_usage=usage,
+    )
+
+
+def _codex_billing_mode() -> str:
+    raw = os.environ.get("AUTO_RESEARCH_CODEX_BILLING_MODE", "").strip().lower()
+    if raw in {BillingMode.API_KEY.value, BillingMode.SUBSCRIPTION.value}:
+        return raw
+    return BillingMode.SUBSCRIPTION.value
+
+
+def _count_completed_web_searches(events: list[dict[str, Any]]) -> int:
+    seen: set[str] = set()
+    count = 0
+    for ev in events:
+        if ev.get("type") != "item.completed":
+            continue
+        item = ev.get("item")
+        if not isinstance(item, dict) or item.get("type") != "web_search":
+            continue
+        item_id = str(item.get("id") or "")
+        if item_id:
+            if item_id in seen:
+                continue
+            seen.add(item_id)
+        count += 1
+    return count
 
 
 def _terminate_process_group(proc: subprocess.Popen, sig: signal.Signals) -> None:

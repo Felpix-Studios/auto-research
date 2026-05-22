@@ -35,8 +35,16 @@ def run(
     emit: EventEmitter,
 ) -> RunState:
     workspace = Path(state.workspace_path)
-    _assert_empirical_ready_for_draft(state, workspace)
-    track_suffix = _track_suffix(state)
+    draft_disposition = _draft_disposition(state, workspace)
+    if state.research_track == "empirical" and draft_disposition != "clean_empirical":
+        emit.emit(
+            "stage_degraded",
+            stage="draft",
+            degradation_reason="empirical_draft_with_caveats",
+            draft_disposition=draft_disposition,
+            message="drafting without clean empirical analysis; empirical claims must be caveated",
+        )
+    track_suffix = _track_suffix(state, workspace, draft_disposition)
     compact_context = build_context(workspace, "draft", markdown_excerpt_chars=1500)
     prompt = (
         f"/write-paper from spec\n\n{BYPASS_SUFFIX}\n\n{track_suffix}\n\n"
@@ -67,7 +75,7 @@ def run(
     if manuscripts[-1].stat().st_size < 50:
         raise RuntimeError(f"draft output too small: {manuscripts[-1].name}")
     state.manuscript_path = str(manuscripts[-1].relative_to(workspace))
-    _write_draft_manifest(state, workspace, emit, manuscripts[-1])
+    _write_draft_manifest(state, workspace, emit, manuscripts[-1], draft_disposition)
     emit.emit(
         "info",
         message=f"draft wrote {manuscripts[-1].name}",
@@ -81,6 +89,7 @@ def _write_draft_manifest(
     workspace: Path,
     emit: EventEmitter,
     manuscript: Path,
+    draft_disposition: str,
 ) -> None:
     rel = manuscript.relative_to(workspace).as_posix()
     text = manuscript.read_text(errors="replace")
@@ -103,6 +112,7 @@ def _write_draft_manifest(
         payload={
             "manuscript_path": rel,
             "draft_status": "written",
+            "draft_disposition": draft_disposition,
             "empirical_claims_allowed": _empirical_claims_allowed(state),
             "cited_artifact_paths": cited_artifacts,
             "citation_keys": _citation_keys(text),
@@ -114,13 +124,25 @@ def _write_draft_manifest(
     state.validation_status = sidecar.validation.get("status")
 
 
-def _track_suffix(state: RunState) -> str:
+def _track_suffix(state: RunState, workspace: Path, draft_disposition: str) -> str:
     if state.used_theoretical_fallback or state.research_track == "theoretical":
         return (
             "This is a theoretical/literature-synthesis paper. Do not invent data, "
             "estimates, tables, figures, p-values, model coefficients, datasets, or "
             "empirical findings. Any tables or figures must be conceptual or explicitly "
             "identified as literature summaries."
+        )
+    if draft_disposition == "proposal_only":
+        analysis_manifest = load_sidecar(workspace, "analysis_manifest")
+        caveats = "; ".join(analysis_manifest.caveats) if analysis_manifest is not None else ""
+        return (
+            "This is an empirical research paper idea/proposal, but AutoResearch did not "
+            "obtain verified clean empirical results for the current run. Do not invent "
+            "estimates, p-values, model coefficients, tables, figures, or empirical "
+            "findings. Draft a transparent literature-grounded empirical proposal or "
+            "analysis note: describe the intended design, available evidence, what failed "
+            "or remains unresolved, and what claims are not supported. "
+            f"Recorded caveats: {caveats or 'no clean empirical analysis artifact is available.'}"
         )
     review_note = ""
     critical = int(state.r_review_critical_count or 0)
@@ -129,8 +151,9 @@ def _track_suffix(state: RunState) -> str:
         review_note = (
             f" The latest R review still reports {critical} Critical and {high} High "
             "issues after the automated repair budget. You may still draft the paper, "
-            "but frame empirical results as exploratory, foreground identification and "
-            "data limitations, and do not claim publication-ready causal evidence."
+            "but frame empirical results as exploratory or descriptive, foreground "
+            "identification and data limitations, and do not claim publication-ready "
+            "causal evidence."
         )
     return (
         "This is an empirical paper. Reference only real analysis artifacts that exist "
@@ -141,20 +164,22 @@ def _track_suffix(state: RunState) -> str:
     )
 
 
-def _assert_empirical_ready_for_draft(state: RunState, workspace: Path) -> None:
+def _draft_disposition(state: RunState, workspace: Path) -> str:
     if state.used_theoretical_fallback or state.research_track != "empirical":
-        return
+        return "theoretical"
     analysis_manifest = load_sidecar(workspace, "analysis_manifest")
+    if analysis_manifest is None:
+        return "proposal_only"
     analysis_status = analysis_manifest.status if analysis_manifest is not None else None
-    if (
-        not state.real_data_verified
-        or int(state.analysis_rounds_run or 0) <= 0
-        or analysis_status != "ok"
-    ):
-        raise RuntimeError(
-            "empirical draft blocked: verified real data and a clean analysis_manifest "
-            "status=ok are required before /write-paper"
-        )
+    payload = analysis_manifest.payload if isinstance(analysis_manifest.payload, dict) else {}
+    disposition = str(payload.get("draft_disposition") or "").strip()
+    if disposition:
+        return disposition
+    if analysis_status == "ok" and state.real_data_verified and int(state.analysis_rounds_run or 0) > 0:
+        return "clean_empirical"
+    if analysis_status == "degraded" and int(state.analysis_rounds_run or 0) > 0:
+        return "degraded_empirical"
+    return "proposal_only"
 
 
 def _snapshot_manuscripts(workspace: Path) -> dict[Path, int]:
@@ -193,14 +218,22 @@ def _citation_keys(text: str) -> list[str]:
 
 def _draft_caveats(state: RunState) -> list[str]:
     caveats: list[str] = []
+    workspace = Path(state.workspace_path)
+    analysis_manifest = load_sidecar(workspace, "analysis_manifest")
     if state.used_theoretical_fallback or state.research_track == "theoretical":
         caveats.append("The manuscript should not claim original empirical estimates.")
     elif not state.real_data_verified:
         caveats.append("Empirical real data access was not verified; empirical claims are not allowed.")
     elif int(state.analysis_rounds_run or 0) == 0:
         caveats.append("Empirical track has no completed analysis round; empirical claims require caveats.")
+    elif analysis_manifest is not None and analysis_manifest.status != "ok":
+        caveats.append("Analysis manifest is degraded or blocked; empirical claims must be caveated.")
     if (state.r_review_critical_count or 0) > 0 or (state.r_review_high_count or 0) > 0:
         caveats.append("R review still has unresolved Critical or High findings.")
+    if analysis_manifest is not None:
+        for caveat in analysis_manifest.caveats:
+            if caveat not in caveats:
+                caveats.append(caveat)
     return caveats
 
 

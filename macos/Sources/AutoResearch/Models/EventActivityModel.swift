@@ -137,7 +137,10 @@ struct EventActivityGroup: Identifiable, Equatable {
             out.append(formatStageDuration(durationSeconds))
         }
         if costUSD > 0 {
-            out.append(String(format: "$%.4f", costUSD))
+            let label = events.contains { $0.costKind == "api_rate_estimate" }
+                ? String(format: "~$%.4f API-rate", costUSD)
+                : String(format: "$%.4f", costUSD)
+            out.append(label)
         }
         if toolCalls > 0 {
             out.append("\(toolCalls) tools")
@@ -423,7 +426,10 @@ struct EventActivityGroup: Identifiable, Equatable {
             return partial + (event.costUSD ?? 0)
         }
         if cost > 0 {
-            out.append(String(format: "$%.4f", cost))
+            let label = events.contains { $0.costKind == "api_rate_estimate" }
+                ? String(format: "~$%.4f API-rate", cost)
+                : String(format: "$%.4f", cost)
+            out.append(label)
         }
         let toolCalls = events.reduce(0) { $0 + ($1.toolCallsCount ?? 0) }
         if toolCalls > 0 {

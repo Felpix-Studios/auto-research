@@ -23,8 +23,10 @@ pathlib.Path("seen_prompt.txt").write_text(prompt)
 if "--output-last-message" in args:
     out = pathlib.Path(args[args.index("--output-last-message") + 1])
     out.write_text("done from codex")
-print(json.dumps({"msg": {"content": "stream text"}, "usage": {"input_tokens": 1, "output_tokens": 2}}))
-"""
+print(json.dumps({"type": "item.completed", "item": {"id": "ws_1", "type": "web_search", "query": "example"}}))
+print(json.dumps({"type": "item.completed", "item": {"id": "ws_1", "type": "web_search", "query": "example"}}))
+print(json.dumps({"type": "turn.completed", "msg": {"content": "stream text"}, "usage": {"input_tokens": 1000, "cached_input_tokens": 200, "output_tokens": 20, "reasoning_output_tokens": 5}}))
+        """
     )
     fake.chmod(0o755)
     return fake
@@ -49,6 +51,16 @@ def test_codex_runner_rewrites_slash_prompt_and_reads_last_message(tmp_path: Pat
     assert "--ask-for-approval" not in args
     assert args[args.index("--model") + 1] == CODEX_54
     assert args[args.index("--config") + 1] == 'model_reasoning_effort="medium"'
+    assert result.tokens_in == 1000
+    assert result.tokens_out == 20
+    assert result.cache_read_tokens == 200
+    assert result.reasoning_output_tokens == 5
+    assert result.web_search_requests == 1
+    assert result.cost_usd > 0
+    assert result.cost_kind == "api_rate_estimate"
+    assert result.billing_mode == "subscription"
+    assert result.model_usage[CODEX_54]["inputTokens"] == 1000
+    assert result.raw_model_usage["cached_input_tokens"] == 200
 
 
 def test_codex_runner_routes_low_analysis_to_gpt54_xhigh(tmp_path: Path):

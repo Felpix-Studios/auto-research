@@ -211,7 +211,11 @@ struct ThreadDetail: View {
         if let forecast = thread.costForecast {
             return forecast.valueText
         }
-        return String(format: "$%.2f", thread.costUSD)
+        let money = String(format: "$%.2f", thread.costUSD)
+        if thread.costKind == "api_rate_estimate" {
+            return "~\(money) API-rate"
+        }
+        return money
     }
 
     private var qualityEmphasis: MetricTileEmphasis {

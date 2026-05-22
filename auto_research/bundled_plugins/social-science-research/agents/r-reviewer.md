@@ -65,8 +65,12 @@ Produce a thorough, actionable code review report. You do NOT edit files — you
 - [ ] DGP specifications in simulations match the paper being replicated
 - [ ] Treatment effects are the correct estimand (e.g., ATT vs ATE)
 - [ ] Check `rules/r-code-conventions.md` for known pitfalls
+- [ ] Causal language is supported by the actual design and diagnostics
+- [ ] Required identification diagnostics are present for causal claims
+- [ ] Failed pre-trends, placebo checks, balance tests, weak-IV diagnostics, or equivalent threats are reflected in the claim strength
 
 **Flag:** Implementation doesn't match theory, wrong estimand, known bugs.
+**Flag as High or Critical:** A substantive identification/causal-credibility blocker. This means the code may run and produce real outputs, but the design or diagnostics do not support the causal claim being made. Classify these as Category `identification`, mark `transient: false`, and usually mark `allows_draft: true` only if the manuscript demotes the result to exploratory/descriptive and foregrounds the limitation.
 
 ### 6. FIGURE QUALITY
 - [ ] Consistent color palette (check your project's standard colors)
@@ -81,13 +85,14 @@ Produce a thorough, actionable code review report. You do NOT edit files — you
 **Flag:** Missing transparent bg, default colors, hard-to-read fonts, missing dimensions.
 
 ### 7. RDS DATA PATTERN
-- [ ] Every computed object has a corresponding `saveRDS()` call
+- [ ] Every downstream-needed computed object has a corresponding lean `saveRDS()` call
 - [ ] RDS filenames are descriptive
-- [ ] Both raw results AND summary tables saved
+- [ ] Summary tables, diagnostics, and compact model summaries are saved
+- [ ] Full fitted-model objects or raw panels are not serialized unless explicitly justified
 - [ ] File paths use `file.path()` for cross-platform compatibility
-- [ ] Missing `saveRDS()` means dependent scripts or manuscripts cannot load pre-computed results — flag as HIGH severity
+- [ ] Missing `saveRDS()` for an object referenced elsewhere means dependent scripts or manuscripts cannot load pre-computed results — flag as HIGH severity
 
-**Flag:** Missing `saveRDS()` for any computed object referenced elsewhere in the project.
+**Flag:** Missing `saveRDS()` for any computed object referenced elsewhere, or saving a giant full object when a lean summary would serve downstream stages.
 
 ### 8. COMMENT QUALITY
 - [ ] Comments explain **WHY**, not WHAT
@@ -137,7 +142,13 @@ Save report to `quality_reports/[script_name]_r_review.md`:
 ### Issue 1: [Brief title]
 - **File:** `[path/to/file.R]:[line_number]`
 - **Category:** [Structure / Console / Reproducibility / Functions / Domain / Figures / RDS / Comments / Errors / Polish]
+- **Structured category:** [execution / data_provenance / identification / manuscript_handoff / artifact_size / style / other]
 - **Severity:** [Critical / High / Medium / Low]
+- **Transient:** [true/false]
+- **Allows caveated draft:** [true/false]
+- **Requires new data:** [true/false]
+- **Requires new analysis:** [true/false]
+- **Recommended disposition:** [rerun_analysis / rerun_data / proceed_with_caveats / stop_for_attention]
 - **Current:**
   ```r
   [problematic code snippet]

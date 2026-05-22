@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from auto_research.runners.anthropic_api import AnthropicAPIRunner
 from auto_research.runners.openai_api import OpenAIAPIRunner
 
@@ -52,6 +54,31 @@ def test_anthropic_runner_executes_tool_loop(tmp_path):
     result = runner.run("write a report", tmp_path)
     assert result.exit_code == 0
     assert (tmp_path / "quality_reports" / "test.md").read_text() == "hello"
+
+
+def test_anthropic_runner_calculates_api_rate_cost(tmp_path):
+    client = FakeAnthropicClient(
+        [
+            SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="done")],
+                usage=SimpleNamespace(
+                    input_tokens=1_000_000,
+                    output_tokens=1_000_000,
+                    cache_read_input_tokens=100_000,
+                    cache_creation_input_tokens=100_000,
+                ),
+            )
+        ]
+    )
+    runner = AnthropicAPIRunner(client=client, default_model="claude-sonnet-4-6")
+    result = runner.run("write a report", tmp_path)
+
+    assert result.cost_kind == "calculated_api"
+    assert result.billing_mode == "api_key"
+    assert result.cost_usd == result.api_rate_estimate_usd
+    assert result.cost_usd == pytest.approx(800_000 * 3 / 1_000_000 + 1_000_000 * 15 / 1_000_000 + 0.03 + 0.375)
+    assert result.cache_read_tokens == 100_000
+    assert result.cache_creation_tokens == 100_000
 
 
 class FakeResponses:
@@ -114,6 +141,32 @@ def test_openai_runner_executes_tool_loop(tmp_path):
     result = runner.run("write a report", tmp_path)
     assert result.exit_code == 0
     assert (tmp_path / "quality_reports" / "test.md").read_text() == "hello"
+
+
+def test_openai_runner_calculates_api_rate_cost_with_cached_and_reasoning(tmp_path):
+    client = FakeOpenAIClient(
+        [
+            SimpleNamespace(
+                id="resp_1",
+                output_text="done",
+                output=[],
+                usage=SimpleNamespace(
+                    input_tokens=100_000,
+                    output_tokens=10_000,
+                    input_tokens_details=SimpleNamespace(cached_tokens=20_000),
+                    output_tokens_details=SimpleNamespace(reasoning_tokens=4_000),
+                ),
+            )
+        ]
+    )
+    runner = OpenAIAPIRunner(client=client, default_model="gpt-5.4")
+    result = runner.run("write a report", tmp_path)
+
+    assert result.cost_kind == "calculated_api"
+    assert result.billing_mode == "api_key"
+    assert result.reasoning_output_tokens == 4_000
+    assert result.cost_usd == pytest.approx(80_000 * 2.5 / 1_000_000 + 20_000 * 0.25 / 1_000_000 + 10_000 * 15 / 1_000_000)
+    assert result.model_usage["gpt-5.4"]["reasoningOutputTokens"] == 4_000
 
 
 def test_openai_runner_uses_low_reasoning_effort(tmp_path):

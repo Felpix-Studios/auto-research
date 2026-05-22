@@ -631,9 +631,34 @@ def _empirical_backtrack_until_clean(
     while True:
         loops += 1
         if limit is not None and loops > limit:
-            raise RuntimeError(
-                f"empirical QA backtrack reached test retry limit ({limit}) without clean real-data analysis"
+            reason = (
+                f"empirical QA backtrack reached retry limit ({limit}) "
+                "without clean real-data analysis"
             )
+            artifact = _write_deferred_backtrack(workspace, round_idx, review_text, limit)
+            _write_backtrack_outcome(
+                workspace,
+                emit,
+                round_idx,
+                status="retry_limit_continuing_with_caveats",
+                message=reason,
+                artifact=artifact,
+            )
+            analysis.write_empirical_continuation_manifest(
+                state,
+                workspace,
+                emit,
+                reason=reason,
+                failure_class="qa_backtrack_retry_limit",
+            )
+            emit.emit(
+                "stage_degraded",
+                stage="manuscript_review_loop",
+                degradation_reason="empirical_backtrack_retry_limit_continuing_with_caveats",
+                output_files=[str(artifact.relative_to(workspace))],
+                message=reason,
+            )
+            return state
         state.data_backtracks_run += 1
         emit.emit(
             "info",
@@ -679,7 +704,10 @@ def _empirical_backtrack_until_clean(
                 output_files=[str(artifact.relative_to(workspace))],
             )
             return state
-        if state.analysis_rounds_run > 0 and analysis.analysis_manifest_ok(workspace):
+        if state.analysis_rounds_run > 0 and (
+            analysis.analysis_manifest_ok(workspace)
+            or analysis.analysis_manifest_allows_draft(workspace)
+        ):
             return state
         requires_new_data = True
         requires_new_analysis = True

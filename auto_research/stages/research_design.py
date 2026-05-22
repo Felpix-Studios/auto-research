@@ -30,6 +30,12 @@ clear empirical strategy. Choose `theoretical` if the contribution is conceptual
 normative, interpretive, or if the empirical design would require restricted or
 manual-access data.
 
+For empirical designs, classify identification risk before committing to the
+track. Prefer a descriptive or exploratory empirical framing over a causal one
+when public automatable data are unlikely to support the required comparison,
+pre-period, placebo, balance, or instrument diagnostics. State what diagnostics
+would have to pass and how the claim should be demoted if they fail.
+
 Return:
 - final_research_question
 - research_track: empirical or theoretical
@@ -37,6 +43,10 @@ Return:
 - treatment, outcome, controls, geography, time_period, unit_of_analysis when known
 - data_requirements
 - theoretical_contribution
+- identification_risk: low, medium, high, or not_applicable
+- claim_strength: causal, descriptive, exploratory, proposal, or theoretical
+- diagnostic_plan
+- fallback_framing
 - reasoning
 
 Budget guidance: {rigor_hint}
@@ -166,6 +176,10 @@ def _write_research_design_manifest(
             "unit_of_analysis": design.get("unit_of_analysis"),
             "data_requirements": design.get("data_requirements"),
             "theoretical_contribution": design.get("theoretical_contribution"),
+            "identification_risk": design.get("identification_risk"),
+            "claim_strength": design.get("claim_strength"),
+            "diagnostic_plan": design.get("diagnostic_plan"),
+            "fallback_framing": design.get("fallback_framing"),
             "reasoning": design.get("reasoning"),
         },
     )
@@ -188,6 +202,10 @@ def _fallback_design(state: RunState, reason: str) -> dict:
         "unit_of_analysis": "Conceptual / literature units.",
         "data_requirements": "No empirical analysis will be claimed.",
         "theoretical_contribution": "Proceed as a conservative literature-synthesis paper.",
+        "identification_risk": "not_applicable",
+        "claim_strength": "theoretical",
+        "diagnostic_plan": "No original empirical diagnostics are required for the theoretical fallback.",
+        "fallback_framing": "Literature-synthesis only; no original estimates.",
         "reasoning": (
             "The structured research-design step failed, so the engine chose the "
             f"safer theoretical track. Error: {reason}"
