@@ -7,6 +7,7 @@ plugin-preferred quality_reports/specs/ copy in sync.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -154,7 +155,7 @@ def write_spec(
     spec_mode: str,
     fallback_reason: str | None = None,
 ) -> RunState:
-    """Write the canonical project spec and its quality_reports/specs/ copy."""
+    """Write the canonical project spec and a top-level compatibility alias."""
     topic = str(
         design.get("final_research_question")
         or state.gap_topic
@@ -215,10 +216,10 @@ def write_spec(
     quality_dir = workspace / "quality_reports"
     specs_dir = quality_dir / "specs"
     specs_dir.mkdir(parents=True, exist_ok=True)
-    target = quality_dir / f"project_spec_{slug}.md"
-    spec_copy = specs_dir / f"project_spec_{slug}.md"
+    alias = quality_dir / f"project_spec_{slug}.md"
+    target = specs_dir / f"project_spec_{slug}.md"
     target.write_text(body)
-    spec_copy.write_text(body)
+    alias.write_text(_alias_stub(target.relative_to(workspace).as_posix(), _sha256_text(body), topic))
     state.project_spec_path = str(target.relative_to(workspace))
     sidecar = SidecarEnvelope(
         sidecar_type="spec_manifest",
@@ -227,7 +228,7 @@ def write_spec(
         summary=f"{spec_mode}: {topic[:240]}",
         artifacts=[
             ArtifactRef(path=state.project_spec_path, kind="spec", required=True),
-            ArtifactRef(path=str(spec_copy.relative_to(workspace)), kind="spec", required=True),
+            ArtifactRef(path=str(alias.relative_to(workspace)), kind="spec_alias", required=False),
         ],
         caveats=[fallback_reason] if fallback_reason else [],
         payload={
@@ -252,10 +253,82 @@ def write_spec(
     if emit is not None:
         emit.emit(
             "info",
-            message=f"spec written to {target.name} and specs/{spec_copy.name}",
-            output_files=[str(target.relative_to(workspace)), str(spec_copy.relative_to(workspace))],
+            message=f"canonical spec written to specs/{target.name}; alias stub written to {alias.name}",
+            output_files=[str(target.relative_to(workspace)), str(alias.relative_to(workspace))],
         )
     return state
+
+
+def migrate_duplicate_specs(workspace: Path, emit: EventEmitter | None = None) -> Path | None:
+    """Collapse identical legacy spec copies into a canonical specs/ file plus alias stub."""
+    workspace = Path(workspace)
+    quality_dir = workspace / "quality_reports"
+    specs_dir = quality_dir / "specs"
+    if not quality_dir.exists():
+        return None
+    specs_dir.mkdir(parents=True, exist_ok=True)
+    canonical_candidates = sorted(specs_dir.glob("project_spec_*.md"), key=lambda p: p.stat().st_mtime_ns)
+    alias_candidates = sorted(quality_dir.glob("project_spec_*.md"), key=lambda p: p.stat().st_mtime_ns)
+    canonical = canonical_candidates[-1] if canonical_candidates else None
+    alias = alias_candidates[-1] if alias_candidates else None
+    if canonical is None and alias is not None:
+        canonical = specs_dir / alias.name
+        canonical.write_text(alias.read_text(errors="replace"))
+    if canonical is None:
+        return None
+    if alias is None:
+        alias = quality_dir / canonical.name
+    canonical_text = canonical.read_text(errors="replace")
+    canonical_hash = _sha256_text(canonical_text)
+    if alias.exists():
+        alias_text = alias.read_text(errors="replace")
+        alias_hash = _sha256_text(alias_text)
+        if alias_hash == canonical_hash or _is_alias_stub(alias_text):
+            alias.write_text(_alias_stub(canonical.relative_to(workspace).as_posix(), canonical_hash, _question_from_spec(canonical_text)))
+        else:
+            if emit is not None:
+                emit.emit(
+                    "duplicate_spec_conflict",
+                    stage="spec_migration",
+                    canonical_spec_path=canonical.relative_to(workspace).as_posix(),
+                    alias_spec_path=alias.relative_to(workspace).as_posix(),
+                    message="top-level project spec differs from canonical specs/ copy; preserving both",
+                )
+            return canonical
+    else:
+        alias.write_text(_alias_stub(canonical.relative_to(workspace).as_posix(), canonical_hash, _question_from_spec(canonical_text)))
+    if emit is not None:
+        emit.emit(
+            "info",
+            stage="spec_migration",
+            message="collapsed duplicate project spec to canonical specs/ file plus alias stub",
+            output_files=[canonical.relative_to(workspace).as_posix(), alias.relative_to(workspace).as_posix()],
+        )
+    return canonical
+
+
+def latest_project_spec_path(workspace: Path, state: RunState | None = None) -> Path | None:
+    workspace = Path(workspace)
+    if state is not None and state.project_spec_path:
+        path = workspace / state.project_spec_path
+        if path.exists():
+            return path
+    manifest = workspace / "quality_reports" / "sidecars" / "spec_manifest.json"
+    if manifest.exists():
+        try:
+            import json
+
+            data = json.loads(manifest.read_text(errors="replace"))
+            source = data.get("source_markdown")
+            if source and (workspace / source).exists():
+                return workspace / source
+        except json.JSONDecodeError:
+            pass
+    specs = sorted((workspace / "quality_reports" / "specs").glob("project_spec_*.md"), key=lambda p: p.stat().st_mtime_ns)
+    if specs:
+        return specs[-1]
+    aliases = sorted((workspace / "quality_reports").glob("project_spec_*.md"), key=lambda p: p.stat().st_mtime_ns)
+    return aliases[-1] if aliases else None
 
 
 def write_fallback_spec(
@@ -325,6 +398,34 @@ def _slugify(s: str) -> str:
     else:
         s = s[:limit]
     return s.strip("-")
+
+
+def _alias_stub(canonical_rel: str, canonical_hash: str, question: str) -> str:
+    return (
+        "# Project Spec Alias\n\n"
+        f"Canonical spec: `{canonical_rel}`\n"
+        f"Canonical SHA256: `{canonical_hash}`\n"
+        f"Research question: {question.strip()[:500] or '(unspecified)'}\n\n"
+        "This file exists for legacy plugin compatibility. Do not treat it as a second spec body.\n"
+    )
+
+
+def _is_alias_stub(text: str) -> bool:
+    return "Project Spec Alias" in text and "Canonical spec:" in text
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _question_from_spec(text: str) -> str:
+    match = re.search(r"## Research Question\s+(.+?)(?:\n## |\Z)", text, flags=re.DOTALL)
+    if match:
+        lines = [line.strip() for line in match.group(1).splitlines() if line.strip() and not line.strip().startswith("---")]
+        if lines:
+            return lines[0]
+    match = re.search(r"^#\s+Research Project:\s*(.+)$", text, flags=re.MULTILINE)
+    return match.group(1).strip() if match else "Untitled project"
 
 
 def _track_text(track: str, fallback_reason: str | None) -> str:

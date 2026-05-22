@@ -3,6 +3,7 @@ from pathlib import Path
 
 import auto_research.control as control_module
 from auto_research.budget import get as get_budget
+from auto_research.context_builder import PromptBuilder
 from auto_research.control import process_pending_inputs, queue_input
 from auto_research.events import EventEmitter
 from auto_research.ingest.papers import PaperSummary
@@ -40,6 +41,26 @@ def test_empty_user_context_does_not_change_prompt(tmp_path: Path):
 
     assert context_suffix(ws) == ""
     assert append_context_to_prompt("base prompt", ws) == "base prompt"
+
+
+def test_prompt_builder_writes_large_user_context_manifest(tmp_path: Path):
+    ws = tmp_path / "ws"
+    (ws / "quality_reports").mkdir(parents=True)
+    (ws / "quality_reports" / "user_context.md").write_text(
+        "must keep the empirical claim caveated\n" + ("large context line\n" * 600)
+    )
+
+    prompt = (
+        PromptBuilder(stage="draft", workspace=ws)
+        .add_instruction("required", "/write-paper from spec", required=True)
+        .add_user_context(max_chars=1000)
+        .render()
+    )
+
+    manifest = ws / "quality_reports" / "sidecars" / "user_context_manifest.json"
+    assert manifest.exists()
+    assert "Large user context was summarized" in prompt
+    assert "must keep the empirical claim caveated" in prompt
 
 
 def test_uploaded_pdf_is_summarized_into_user_context(tmp_path: Path, monkeypatch):

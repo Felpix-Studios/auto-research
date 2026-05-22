@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from auto_research.claude_runner import require_clean_exit
+from auto_research.context_builder import PromptBuilder
 from auto_research.literature_downloads import download_lit_review_papers
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX, stage_output_contract
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stage_policy import runner_kwargs
-from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import emit_report_budget_warnings, write_validated_sidecar
 
 if TYPE_CHECKING:
@@ -96,7 +96,7 @@ def run(
         )
     attempt = 1
     while True:
-        prompt = _build_lit_review_prompt(state, budget, workspace, topic)
+        prompt = _build_lit_review_prompt(state, budget, workspace, topic, emit=emit)
         result = runner.run(
             prompt,
             workspace,
@@ -161,16 +161,21 @@ def _build_lit_review_prompt(
     budget: BudgetConfig,
     workspace: Path,
     topic: str | None = None,
+    emit: EventEmitter | None = None,
 ) -> str:
     topic = topic or state.gap_topic or "the project topic in quality_reports/project_spec_*.md"
-    prompt = (
+    builder = PromptBuilder(stage="lit_review", workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "lit_review_contract",
         f"/lit-review {topic}\n\n"
         f"{_effort_lit_review_contract(budget)}\n\n"
         f"{ARTIFACT_FIRST_SUFFIX}\n"
         f"{stage_output_contract('lit_review')}\n\n"
-        f"{budget.rigor_hint}."
+        f"{budget.rigor_hint}.",
+        required=True,
     )
-    return append_context_to_prompt(prompt, workspace)
+    builder.add_user_context()
+    return builder.render()
 
 
 def _emit_stage_retrying(
@@ -235,6 +240,19 @@ def _write_lit_review_manifest(
             "key_claims": _bullet_lines(text, limit=20),
             "evidence_gaps": _lines_containing(text, ("gap", "limitation", "future"), limit=20),
             "important_papers": _bib_keys_from_text(text, limit=80),
+            "major_literatures": _lines_containing(text, ("literature", "theme", "strand", "category"), limit=20),
+            "leading_identification_strategies": _lines_containing(
+                text,
+                ("identification", "difference-in-differences", "event study", "instrument", "regression discontinuity", "panel"),
+                limit=20,
+            ),
+            "common_datasets": _lines_containing(text, ("data", "dataset", "survey", "administrative", "cps", "acs", "ipums", "bls"), limit=20),
+            "empirical_design_risks": _lines_containing(
+                text,
+                ("risk", "threat", "limitation", "bias", "measurement", "endogeneity", "pre-trend", "placebo"),
+                limit=20,
+            ),
+            "policy_theory_contribution_options": _lines_containing(text, ("contribution", "policy", "theory", "framework"), limit=20),
         },
     )
     path = write_validated_sidecar(workspace, sidecar, emit=emit)

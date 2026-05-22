@@ -1,7 +1,12 @@
 import json
 from pathlib import Path
 
-from auto_research.context_builder import build_context
+from auto_research.context_builder import (
+    PromptBuilder,
+    build_context,
+    policy_for_stage,
+    write_registered_context_ledger,
+)
 
 
 def test_context_builder_hides_non_ok_analysis_outputs(tmp_path: Path):
@@ -71,3 +76,48 @@ def test_context_builder_preserves_draftable_degraded_analysis_outputs(tmp_path:
     assert "output/tables/caveated.tex" in context
     assert "scripts/R/analysis.R" in context
     assert "causal_credibility.json" in context
+
+
+def test_prompt_builder_enforces_updated_hard_limits_and_records_omissions(tmp_path: Path):
+    policy = policy_for_stage("analysis_backtrack")
+    assert policy.soft_target_chars == 25_000
+    assert policy.warning_limit_chars == 40_000
+    assert policy.hard_limit_chars == 50_000
+
+    builder = PromptBuilder(stage="analysis_backtrack", workspace=tmp_path)
+    builder.add_instruction("required", "/data-analysis source", required=True)
+    builder.add_context_section("large", "x" * (policy.hard_limit_chars + 1000), priority=90)
+
+    prompt = builder.render()
+    ledger = json.loads((tmp_path / "quality_reports" / "sidecars" / "context_ledger_analysis_backtrack.json").read_text())
+
+    assert prompt.startswith("/data-analysis source")
+    assert "x" * 100 not in prompt
+    assert ledger["hard_limit_chars"] == 50_000
+    assert ledger["omitted_sections"][0]["name"] == "large"
+
+
+def test_prompt_builder_deduplicates_same_hash_sections(tmp_path: Path):
+    builder = PromptBuilder(stage="draft", workspace=tmp_path)
+    builder.add_instruction("required", "/write-paper from spec", required=True)
+    builder.add_context_section("first", "same content", priority=10)
+    builder.add_context_section("second", "same   content", priority=20)
+
+    prompt = builder.render()
+    ledger = json.loads((tmp_path / "quality_reports" / "sidecars" / "context_ledger_draft.json").read_text())
+
+    assert prompt.count("same content") == 1
+    assert ledger["deduplicated_sections"][0]["name"] == "second"
+
+
+def test_registered_context_ledger_is_written_to_trace_dir(tmp_path: Path):
+    builder = PromptBuilder(stage="draft", workspace=tmp_path)
+    builder.add_instruction("required", "/write-paper from spec", required=True)
+    prompt = builder.render()
+    trace = tmp_path / "traces" / "run" / "0001_draft"
+    trace.mkdir(parents=True)
+
+    path = write_registered_context_ledger(prompt, trace)
+
+    assert path == trace / "context_ledger.json"
+    assert json.loads(path.read_text())["stage"] == "draft"

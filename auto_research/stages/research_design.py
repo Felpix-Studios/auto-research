@@ -6,11 +6,10 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from auto_research.context_builder import build_context
+from auto_research.context_builder import PromptBuilder, build_context_packet
 from auto_research.schemas import RESEARCH_DESIGN_SCHEMA
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stages import spec_writer
-from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import write_validated_sidecar
 
 if TYPE_CHECKING:
@@ -51,30 +50,9 @@ Return:
 
 Budget guidance: {rigor_hint}
 
-INITIAL TOPIC
----
-{topic}
----
-
-INITIAL SPEC
----
-{spec}
----
-
-PAPER SUMMARIES
----
-{summaries}
----
-
-LIT REVIEW REPORT
----
-{lit_review}
----
-
-COMPACT SIDECAR CONTEXT
----
-{sidecar_context}
----
+Use the validated context packet as the source of truth. Read the referenced
+canonical spec or lit-review report only if the packet lacks a field required
+by the structured output schema.
 """
 
 
@@ -85,7 +63,8 @@ def run(
     emit: EventEmitter,
 ) -> RunState:
     workspace = Path(state.workspace_path)
-    spec_path = _latest(workspace, "quality_reports/project_spec_*.md")
+    spec_writer.migrate_duplicate_specs(workspace, emit)
+    spec_path = spec_writer.latest_project_spec_path(workspace, state)
     lit_review_path = (
         workspace / state.lit_review_report_path
         if state.lit_review_report_path
@@ -96,15 +75,46 @@ def run(
     if not lit_review_path or not lit_review_path.exists():
         raise RuntimeError("research_design requires a lit_review_*.md report")
 
-    prompt = PROMPT.format(
+    builder = PromptBuilder(stage="research_design", workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "research_design_contract",
+        PROMPT.format(
         rigor_hint=budget.rigor_hint,
-        topic=state.gap_topic or state.research_idea or "(unspecified)",
-        spec=_read(spec_path, 30_000),
-        summaries=_read(workspace / "quality_reports" / "paper_summaries.md", 20_000),
-        lit_review=_read(lit_review_path, 20_000),
-        sidecar_context=build_context(workspace, "research_design", markdown_excerpt_chars=0),
+        ),
+        required=True,
     )
-    prompt = append_context_to_prompt(prompt, workspace)
+    builder.add_context_section(
+        "Initial Topic",
+        state.gap_topic or state.research_idea or "(unspecified)",
+        reason="selected research topic",
+        priority=5,
+        required=True,
+    )
+    builder.add_artifact_ref(spec_path.relative_to(workspace).as_posix(), kind="spec", reason="canonical project spec")
+    builder.add_artifact_ref(lit_review_path.relative_to(workspace).as_posix(), kind="lit_review", reason="full lit-review report")
+    packet = build_context_packet(workspace, "research_design", emit=emit)
+    if not packet.sections:
+        builder.add_context_section(
+            "Fallback Spec Excerpt",
+            _read(spec_path, 12_000),
+            source_path=spec_path.relative_to(workspace).as_posix(),
+            reason="spec manifest missing",
+            priority=40,
+        )
+        builder.add_context_section(
+            "Fallback Lit Review Excerpt",
+            _read(lit_review_path, 20_000),
+            source_path=lit_review_path.relative_to(workspace).as_posix(),
+            reason="lit review manifest missing",
+            priority=45,
+        )
+    else:
+        builder.add_context_packet(packet)
+    summaries = _read(workspace / "quality_reports" / "paper_summaries.md", 8_000)
+    if summaries:
+        builder.add_context_section("Paper Summaries Digest", summaries, source_path="quality_reports/paper_summaries.md", priority=50)
+    builder.add_user_context()
+    prompt = builder.render()
 
     try:
         design = runner.run_json(

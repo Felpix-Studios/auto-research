@@ -6,10 +6,10 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.context_builder import PromptBuilder
 from auto_research.json_utils import extract_first_json_object
 from auto_research.schemas import GAP_SCHEMA
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
-from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import write_validated_sidecar
 
 if TYPE_CHECKING:
@@ -66,14 +66,28 @@ def run(
             return _use_research_idea_as_topic(state, workspace, emit)
         raise RuntimeError("no usable paper summaries; refusing to produce empty gap report")
 
-    prompt = PROMPT.format(
-        n_papers=n_papers,
-        n_gaps=3,
-        summaries="\n\n".join(valid_summaries)[:60_000],
-        rigor_hint=budget.rigor_hint,
-        research_idea_seed=_research_idea_seed(state.research_idea),
+    builder = PromptBuilder(stage="gap_finder", workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "gap_finder_contract",
+        PROMPT.format(
+            n_papers=n_papers,
+            n_gaps=3,
+            summaries="Use the paper summaries digest below.",
+            rigor_hint=budget.rigor_hint,
+            research_idea_seed=_research_idea_seed(state.research_idea),
+        ),
+        required=True,
     )
-    prompt = append_context_to_prompt(prompt, workspace)
+    builder.add_context_section(
+        "Paper Summaries Digest",
+        "\n\n".join(valid_summaries)[:60_000],
+        source_path="quality_reports/paper_summaries.md",
+        reason="input paper summaries for gap selection",
+        priority=20,
+        required=True,
+    )
+    builder.add_user_context()
+    prompt = builder.render()
     data = runner.run_json(
         prompt,
         workspace,

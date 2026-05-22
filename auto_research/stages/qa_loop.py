@@ -10,13 +10,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from auto_research.claude_runner import TransientStageError
-from auto_research.context_builder import build_context, sidecar_hash
+from auto_research.context_builder import PromptBuilder, build_context_packet, sidecar_hash
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX, stage_output_contract
 from auto_research.schemas import REVIEW_TRIAGE_SCHEMA
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stage_policy import runner_kwargs
 from auto_research.stages import analysis, data_acquirer, data_resolver
-from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import emit_report_budget_warnings, write_validated_sidecar
 
 if TYPE_CHECKING:
@@ -179,10 +178,15 @@ def run(
         rel = revision_source.relative_to(workspace)
         before_revision_hash = _file_hash(workspace / paper_rel)
         before_revision_reports = _snapshot(workspace, "quality_reports/revision_summary_*.md")
-        rev_prompt = append_context_to_prompt(
+        rev_builder = PromptBuilder(stage="revise_paper", workspace=workspace, emit=emit)
+        rev_builder.add_instruction(
+            "revise_paper_contract",
             f"/revise-paper {rel}\n\n{REVISE_SUFFIX}\n\n{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('revise_paper')}",
-            workspace,
+            required=True,
         )
+        rev_builder.add_context_packet(build_context_packet(workspace, "revise_paper", emit=emit))
+        rev_builder.add_user_context()
+        rev_prompt = rev_builder.render()
         rev = runner.run(
             rev_prompt,
             workspace,
@@ -352,10 +356,15 @@ def _run_quality_gate(
     paper_rel: str,
     round_idx: int,
 ) -> tuple[Path | None, int | None, int | None]:
-    qg_prompt = append_context_to_prompt(
+    builder = PromptBuilder(stage="quality_gate", workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "quality_gate_contract",
         f"/quality-gate {paper_rel}\n\n{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('quality_gate')}",
-        workspace,
+        required=True,
     )
+    builder.add_context_packet(build_context_packet(workspace, "quality_gate", emit=emit))
+    builder.add_user_context()
+    qg_prompt = builder.render()
     qg_before = _snapshot(workspace, "quality_reports/quality_gate_*.md")
     qg = runner.run(qg_prompt, workspace, emit=emit, stage=f"quality_gate_r{round_idx}", **runner_kwargs("quality_gate"))
     if qg.exit_code != 0:
@@ -372,18 +381,22 @@ def _run_review_paper(
     paper_rel: str,
     round_idx: int,
 ) -> tuple[Path | None, int | None]:
-    rv_prompt = append_context_to_prompt(
+    builder = PromptBuilder(stage="review_paper", workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "review_paper_contract",
         (
             f"/review-paper {paper_rel}\n\n"
-            "Use the compact sidecar context below as the source of truth for data, analysis outputs, and caveats.\n"
-            f"{build_context(workspace, 'manuscript_review_loop', markdown_excerpt_chars=1000)}\n\n"
+            "Use the compact factual guardrails below to check support for claims without treating project history as a substitute for reading the manuscript.\n"
             f"Also write `quality_reports/review_triage_round_{round_idx}.json` with keys "
             "quality_score, fatal_flaws_count, requires_new_data, requires_new_analysis, "
             "revision_needed, caveats, and reasoning.\n\n"
             f"{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('review_paper')}"
         ),
-        workspace,
+        required=True,
     )
+    builder.add_context_packet(build_context_packet(workspace, "review_paper", emit=emit))
+    builder.add_user_context()
+    rv_prompt = builder.render()
     rv_before = _snapshot(workspace, "quality_reports/paper_review_*.md")
     rv = runner.run(
         rv_prompt,

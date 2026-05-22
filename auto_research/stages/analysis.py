@@ -17,13 +17,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from auto_research.context_builder import build_context
+from auto_research.context_builder import PromptBuilder, build_context_packet
 from auto_research.events import EventDetail
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX, stage_output_contract
 from auto_research.schemas import R_REVIEW_SUMMARY_SCHEMA
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stage_policy import runner_kwargs
-from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import emit_report_budget_warnings, write_validated_sidecar
 
 _INTERNAL_OUTPUT_FILES = {
@@ -279,12 +278,14 @@ def _analysis_prompt(
     round_idx: int,
     extra_context: str | None,
 ) -> str:
-    selection = _read(workspace / state.data_selection_path, 12_000) if state.data_selection_path else ""
-    finder = _read(workspace / state.data_finder_report_path, 8_000) if state.data_finder_report_path else ""
-    sidecar_context = build_context(workspace, "analysis_loop", markdown_excerpt_chars=1000)
     source = state.data_source or "the dataset recommended by `/data-finder`"
-    analysis_goal = _extract_analysis_goal(selection) or state.gap_topic or "the project analysis goal"
-    prompt = f"""/data-analysis {source}
+    selection_digest = _selection_digest(workspace / state.data_selection_path) if state.data_selection_path else ""
+    analysis_goal = _extract_analysis_goal(selection_digest) or state.gap_topic or "the project analysis goal"
+    stage = "analysis_backtrack" if extra_context else "analysis_loop"
+    builder = PromptBuilder(stage=stage, workspace=workspace)
+    builder.add_instruction(
+        "analysis_contract",
+        f"""/data-analysis {source}
 
 Use R. Do not ask language-selection questions.
 Use the `/data-finder` recommended dataset and R ingest recipe.
@@ -317,25 +318,25 @@ Round: {round_idx}
 Budget guidance: {budget.rigor_hint}
 {ARTIFACT_FIRST_SUFFIX}
 {stage_output_contract('analysis_backtrack' if extra_context else 'analysis_loop')}
-
-DATA SELECTION
----
-{selection}
----
-
-COMPACT SIDECAR CONTEXT
----
-{sidecar_context}
----
-
-DATA-FINDER REPORT
----
-{finder}
----
-"""
+""",
+        required=True,
+    )
+    if selection_digest:
+        builder.add_context_section(
+            "Data Selection Digest",
+            selection_digest,
+            source_path=state.data_selection_path,
+            reason="single authoritative data-selection representation",
+            priority=15,
+            required=True,
+        )
+    packet = build_context_packet(workspace, stage)
+    if packet.sections:
+        builder.add_context_packet(packet)
+    if state.data_finder_report_path:
+        builder.add_artifact_ref(state.data_finder_report_path, kind="data_finder_report", reason="full report available for ingest nuance if digest is insufficient")
     if extra_context:
-        prompt += (
-            "\nREPAIR INSTRUCTIONS\n---\n"
+        repair_text = (
             "This is a repair round. Prioritize fixing every Critical and High issue below. "
             "Edit the R scripts, rerun the run-all script, and regenerate outputs. "
             "If the issue is an identification or causal-credibility blocker, repair by "
@@ -348,10 +349,17 @@ DATA-FINDER REPORT
             "fabricate, simulate, synthesize, mock, or create placeholder empirical data. "
             "If real data cannot be used, leave the analysis unsupported rather than producing "
             "synthetic estimates.\n\n"
-            + extra_context[:15_000]
-            + "\n---\n"
+            + _repair_delta(extra_context)
         )
-    return append_context_to_prompt(prompt, workspace)
+        builder.add_context_section(
+            "Repair Delta",
+            repair_text,
+            reason="structured issue delta for analysis backtrack",
+            priority=25,
+            required=True,
+        )
+    builder.add_user_context()
+    return builder.render()
 
 
 def _needs_host_execution(
@@ -366,6 +374,60 @@ def _needs_host_execution(
     if require_regenerated and not _changed_after(outputs, before_outputs):
         return True
     return False
+
+
+def _selection_digest(path: Path, limit: int = 16_000) -> str:
+    if not path.exists():
+        return ""
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+    except json.JSONDecodeError:
+        return path.read_text(errors="replace")[:limit]
+    if not isinstance(data, dict):
+        return path.read_text(errors="replace")[:limit]
+    keep = {
+        "data_available",
+        "automatable",
+        "best_dataset",
+        "access_type",
+        "source_url_or_path",
+        "analysis_goal",
+        "reasoning",
+        "required_sources",
+        "fallback_candidates",
+        "source_kind",
+        "ipums_extract_request",
+    }
+    compact = {key: data[key] for key in keep if key in data and data[key] not in (None, "", [], {})}
+    return json.dumps(compact, indent=2, sort_keys=True)[:limit]
+
+
+def _repair_delta(text: str, limit: int = 18_000) -> str:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = None
+    if isinstance(data, dict):
+        keep = {
+            "issues",
+            "failure_class",
+            "allows_draft",
+            "recommended_disposition",
+            "requires_new_data",
+            "requires_new_analysis",
+            "reasoning",
+            "message",
+        }
+        return json.dumps({k: data[k] for k in keep if k in data}, indent=2, sort_keys=True)[:limit]
+    lines: list[str] = []
+    needles = ("critical", "high", "issue", "failure", "blocker", "rerun", "draft", "identification", "provenance")
+    for line in text.splitlines():
+        lower = line.lower()
+        if any(needle in lower for needle in needles) or line.strip().startswith(("-", "*", "#")):
+            lines.append(line)
+        if sum(len(x) + 1 for x in lines) >= limit:
+            break
+    return ("\n".join(lines).strip() or text[:limit])[:limit]
 
 
 def _run_generated_analysis(workspace: Path, emit: EventEmitter) -> None:
@@ -873,28 +935,34 @@ def _run_r_review(
     round_idx: int,
     extra_context: str | None,
 ) -> Path:
-    prompt = "/review-r all\n\nReview every R script in `scripts/R/` and the analysis outputs. "
-    prompt += "Classify findings as Critical, High, Medium, or Low. "
-    prompt += (
+    builder = PromptBuilder(stage="review_r", workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "review_r_contract",
+        "/review-r all\n\n"
+        "Review only the referenced R scripts, run-all script, logs, provenance, diagnostics, tables, and figures unless a referenced artifact is missing or inconsistent. "
+        "Classify findings as Critical, High, Medium, or Low. "
         "For each Critical or High issue, classify the issue category as one of "
         "execution, data_provenance, identification, manuscript_handoff, artifact_size, "
         "style, or other. Treat failed causal credibility diagnostics, unsupported "
         "causal language, missing pretrend/placebo evidence, weak-IV evidence, or an "
         "unidentified estimand as identification issues. "
-    )
-    prompt += "Write a report to `quality_reports/<slug>_r_review.md`. "
-    prompt += (
+        "Write a report to `quality_reports/<slug>_r_review.md`. "
         f"Also write a machine-readable summary to "
         f"`quality_reports/r_review_summary_round_{round_idx}.json` with keys "
         "critical_count, high_count, medium_count, low_count, requires_rerun, issues, and reasoning. "
         "Each issue should include severity, summary, category, transient, allows_draft, "
         "requires_new_data, requires_new_analysis, and recommended_disposition when known. "
+        + budget.rigor_hint
+        + ".\n\n"
+        + ARTIFACT_FIRST_SUFFIX
+        + stage_output_contract("review_r"),
+        required=True,
     )
-    prompt += budget.rigor_hint + "."
-    prompt += "\n\n" + ARTIFACT_FIRST_SUFFIX + stage_output_contract("review_r")
+    builder.add_context_packet(build_context_packet(workspace, "review_r", emit=emit))
     if extra_context:
-        prompt += "\n\nRelevant context:\n---\n" + extra_context[:15_000] + "\n---\n"
-    prompt = append_context_to_prompt(prompt, workspace)
+        builder.add_context_section("Review Delta", _repair_delta(extra_context), priority=35)
+    builder.add_user_context()
+    prompt = builder.render()
     before = _snapshot(workspace, "quality_reports/*_r_review.md")
     result = runner.run(prompt, workspace, emit=emit, stage=f"review_r_r{round_idx}", **runner_kwargs("review_r"))
     if result.exit_code != 0:

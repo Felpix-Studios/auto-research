@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from enum import StrEnum
@@ -268,6 +269,8 @@ def load_stage_plugin_context(
     bundle: PluginBundleInfo,
     stage: str | None,
     provider_mode: str | None = None,
+    *,
+    context_mode: str | None = None,
 ) -> StagePluginContext:
     canonical = canonical_stage(stage)
     rel_paths = STAGE_PLUGIN_MAP.get(canonical, [])
@@ -275,12 +278,23 @@ def load_stage_plugin_context(
     agents = [p for p in rel_paths if p.startswith("agents/")]
     rules = [p for p in rel_paths if p.startswith("rules/")]
     templates = [p for p in rel_paths if p.startswith("templates/")]
+    mode = (context_mode or os.environ.get("AUTO_RESEARCH_PLUGIN_CONTEXT_MODE") or "digest").strip().lower()
     sections: list[str] = [_noninteractive_adapter(provider_mode)]
-    for rel in rel_paths:
-        path = bundle.root / rel
-        if not path.exists():
-            continue
-        sections.append(f"## {rel}\n\n{path.read_text(errors='replace').strip()}")
+    if mode == "full":
+        for rel in rel_paths:
+            path = bundle.root / rel
+            if not path.exists():
+                continue
+            sections.append(f"## {rel}\n\n{path.read_text(errors='replace').strip()}")
+    else:
+        sections.append(
+            "## Compact Plugin Contract Digest\n\n"
+            + json.dumps(
+                _plugin_contract_digest(bundle, canonical, rel_paths),
+                indent=2,
+                sort_keys=True,
+            )
+        )
     prompt_text = (
         "Use the canonical bundled Social Science Research plugin as the workflow "
         "contract for this AutoResearch stage. Artifact paths and required outputs "
@@ -295,6 +309,76 @@ def load_stage_plugin_context(
         template_paths=templates,
         prompt_text=prompt_text,
     )
+
+
+def _plugin_contract_digest(bundle: PluginBundleInfo, stage: str, rel_paths: list[str]) -> dict[str, Any]:
+    docs: list[dict[str, Any]] = []
+    allowed_reads: set[str] = set()
+    allowed_writes: set[str] = set()
+    required_outputs: set[str] = set()
+    forbidden_behaviors: set[str] = set()
+    for rel in rel_paths:
+        path = bundle.root / rel
+        if not path.exists():
+            continue
+        text = path.read_text(errors="replace")
+        facts = _extract_contract_facts(text)
+        docs.append(
+            {
+                "path": rel,
+                "sha256": _hash_file(path),
+                "summary": facts["summary"],
+            }
+        )
+        allowed_reads.update(facts["reads"])
+        allowed_writes.update(facts["writes"])
+        required_outputs.update(facts["outputs"])
+        forbidden_behaviors.update(facts["forbidden"])
+    return {
+        "schema_version": 1,
+        "stage": stage,
+        "tree_hash": bundle.tree_hash,
+        "context_mode": "digest",
+        "documents": docs,
+        "allowed_reads": sorted(allowed_reads),
+        "allowed_writes": sorted(allowed_writes),
+        "required_outputs": sorted(required_outputs),
+        "forbidden_behaviors": sorted(forbidden_behaviors),
+        "debug_full_context": "Set AUTO_RESEARCH_PLUGIN_CONTEXT_MODE=full to inject complete skill/agent/rule text.",
+    }
+
+
+def _extract_contract_facts(text: str) -> dict[str, Any]:
+    reads: set[str] = set()
+    writes: set[str] = set()
+    outputs: set[str] = set()
+    forbidden: set[str] = set()
+    summary: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        lower = line.lower()
+        if not line:
+            continue
+        if len(summary) < 8 and (
+            line.startswith("#")
+            or lower.startswith(("description:", "save", "write", "reads:", "writes:", "input:", "output:"))
+        ):
+            summary.append(line[:300])
+        paths = re.findall(r"`([^`]*(?:quality_reports|output|scripts|manuscripts|references|Bibliography_base\.bib)[^`]*)`", line)
+        if "read" in lower or "input" in lower:
+            reads.update(paths)
+        if "write" in lower or "save" in lower or "output" in lower:
+            writes.update(paths)
+            outputs.update(paths)
+        if "do not" in lower or "never" in lower or "must not" in lower:
+            forbidden.add(line[:300])
+    return {
+        "summary": summary,
+        "reads": reads,
+        "writes": writes,
+        "outputs": outputs,
+        "forbidden": forbidden,
+    }
 
 
 def canonical_stage(stage: str | None) -> str:
@@ -418,6 +502,14 @@ def _read_json(path: Path) -> Any:
         return json.loads(path.read_text())
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _hash_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _noninteractive_adapter(provider_mode: str | None) -> str:

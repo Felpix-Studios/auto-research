@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from auto_research.context_builder import write_registered_context_ledger
 from auto_research.plugin_bundle import PluginBundleInfo
 from auto_research.runners.base import (
     ProviderMode,
@@ -167,6 +168,7 @@ class DirectAPIRunner(BasicProfileMixin, TraceMixin):
         prompt_path = trace_path = None
         if trace_dir is not None:
             (trace_dir / "prompt.md").write_text(prompt)
+            write_registered_context_ledger(prompt, trace_dir)
             prompt_path = (trace_dir / "prompt.md").relative_to(workspace).as_posix()
             trace_path = trace_dir.relative_to(workspace).as_posix()
         self._emit_started(

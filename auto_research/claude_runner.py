@@ -30,6 +30,7 @@ from auto_research.claude_profiles import (
     structured_ingest,
     structured_reasoning,
 )
+from auto_research.context_builder import write_registered_context_ledger
 from auto_research.events import EventDetail, utcnow_iso
 from auto_research.json_utils import extract_first_json_object
 from auto_research.plugin_bundle import (
@@ -603,6 +604,7 @@ class ClaudeRunner:
         trace_path = ""
         if trace_dir is not None:
             (trace_dir / "prompt.md").write_text(prompt)
+            write_registered_context_ledger(prompt, trace_dir)
             prompt_path = (trace_dir / "prompt.md").relative_to(workspace).as_posix()
             trace_path = trace_dir.relative_to(workspace).as_posix()
         started_at_iso = utcnow_iso()

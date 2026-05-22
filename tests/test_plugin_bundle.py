@@ -80,5 +80,21 @@ def test_stage_context_uses_canonical_claude_bundle():
     assert "skills/data-analysis/SKILL.md" in context.prompt_text
     assert "rules/r-code-conventions.md" in context.prompt_text
     assert "agents/r-reviewer.md" in context.prompt_text
+    assert "Compact Plugin Contract Digest" in context.prompt_text
     assert "AutoResearch Noninteractive Adapter" in context.prompt_text
     assert context.skill_paths == ["skills/data-analysis/SKILL.md", "skills/review-r/SKILL.md"]
+
+
+def test_stage_context_full_mode_injects_skill_text():
+    bundle = resolve_plugin_bundle("bundled")
+
+    context = load_stage_plugin_context(
+        bundle,
+        "analysis_loop",
+        provider_mode="openai_api",
+        context_mode="full",
+    )
+
+    assert "Compact Plugin Contract Digest" not in context.prompt_text
+    assert "## skills/data-analysis/SKILL.md" in context.prompt_text
+    assert "## agents/r-reviewer.md" in context.prompt_text

@@ -7,7 +7,7 @@ from auto_research.claude_runner import ClaudeResult
 from auto_research.events import EventEmitter
 from auto_research.schemas import DATA_SELECTION_SCHEMA
 from auto_research.stage_policy import CLAUDE_IDLE_TIMEOUT_S
-from auto_research.stages import data_acquirer, lit_review
+from auto_research.stages import analysis, data_acquirer, lit_review
 from auto_research.state import RunState
 
 
@@ -81,6 +81,85 @@ def test_data_finder_prompt_contains_bounded_contract_and_retry_modes(tmp_path: 
     assert "Retry mode: prior data-finder attempt" in second
     assert "Recovery mode: complete the required data-selection decision" in third
     assert "reviewer concern" in third
+
+
+def test_data_finder_omits_spec_markdown_when_spec_manifest_present(tmp_path: Path):
+    quality = tmp_path / "quality_reports"
+    sidecars = quality / "sidecars"
+    specs = quality / "specs"
+    sidecars.mkdir(parents=True)
+    specs.mkdir(parents=True)
+    spec_body = "# Spec\n\nUNIQUE FULL SPEC BODY SHOULD NOT BE INJECTED\n"
+    (specs / "project_spec_topic.md").write_text(spec_body)
+    (sidecars / "spec_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "sidecar_type": "spec_manifest",
+                "stage": "research_design",
+                "status": "ok",
+                "source_markdown": "quality_reports/specs/project_spec_topic.md",
+                "payload": {
+                    "research_question": "Does X affect Y?",
+                    "research_track": "empirical",
+                    "scope_constraints": {"geography": "US"},
+                },
+            }
+        )
+        + "\n"
+    )
+
+    prompt = data_acquirer._build_data_finder_prompt(
+        _state(tmp_path),
+        get_budget("fast-and-dirty"),
+        tmp_path,
+        extra_context=None,
+        attempt=1,
+    )
+
+    assert "Does X affect Y?" in prompt
+    assert "UNIQUE FULL SPEC BODY SHOULD NOT BE INJECTED" not in prompt
+
+
+def test_analysis_prompt_has_single_data_selection_representation(tmp_path: Path):
+    quality = tmp_path / "quality_reports"
+    sidecars = quality / "sidecars"
+    quality.mkdir(parents=True)
+    sidecars.mkdir()
+    selection = {
+        "data_available": True,
+        "automatable": True,
+        "best_dataset": "Test data",
+        "access_type": "public_download",
+        "source_url_or_path": "https://example.com/data.csv",
+        "analysis_goal": "Estimate the wage effect.",
+        "reasoning": "Use real data.",
+        "required_sources": [],
+    }
+    (quality / "data_selection_topic.json").write_text(json.dumps(selection))
+    (quality / "data_exploration_topic.md").write_text("UNIQUE DATA FINDER REPORT BODY")
+    (sidecars / "data_selection_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "sidecar_type": "data_selection_manifest",
+                "stage": "data_finder",
+                "status": "ok",
+                "payload": selection,
+            }
+        )
+        + "\n"
+    )
+    state = _state(tmp_path)
+    state.data_selection_path = "quality_reports/data_selection_topic.json"
+    state.data_finder_report_path = "quality_reports/data_exploration_topic.md"
+    state.data_source = "https://example.com/data.csv"
+
+    prompt = analysis._analysis_prompt(state, tmp_path, get_budget("fast-and-dirty"), 1, None)
+
+    assert prompt.count("Estimate the wage effect.") >= 1
+    assert "UNIQUE DATA FINDER REPORT BODY" not in prompt
+    assert "Data Selection Digest" in prompt
 
 
 def test_data_selection_schema_accepts_required_source_contract():

@@ -6,11 +6,11 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.context_builder import PromptBuilder, build_context_packet
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX, stage_output_contract
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stage_policy import runner_kwargs
 from auto_research.stages.render_pdf import PDFRenderResult, compile_manuscript_pdf
-from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import emit_report_budget_warnings, write_validated_sidecar
 
 if TYPE_CHECKING:
@@ -37,6 +37,19 @@ LATEX_REPAIR_SUFFIX = (
 )
 
 
+def _build_revise_prompt(workspace: Path, emit: EventEmitter | None, report_rel: str, stage: str) -> str:
+    builder = PromptBuilder(stage=stage, workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "revise_paper_contract",
+        f"/revise-paper {report_rel}\n\n"
+        f"{REVISE_PROOFREAD_SUFFIX}\n\n{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('revise_paper')}",
+        required=True,
+    )
+    builder.add_context_packet(build_context_packet(workspace, "revise_paper", emit=emit))
+    builder.add_user_context()
+    return builder.render()
+
+
 def proofread_revise(
     state: RunState,
     runner: ClaudeRunner,
@@ -48,13 +61,7 @@ def proofread_revise(
         raise RuntimeError("no manuscript_path in state; draft stage incomplete")
     report = _run_proofread(state, runner, emit, workspace, stage="proofread_initial")
     if report is not None:
-        prompt = append_context_to_prompt(
-            (
-                f"/revise-paper {report.relative_to(workspace)}\n\n"
-                f"{REVISE_PROOFREAD_SUFFIX}\n\n{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('revise_paper')}"
-            ),
-            workspace,
-        )
+        prompt = _build_revise_prompt(workspace, emit, report.relative_to(workspace).as_posix(), "revise_paper")
         before_hash = _file_hash(workspace / state.manuscript_path)
         before_revision_reports = _snapshot_revision_summaries(workspace)
         result = runner.run(prompt, workspace, emit=emit, stage="revise_proofread", **runner_kwargs("revise_paper"))
@@ -125,13 +132,7 @@ def final_polish(
         # only generated a report and never acted on it, so the final .tex was
         # missing fixes the proofreader had explicitly flagged. Now we run
         # /revise-paper with the report as input.
-        prompt = append_context_to_prompt(
-            (
-                f"/revise-paper {report.relative_to(workspace)}\n\n"
-                f"{REVISE_PROOFREAD_SUFFIX}\n\n{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('revise_paper')}"
-            ),
-            workspace,
-        )
+        prompt = _build_revise_prompt(workspace, emit, report.relative_to(workspace).as_posix(), "revise_paper")
         before_hash = _file_hash(workspace / state.manuscript_path)
         before_revision_reports = _snapshot_revision_summaries(workspace)
         result = runner.run(prompt, workspace, emit=emit, stage="revise_proofread_final", **runner_kwargs("revise_paper"))
@@ -174,7 +175,10 @@ def final_polish(
                 ),
             )
 
-    vb_prompt = append_context_to_prompt("/validate-bib", workspace)
+    vb_builder = PromptBuilder(stage="proofread", workspace=workspace, emit=emit)
+    vb_builder.add_instruction("validate_bib_contract", "/validate-bib", required=True)
+    vb_builder.add_user_context()
+    vb_prompt = vb_builder.render()
     vb = runner.run(vb_prompt, workspace, emit=emit, stage="validate_bib", **runner_kwargs("validate_bib"))
     if vb.exit_code != 0:
         emit.emit("info", stage="validate_bib", message=f"validate-bib exited {vb.exit_code}; continuing")
@@ -324,7 +328,11 @@ def _latex_repair_prompt(
         "```\n\n"
         f"{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('revise_paper')}"
     )
-    return append_context_to_prompt(prompt, workspace)
+    builder = PromptBuilder(stage="final_polish", workspace=workspace)
+    builder.add_instruction("latex_repair_contract", prompt, required=True)
+    builder.add_context_packet(build_context_packet(workspace, "final_polish"))
+    builder.add_user_context()
+    return builder.render()
 
 
 def _read_failure_report_excerpt(workspace: Path, failure_report: str, limit: int = 12000) -> str:
@@ -437,10 +445,15 @@ def _run_proofread(
     if not paper_rel:
         return None
     before = _snapshot_proofread(workspace)
-    pr_prompt = append_context_to_prompt(
+    builder = PromptBuilder(stage="proofread", workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "proofread_contract",
         f"/proofread {paper_rel}\n\n{ARTIFACT_FIRST_SUFFIX}{stage_output_contract('proofread')}",
-        workspace,
+        required=True,
     )
+    builder.add_context_packet(build_context_packet(workspace, "proofread", emit=emit))
+    builder.add_user_context()
+    pr_prompt = builder.render()
     pr = runner.run(pr_prompt, workspace, emit=emit, stage=stage, **runner_kwargs("proofread"))
     if pr.exit_code != 0:
         emit.emit("info", stage=stage, message=f"proofread exited {pr.exit_code}; continuing")

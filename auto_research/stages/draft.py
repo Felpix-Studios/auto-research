@@ -7,11 +7,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from auto_research.claude_runner import require_clean_exit
-from auto_research.context_builder import build_context
+from auto_research.context_builder import PromptBuilder, build_context_packet
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope, load_sidecar
 from auto_research.stage_policy import runner_kwargs
-from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import write_validated_sidecar
 
 if TYPE_CHECKING:
@@ -45,19 +44,24 @@ def run(
             message="drafting without clean empirical analysis; empirical claims must be caveated",
         )
     track_suffix = _track_suffix(state, workspace, draft_disposition)
-    compact_context = build_context(workspace, "draft", markdown_excerpt_chars=1500)
-    prompt = (
+    builder = PromptBuilder(stage="draft", workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "draft_contract",
         f"/write-paper from spec\n\n{BYPASS_SUFFIX}\n\n{track_suffix}\n\n"
-        f"{budget.rigor_hint}.\n\n{ARTIFACT_FIRST_SUFFIX}"
+        f"{budget.rigor_hint}.\n\n{ARTIFACT_FIRST_SUFFIX}",
+        required=True,
     )
-    if compact_context:
-        prompt += (
-            "\n\nUse this compact validated context as the source of truth for factual claims. "
-            "Use the referenced Markdown paths for nuance only when needed.\n---\n"
-            + compact_context
-            + "\n---"
+    packet = build_context_packet(workspace, "draft", emit=emit)
+    if packet.sections:
+        builder.add_context_section(
+            "Draft Context Instructions",
+            "Use this compact validated context as the source of truth for factual claims. Use referenced Markdown paths for nuance only when needed.",
+            priority=8,
+            required=True,
         )
-    prompt = append_context_to_prompt(prompt, workspace)
+        builder.add_context_packet(packet)
+    builder.add_user_context()
+    prompt = builder.render()
     before = _snapshot_manuscripts(workspace)
     result = runner.run(
         prompt,

@@ -8,14 +8,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from auto_research.claude_runner import require_clean_exit
-from auto_research.context_builder import build_context
+from auto_research.context_builder import PromptBuilder, build_context_packet
 from auto_research.data_sources.ipums_catalog import format_prompt_catalog
+from auto_research.json_utils import extract_first_json_object
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX, stage_output_contract
 from auto_research.schemas import DATA_SELECTION_SCHEMA
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope
 from auto_research.stage_policy import runner_kwargs
 from auto_research.stages import spec_writer
-from auto_research.user_context import append_context_to_prompt
 from auto_research.validators import emit_report_budget_warnings, write_validated_sidecar
 
 if TYPE_CHECKING:
@@ -197,6 +197,7 @@ def run(
             workspace,
             extra_context=extra_context,
             attempt=attempt,
+            emit=emit,
         )
         result = runner.run(
             prompt,
@@ -318,24 +319,37 @@ def _build_data_finder_prompt(
     *,
     extra_context: str | None,
     attempt: int,
+    emit: EventEmitter | None = None,
 ) -> str:
-    prompt = "/data-finder from spec\n\n" + DATA_FINDER_SUFFIX.format(
-        bounded_contract=DATA_FINDER_BOUNDED_CONTRACT,
-        artifact_suffix=ARTIFACT_FIRST_SUFFIX,
+    stage = "data_finder_backtrack" if attempt > 1 or extra_context else "data_finder"
+    builder = PromptBuilder(stage=stage, workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "data_finder_contract",
+        "/data-finder from spec\n\n"
+        + DATA_FINDER_SUFFIX.format(
+            bounded_contract=DATA_FINDER_BOUNDED_CONTRACT,
+            artifact_suffix=ARTIFACT_FIRST_SUFFIX,
+        )
+        + stage_output_contract(stage),
+        required=True,
     )
-    prompt += stage_output_contract("data_finder")
-    sidecar_context = build_context(workspace, "data_finder", markdown_excerpt_chars=2000)
-    if sidecar_context:
-        prompt += "\n\nCOMPACT SIDECAR CONTEXT\n---\n" + sidecar_context + "\n---\n"
+    packet = build_context_packet(workspace, stage, emit=emit)
+    if packet.sections:
+        builder.add_context_packet(packet)
     if attempt == 2:
-        prompt += "\n\n" + DATA_FINDER_RETRY_PROMPT
+        builder.add_context_section("Retry Mode", DATA_FINDER_RETRY_PROMPT, priority=30, required=True)
     elif attempt >= 3:
-        prompt += "\n\n" + DATA_FINDER_RECOVERY_PROMPT
+        builder.add_context_section("Recovery Mode", DATA_FINDER_RECOVERY_PROMPT, priority=30, required=True)
     if extra_context:
-        prompt += "\nReviewer/backtrack context:\n---\n" + extra_context[:8_000] + "\n---\n"
-    prompt += "\n" + DATA_FINDER_BUDGET_GUIDANCE
-    prompt += "\n" + budget.rigor_hint + "."
-    return append_context_to_prompt(prompt, workspace)
+        builder.add_context_section(
+            "Reviewer Backtrack Delta",
+            extra_context,
+            reason="specific resolver/reviewer concern for data-finder retry",
+            priority=35,
+        )
+    builder.add_context_section("Data Finder Budget Guidance", DATA_FINDER_BUDGET_GUIDANCE + "\n" + budget.rigor_hint + ".", priority=10, required=True)
+    builder.add_user_context()
+    return builder.render()
 
 
 def _try_finish_data_finder_outputs(
@@ -413,16 +427,37 @@ def _select_data(
                 return _normalize_selection(data, state)
         except json.JSONDecodeError:
             pass
-    spec_path = _latest(workspace, "quality_reports/specs/project_spec_*.md") or _latest(
-        workspace, "quality_reports/project_spec_*.md"
+    report_selection = _selection_from_report(report, state, emit)
+    if report_selection is not None:
+        return report_selection
+    spec_path = spec_writer.latest_project_spec_path(workspace, state)
+    builder = PromptBuilder(stage="data_selection", workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "data_selection_schema_contract",
+        SELECTION_PROMPT.format(
+            spec="Use the canonical spec digest and artifact reference below.",
+            report="Use the candidate snippets below.",
+            extra_context="Use the failure delta below if present.",
+        )
+        + "\n"
+        + budget.rigor_hint
+        + ".",
+        required=True,
     )
-    prompt = SELECTION_PROMPT.format(
-        spec=_read(spec_path, 30_000) if spec_path else "",
-        report=_read(report, 25_000),
-        extra_context=(extra_context or "")[:8_000],
+    builder.add_context_packet(build_context_packet(workspace, "data_selection", emit=emit))
+    if spec_path:
+        builder.add_artifact_ref(spec_path.relative_to(workspace).as_posix(), kind="spec", reason="canonical spec for data selection")
+    builder.add_context_section(
+        "Data Finder Candidate Snippets",
+        _candidate_snippets(report),
+        source_path=report.relative_to(workspace).as_posix(),
+        reason="bounded data-finder report snippets for structured fallback",
+        priority=40,
     )
-    prompt += "\n" + budget.rigor_hint + "."
-    prompt = append_context_to_prompt(prompt, workspace)
+    if extra_context:
+        builder.add_context_section("Data Selection Failure Delta", extra_context, priority=45)
+    builder.add_user_context()
+    prompt = builder.render()
     try:
         data = runner.run_json(
             prompt,
@@ -445,6 +480,72 @@ def _newest_data_selection_sidecar(workspace: Path, report: Path) -> Path | None
     )
     after_report = [p for p in candidates if p.stat().st_mtime_ns >= report.stat().st_mtime_ns]
     return after_report[-1] if after_report else None
+
+
+def _selection_from_report(report: Path, state: RunState, emit: EventEmitter | None) -> dict | None:
+    text = report.read_text(errors="replace")
+    try:
+        data = extract_first_json_object(text)
+    except ValueError:
+        return None
+    if not _valid_data_selection(data):
+        return None
+    if emit is not None:
+        emit.emit(
+            "info",
+            stage="data_selection",
+            message="extracted structured data selection directly from data-finder report",
+            output_files=[report.relative_to(Path(state.workspace_path)).as_posix()],
+        )
+    return _normalize_selection(data, state)
+
+
+def _candidate_snippets(report: Path, limit: int = 18_000) -> str:
+    text = report.read_text(errors="replace")
+    lines = []
+    include_next = 0
+    needles = (
+        "candidate",
+        "recommended",
+        "dataset",
+        "source",
+        "url",
+        "access",
+        "required_sources",
+        "analysis_goal",
+        "ingest",
+        "fallback",
+    )
+    for line in text.splitlines():
+        stripped = line.strip()
+        lower = stripped.lower()
+        if any(needle in lower for needle in needles) or stripped.startswith(("#", "|", "- ")):
+            lines.append(line)
+            include_next = 2
+        elif include_next > 0:
+            lines.append(line)
+            include_next -= 1
+        if sum(len(x) + 1 for x in lines) >= limit:
+            break
+    snippet = "\n".join(lines).strip()
+    return snippet[:limit] if snippet else text[:limit]
+
+
+def _ingest_recipe_from_report(report: Path, limit: int = 4000) -> str:
+    text = report.read_text(errors="replace")
+    lines: list[str] = []
+    include = False
+    for line in text.splitlines():
+        lower = line.lower()
+        if "ingest" in lower or "r recipe" in lower or "download" in lower or "read_" in lower:
+            include = True
+        if include:
+            lines.append(line)
+            if len("\n".join(lines)) >= limit:
+                break
+            if line.startswith("#") and len(lines) > 1:
+                include = False
+    return "\n".join(lines).strip()[:limit]
 
 
 def _valid_data_selection(data: object) -> bool:
@@ -672,6 +773,7 @@ def _write_data_selection_manifest(
         caveats=[] if _is_public_automatable(selection) else [str(selection.get("reasoning") or "No automatable dataset selected.")],
         payload={
             "selected_dataset": selection.get("best_dataset"),
+            "best_dataset": selection.get("best_dataset"),
             "data_available": bool(selection.get("data_available")),
             "automatable": bool(selection.get("automatable")),
             "access_type": selection.get("access_type"),
@@ -681,7 +783,9 @@ def _write_data_selection_manifest(
             "required_sources": selection.get("required_sources", []),
             "fallback_candidates": selection.get("fallback_candidates", []),
             "source_kind": selection.get("source_kind"),
+            "ipums_extract_request": selection.get("ipums_extract_request") if isinstance(selection.get("ipums_extract_request"), dict) else None,
             "ipums_extract_request_present": isinstance(selection.get("ipums_extract_request"), dict),
+            "ingest_recipe": selection.get("ingest_recipe") or selection.get("r_ingest_recipe") or _ingest_recipe_from_report(report),
             "reasoning": selection.get("reasoning"),
             "data_path_type": selection.get("data_path_type"),
         },
