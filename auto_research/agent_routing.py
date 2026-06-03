@@ -314,7 +314,7 @@ def route_key_for_call(stage: str | None, profile_name: str | None = None) -> st
         return "provider_docs"
     if raw.startswith("analysis_backtrack"):
         return "analysis_backtrack"
-    if re.match(r"^analysis_r\d+$", raw) or raw == "analysis":
+    if re.match(r"^analysis_(?:r|py)\d+$", raw) or raw == "analysis":
         return "analysis"
     if re.match(r"^review_r_r\d+$", raw) or raw == "review_r":
         return "review_r"

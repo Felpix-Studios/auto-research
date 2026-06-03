@@ -58,7 +58,7 @@ def canonical_stage(stage: str | None) -> str:
         return "analysis_backtrack"
     if raw == "analysis_review_summary":
         return "analysis_review_summary"
-    if raw.startswith("analysis_r"):
+    if raw.startswith("analysis_r") or raw.startswith("analysis_py"):
         return "analysis_loop"
     if raw == "draft":
         return "draft"

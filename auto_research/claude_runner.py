@@ -1281,7 +1281,7 @@ def _safe_name(value: str) -> str:
 
 def _is_analysis_stage(stage: str | None) -> bool:
     raw = (stage or "").strip()
-    return raw.startswith("analysis_r") or raw.startswith("analysis_backtrack")
+    return raw.startswith(("analysis_r", "analysis_py", "analysis_backtrack"))
 
 
 def _analysis_idle_warning_s() -> float:

@@ -205,7 +205,7 @@ def test_python_data_analysis_uses_python_review_route(
         for e in events
         if e["type"] == "claude_call_started"
     }
-    assert starts["analysis_r1"]["route_key"] == "analysis"
+    assert starts["analysis_py1"]["route_key"] == "analysis"
     assert starts["review_py_r1"]["model"] == OPUS_48
     assert starts["review_py_r1"]["reasoning_effort"] == "high"
     assert starts["review_py_r1"]["route_key"] == "review_py"

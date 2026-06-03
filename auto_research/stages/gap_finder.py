@@ -39,6 +39,9 @@ PAPER SUMMARIES BEGIN
 PAPER SUMMARIES END
 """
 
+PAPER_SUMMARIES_DIGEST_CHARS = 24_000
+PAPER_SUMMARY_MIN_CHARS = 350
+
 
 def _slugify(s: str) -> str:
     s = re.sub(r"[^a-z0-9\s-]+", "", s.lower())
@@ -80,9 +83,9 @@ def run(
     )
     builder.add_context_section(
         "Paper Summaries Digest",
-        "\n\n".join(valid_summaries)[:60_000],
+        _paper_summaries_digest(valid_summaries),
         source_path="quality_reports/paper_summaries.md",
-        reason="input paper summaries for gap selection",
+        reason="balanced input paper summaries digest for gap selection",
         priority=20,
         required=True,
     )
@@ -228,6 +231,85 @@ def _valid_summary_sections(markdown: str) -> list[str]:
             continue
         sections.append("## " + raw)
     return sections
+
+
+def _paper_summaries_digest(
+    sections: list[str],
+    *,
+    max_chars: int = PAPER_SUMMARIES_DIGEST_CHARS,
+) -> str:
+    if not sections:
+        return ""
+    joined = "\n\n".join(sections)
+    if len(joined) <= max_chars:
+        return joined
+
+    header = (
+        f"Balanced digest of {len(sections)} paper summaries. Long fields are truncated "
+        "per paper; full summaries remain available at quality_reports/paper_summaries.md."
+    )
+    per_section = max(PAPER_SUMMARY_MIN_CHARS, (max_chars - len(header) - 2 * len(sections)) // len(sections))
+    compact = _join_compact_summaries(sections, header, per_section)
+    if len(compact) <= max_chars:
+        return compact
+
+    per_section = max(120, (max_chars - len(header) - 2 * len(sections)) // len(sections))
+    compact = _join_compact_summaries(sections, header, per_section)
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max(0, max_chars - 80)].rstrip() + "\n\n[paper summaries digest truncated]"
+
+
+def _join_compact_summaries(sections: list[str], header: str, per_section: int) -> str:
+    return header + "\n\n" + "\n\n".join(_compact_summary_section(section, per_section) for section in sections)
+
+
+def _compact_summary_section(section: str, limit: int) -> str:
+    lines = [line.rstrip() for line in section.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    kept = [lines[0]]
+    markers = (
+        "- **File:**",
+        "**Abstract.**",
+        "**Methods.**",
+        "**Key findings.**",
+        "**Identified gaps.**",
+    )
+    for line in lines[1:]:
+        stripped = line.strip()
+        if any(stripped.startswith(marker) for marker in markers):
+            kept.append(stripped)
+    compact = "\n".join(kept) if len(kept) > 1 else section.strip()
+    if len(compact) <= limit:
+        return compact
+    return _truncate_summary_fields(kept, limit)
+
+
+def _truncate_summary_fields(lines: list[str], limit: int) -> str:
+    if not lines:
+        return ""
+    fixed = lines[:2] if len(lines) > 1 and lines[1].startswith("- **File:**") else lines[:1]
+    fields = lines[len(fixed):]
+    if not fields:
+        text = "\n".join(fixed)
+        return text[: max(0, limit - 38)].rstrip() + "\n[summary truncated for prompt budget]"
+    fixed_text = "\n".join(fixed)
+    remaining = max(80, limit - len(fixed_text) - len(fields) - 45)
+    per_field = max(80, remaining // len(fields))
+    truncated = fixed + [_truncate_line(line, per_field) for line in fields]
+    text = "\n".join(truncated)
+    if len(text) <= limit:
+        return text + "\n[summary fields truncated for prompt budget]"
+    per_field = max(40, (limit - len(fixed_text) - len(fields) - 45) // len(fields))
+    truncated = fixed + [_truncate_line(line, per_field) for line in fields]
+    return "\n".join(truncated)[: max(0, limit - 45)].rstrip() + "\n[summary fields truncated for prompt budget]"
+
+
+def _truncate_line(line: str, limit: int) -> str:
+    if len(line) <= limit:
+        return line
+    return line[: max(0, limit - 16)].rstrip() + " [truncated]"
 
 
 def _render(data: dict, chosen_index: int) -> str:

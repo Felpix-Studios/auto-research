@@ -56,7 +56,7 @@ class AnthropicAPIRunner(DirectAPIRunner):
             response = client.messages.create(
                 model=profile.model or self.default_model,
                 max_tokens=8192,
-                system=_system_prompt(profile),
+                system=_system_content(profile),
                 messages=messages,
                 tools=tool_defs,
             )
@@ -152,6 +152,24 @@ def _system_prompt(profile: RunnerProfile) -> str:
     if profile.system_prompt:
         return profile.system_prompt + "\n\n" + base
     return base
+
+
+def _system_content(profile: RunnerProfile) -> str | list[dict[str, Any]]:
+    text = _system_prompt(profile)
+    if os.environ.get("AUTO_RESEARCH_ANTHROPIC_PROMPT_CACHE", "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return text
+    return [
+        {
+            "type": "text",
+            "text": text,
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
 
 
 def _anthropic_tool_schema(defn: dict[str, Any]) -> dict[str, Any]:

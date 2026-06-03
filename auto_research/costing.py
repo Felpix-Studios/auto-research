@@ -304,7 +304,7 @@ def canonical_stage_for_cost(stage: str | None) -> str:
     if name == "data_access" or name.startswith("provider_docs_"):
         return "data_resolver"
     if (
-        re.match(r"^analysis(_backtrack)?_r\d+$", name)
+        re.match(r"^analysis(_backtrack)?_(?:r|py)\d+$", name)
         or re.match(r"^review_r_r\d+$", name)
         or re.match(r"^review_py_r\d+$", name)
         or name == "r_review_summary"

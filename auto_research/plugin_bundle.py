@@ -293,8 +293,13 @@ def load_stage_plugin_context(
     *,
     context_mode: str | None = None,
 ) -> StagePluginContext:
+    raw_stage = (stage or "").strip()
     canonical = canonical_stage(stage)
-    rel_paths = STAGE_PLUGIN_MAP.get(canonical, [])
+    rel_paths = _filter_stage_plugin_paths(
+        STAGE_PLUGIN_MAP.get(canonical, []),
+        canonical,
+        _analysis_language_hint(raw_stage),
+    )
     skills = [p for p in rel_paths if p.startswith("skills/") and p.endswith("/SKILL.md")]
     agents = [p for p in rel_paths if p.startswith("agents/")]
     rules = [p for p in rel_paths if p.startswith("rules/")]
@@ -332,6 +337,37 @@ def load_stage_plugin_context(
         template_paths=templates,
         prompt_text=prompt_text,
     )
+
+
+def _analysis_language_hint(stage: str) -> str | None:
+    if re.match(r"^analysis(?:_backtrack)?_py\d+$", stage):
+        return "python"
+    if re.match(r"^analysis(?:_backtrack)?_r\d+$", stage):
+        return "r"
+    return None
+
+
+def _filter_stage_plugin_paths(
+    rel_paths: list[str],
+    canonical_stage_name: str,
+    analysis_language: str | None,
+) -> list[str]:
+    if canonical_stage_name not in {"analysis_loop", "analysis_backtrack"} or analysis_language is None:
+        return rel_paths[:]
+    if analysis_language == "python":
+        excluded = {
+            "skills/data-analysis/references/identification-r.md",
+            "skills/data-analysis/templates/analysis-script.R",
+            "skills/review-r/SKILL.md",
+            "rules/r-code-conventions.md",
+            "agents/r-reviewer.md",
+        }
+    else:
+        excluded = {
+            "skills/data-analysis/references/identification-py.md",
+            "skills/data-analysis/templates/analysis-script.py",
+        }
+    return [rel for rel in rel_paths if rel not in excluded]
 
 
 def _plugin_contract_digest(bundle: PluginBundleInfo, stage: str, rel_paths: list[str]) -> dict[str, Any]:

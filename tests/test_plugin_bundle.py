@@ -122,6 +122,27 @@ def test_python_review_stage_context_uses_analysis_verification_bundle():
     assert "agents/r-reviewer.md" not in context.agent_paths
 
 
+def test_analysis_context_uses_language_specific_references():
+    bundle = resolve_plugin_bundle("bundled")
+
+    r_context = load_stage_plugin_context(bundle, "analysis_r1", provider_mode="openai_api")
+    py_context = load_stage_plugin_context(bundle, "analysis_py1", provider_mode="openai_api")
+
+    assert "skills/data-analysis/references/identification-r.md" in r_context.prompt_text
+    assert "skills/data-analysis/templates/analysis-script.R" in r_context.prompt_text
+    assert "skills/data-analysis/references/identification-py.md" not in r_context.prompt_text
+    assert "skills/data-analysis/templates/analysis-script.py" not in r_context.prompt_text
+
+    assert "skills/data-analysis/references/identification-py.md" in py_context.prompt_text
+    assert "skills/data-analysis/templates/analysis-script.py" in py_context.prompt_text
+    assert "skills/data-analysis/references/identification-r.md" not in py_context.prompt_text
+    assert "skills/data-analysis/templates/analysis-script.R" not in py_context.prompt_text
+    assert "skills/review-r/SKILL.md" not in py_context.prompt_text
+    assert "rules/r-code-conventions.md" not in py_context.prompt_text
+    assert "agents/r-reviewer.md" not in py_context.agent_paths
+    assert py_context.skill_paths == ["skills/data-analysis/SKILL.md"]
+
+
 def test_stage_context_full_mode_injects_skill_text():
     bundle = resolve_plugin_bundle("bundled")
 

@@ -81,3 +81,34 @@ def test_gap_finder_includes_research_idea_with_summaries(tmp_path: Path):
     assert idea in runner.prompt
     assert "strong seed" in runner.prompt
     assert out.gap_topic == "Minimum wage spillovers in adjacent counties"
+
+
+def test_gap_finder_uses_balanced_summary_digest_under_budget(tmp_path: Path):
+    (tmp_path / "quality_reports").mkdir()
+    sections = []
+    for i in range(18):
+        marker = "LAST_PAPER_MARKER" if i == 17 else f"marker-{i}"
+        sections.append(
+            "\n".join(
+                [
+                    f"## Paper {i}",
+                    f"- **File:** `paper-{i}.pdf`",
+                    "",
+                    f"**Methods.** Difference-in-differences design {i}. " + ("methods filler " * 120),
+                    f"**Key findings.** Finding {i} with {marker}. " + ("findings filler " * 120),
+                    f"**Identified gaps.** Gap {i}. " + ("gap filler " * 120),
+                ]
+            )
+        )
+    (tmp_path / "quality_reports" / "paper_summaries.md").write_text(
+        "# Paper Summaries\n\n" + "\n\n".join(sections)
+    )
+    state = RunState(workspace_path=str(tmp_path), budget_mode="fast-and-dirty")
+    runner = CapturingRunner()
+
+    gap_finder.run(state, runner, get_budget("fast-and-dirty"), EventEmitter())
+
+    assert len(runner.prompt) < 30_000
+    assert "Balanced digest of 18 paper summaries" in runner.prompt
+    assert "LAST_PAPER_MARKER" in runner.prompt
+    assert "full summaries remain available at quality_reports/paper_summaries.md" in runner.prompt

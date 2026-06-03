@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from auto_research.analysis_language import (
     AnalysisLanguage,
+    analysis_stage_key,
     engine_contract_path,
     host_timeout_s,
     language_label,
@@ -130,13 +131,14 @@ def run(
             _write_engine_contract(staging, selected_language)
             before_scripts = _snapshot(staging, script_glob(selected_language))
             before_outputs = _snapshot_outputs(staging)
+            stage_key = analysis_stage_key(selected_language, round_idx, backtrack=backtrack)
             result = runner.run(
                 _analysis_prompt(state, staging, budget, round_idx, extra_context),
                 staging,
                 emit=emit,
-                stage=f"analysis_r{round_idx}" if not backtrack else f"analysis_backtrack_r{round_idx}",
+                stage=stage_key,
                 profile="plugin_analysis",
-                **runner_kwargs(f"analysis_backtrack_r{round_idx}" if backtrack else f"analysis_r{round_idx}"),
+                **runner_kwargs(stage_key),
             )
             last_trace_path = getattr(result, "trace_path", None)
             if result.exit_code != 0:

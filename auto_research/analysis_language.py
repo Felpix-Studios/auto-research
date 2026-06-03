@@ -71,6 +71,18 @@ def review_stage_key(language: str | AnalysisLanguage | None, round_idx: int) ->
     return f"{prefix}_r{round_idx}"
 
 
+def analysis_stage_key(
+    language: str | AnalysisLanguage | None,
+    round_idx: int,
+    *,
+    backtrack: bool = False,
+) -> str:
+    lang = normalize_analysis_language(language)
+    suffix = "py" if lang == AnalysisLanguage.PYTHON else "r"
+    prefix = f"analysis_backtrack_{suffix}" if backtrack else f"analysis_{suffix}"
+    return f"{prefix}{round_idx}"
+
+
 def review_report_glob(language: str | AnalysisLanguage | None) -> str:
     lang = normalize_analysis_language(language)
     suffix = "python_review" if lang == AnalysisLanguage.PYTHON else "r_review"

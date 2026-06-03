@@ -9,8 +9,10 @@ from auto_research.runners.openai_api import OpenAIAPIRunner
 class FakeAnthropicMessages:
     def __init__(self, responses=None):
         self.responses = list(responses or [])
+        self.calls = []
 
     def create(self, **kwargs):
+        self.calls.append(kwargs)
         if self.responses:
             return self.responses.pop(0)
         return SimpleNamespace(
@@ -79,6 +81,33 @@ def test_anthropic_runner_calculates_api_rate_cost(tmp_path):
     assert result.cost_usd == pytest.approx(800_000 * 3 / 1_000_000 + 1_000_000 * 15 / 1_000_000 + 0.03 + 0.375)
     assert result.cache_read_tokens == 100_000
     assert result.cache_creation_tokens == 100_000
+
+
+def test_anthropic_runner_caches_stable_tools_and_system_prefix(tmp_path):
+    client = FakeAnthropicClient()
+    runner = AnthropicAPIRunner(client=client)
+
+    result = runner.run("write a report", tmp_path)
+
+    assert result.exit_code == 0
+    call = client.messages.calls[0]
+    assert isinstance(call["system"], list)
+    assert call["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "AutoResearch" in call["system"][0]["text"]
+    assert "write a report" in call["messages"][0]["content"]
+    assert "cache_control" not in call["messages"][0]
+    assert call["tools"]
+
+
+def test_anthropic_prompt_cache_can_be_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTO_RESEARCH_ANTHROPIC_PROMPT_CACHE", "0")
+    client = FakeAnthropicClient()
+    runner = AnthropicAPIRunner(client=client)
+
+    result = runner.run("write a report", tmp_path)
+
+    assert result.exit_code == 0
+    assert isinstance(client.messages.calls[0]["system"], str)
 
 
 class FakeResponses:

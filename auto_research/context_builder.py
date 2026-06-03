@@ -462,6 +462,7 @@ _STAGE_ALIASES = {
     "data_finder_backtrack": "data_finder_backtrack",
     "analysis_backtrack": "analysis_backtrack",
     "analysis_r": "analysis_loop",
+    "analysis_py": "analysis_loop",
     "review_r": "review_r",
     "review_py": "review_py",
     "quality_gate": "quality_gate",
@@ -480,6 +481,8 @@ _PROMPT_TEXT_BY_HASH: dict[str, str] = {}
 def canonical_context_stage(stage: str | None) -> str:
     raw = (stage or "").strip()
     for prefix, canonical in _STAGE_ALIASES.items():
+        if prefix in {"analysis_r", "analysis_py"} and raw.startswith(prefix):
+            return canonical
         if raw == prefix or raw.startswith(prefix + "_") or raw.startswith(prefix + "-"):
             return canonical
     return raw or "default"

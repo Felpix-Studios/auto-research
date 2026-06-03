@@ -66,4 +66,6 @@ def test_non_analysis_claude_stage_policies_use_thirty_minute_idle_timeout():
 
 def test_analysis_stage_policy_uses_longer_activity_aware_idle_timeout():
     assert runner_kwargs("analysis_r1")["idle_timeout_s"] == ANALYSIS_IDLE_TIMEOUT_S
+    assert runner_kwargs("analysis_py1")["idle_timeout_s"] == ANALYSIS_IDLE_TIMEOUT_S
     assert runner_kwargs("analysis_backtrack_r1")["idle_timeout_s"] == ANALYSIS_IDLE_TIMEOUT_S
+    assert runner_kwargs("analysis_backtrack_py1")["idle_timeout_s"] == ANALYSIS_IDLE_TIMEOUT_S

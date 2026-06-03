@@ -407,7 +407,9 @@ def _ordered_stages_for_report(observed: list[str]) -> list[str]:
     parent_for: dict[str, str] = {
         "analysis_loop": "analysis_loop",
         "analysis_r": "analysis_loop",
+        "analysis_py": "analysis_loop",
         "analysis_backtrack_r": "analysis_loop",
+        "analysis_backtrack_py": "analysis_loop",
         "review_r_r": "analysis_loop",
         "review_py_r": "analysis_loop",
         "r_review_summary": "analysis_loop",

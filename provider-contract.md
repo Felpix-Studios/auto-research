@@ -89,6 +89,19 @@ Model tool writes are denied for:
 - `bibtex`
 - `kpsewhich`
 
+## Direct API Prompt Caching
+
+The Anthropic API runner marks the stable system instruction block with
+`cache_control: {"type": "ephemeral"}` by default. Because Anthropic prompt
+caching uses the prefix order `tools`, `system`, then `messages`, this caches
+the reusable workspace tool definitions plus AutoResearch system policy while
+leaving the dynamic per-stage user prompt uncached. Set
+`AUTO_RESEARCH_ANTHROPIC_PROMPT_CACHE=0` to disable this behavior.
+
+The OpenAI Responses API runner does not send provider-specific cache controls.
+It relies on OpenAI's automatic prompt-cache accounting and records
+`cached_tokens` as `cache_read_tokens` when reported.
+
 ## Plugin Compatibility
 
 Bundled plugin mode is the default. AutoResearch resolves the canonical Social
