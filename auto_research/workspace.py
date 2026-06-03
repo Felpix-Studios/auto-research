@@ -71,9 +71,12 @@ def create_workspace(
     # Directory skeleton
     for sub in (
         "references/papers",
+        "data/raw",
+        "data/processed",
         "quality_reports",
         "manuscripts",
         "scripts",
+        "scripts/ingest",
         "scripts/R",
         "scripts/python",
         "output/tables",
@@ -193,8 +196,10 @@ def write_state_initial(
     budget_mode: str,
     research_idea: str | None = None,
     provider_mode: str = "claude_code_cli",
+    analysis_language: str = "r",
 ) -> None:
     """Convenience for the engine init step — defer to RunState if available."""
+    from auto_research.analysis_language import normalize_analysis_language
     from auto_research.state import RunState  # local import to avoid cycle
 
     state = RunState(
@@ -202,6 +207,7 @@ def write_state_initial(
         budget_mode=budget_mode,
         research_idea=(research_idea or "").strip() or None,
         provider_mode=provider_mode,
+        analysis_language=normalize_analysis_language(analysis_language).value,
     )
     state.save(path / "state.json")
 

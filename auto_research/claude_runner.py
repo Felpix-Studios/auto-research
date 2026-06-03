@@ -40,7 +40,7 @@ from auto_research.plugin_bundle import (
     validate_plugin_bundle,
 )
 from auto_research.runners.base import ProviderMode, provider_label
-from auto_research.runtime import RunCancelled
+from auto_research.runtime import RunCancelled, atomic_write_json
 from auto_research.stage_policy import (
     CLAUDE_IDLE_TIMEOUT_S,
     DEFAULT_CLAUDE_WALL_TIMEOUT_S,
@@ -1240,7 +1240,6 @@ def _write_live_activity(
     active: bool,
 ) -> None:
     target = workspace / "control" / "live_activity.json"
-    target.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema_version": 1,
         "active": active,
@@ -1255,13 +1254,12 @@ def _write_live_activity(
         "attempt": attempt,
         "trace_path": trace_path,
     }
-    target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    atomic_write_json(target, payload)
     root = _analysis_root_workspace(workspace)
     if root is not None:
         mirrored = {**payload, "staging_path": str(workspace)}
         mirror_target = root / "control" / "live_activity.json"
-        mirror_target.parent.mkdir(parents=True, exist_ok=True)
-        mirror_target.write_text(json.dumps(mirrored, indent=2, sort_keys=True) + "\n")
+        atomic_write_json(mirror_target, mirrored)
 
 
 def _terminate_process_group(proc: subprocess.Popen, sig: int) -> None:

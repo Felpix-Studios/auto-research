@@ -11,9 +11,14 @@ def test_create_workspace_creates_all_dirs(tmp_path: Path):
     ws = tmp_path / "ws"
     for sub in (
         "references/papers",
+        "data/raw",
+        "data/processed",
         "quality_reports",
         "manuscripts",
         "scripts",
+        "scripts/ingest",
+        "scripts/R",
+        "scripts/python",
         "output/tables",
         "output/figures",
         "output/analysis",

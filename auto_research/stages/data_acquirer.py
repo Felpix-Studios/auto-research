@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.analysis_language import language_label, normalize_analysis_language
 from auto_research.claude_runner import require_clean_exit
 from auto_research.context_builder import PromptBuilder, build_context_packet
 from auto_research.data_sources.ipums_catalog import format_prompt_catalog
@@ -33,7 +34,7 @@ Include:
 - every required real data source needed for the empirical analysis,
 - the recommended path forward,
 - access path with URL or local path,
-- and an R ingest recipe.
+- and a {analysis_language_label} ingest recipe.
 Only recommend an empirical path if the data are public and automatable in this workspace.
 The selected data must be identification-compatible with the proposed claim.
 Explicitly check whether coverage, pre/post periods, treatment timing variation,
@@ -43,7 +44,8 @@ a causal claim but can support descriptive or exploratory analysis, say so in
 `analysis_goal` and `reasoning` instead of overselling the design.
 Save the report to `quality_reports/data_exploration_<sanitized_topic>.md`.
 Also write the data-selection decision to `quality_reports/data_selection_<sanitized_topic>.json`
-with keys matching the structured data-selection schema.
+with keys matching the structured data-selection schema, including
+`analysis_language="{analysis_language}"` and `ingest_recipe`.
 
 CRITICAL: Return only concrete, fully-substituted URLs. Do NOT include `{{year}}`,
 `{{quarter}}`, `{{date}}`, `{{yyyy}}`, or any other template-placeholder syntax in
@@ -145,6 +147,8 @@ Return:
 - access_type
 - source_url_or_path
 - analysis_goal
+- analysis_language: exactly "{analysis_language}"
+- ingest_recipe: the selected-language ingest recipe for {analysis_language_label}
 - reasoning
 - required_sources: every required real data source needed by the proposed analysis,
   not just one representative URL. If the source publishes one file per year,
@@ -327,6 +331,8 @@ def _build_data_finder_prompt(
         "data_finder_contract",
         "/data-finder from spec\n\n"
         + DATA_FINDER_SUFFIX.format(
+            analysis_language=normalize_analysis_language(state.analysis_language).value,
+            analysis_language_label=language_label(state.analysis_language),
             bounded_contract=DATA_FINDER_BOUNDED_CONTRACT,
             artifact_suffix=ARTIFACT_FIRST_SUFFIX,
         )
@@ -435,6 +441,8 @@ def _select_data(
     builder.add_instruction(
         "data_selection_schema_contract",
         SELECTION_PROMPT.format(
+            analysis_language=normalize_analysis_language(state.analysis_language).value,
+            analysis_language_label=language_label(state.analysis_language),
             spec="Use the canonical spec digest and artifact reference below.",
             report="Use the candidate snippets below.",
             extra_context="Use the failure delta below if present.",
@@ -537,7 +545,14 @@ def _ingest_recipe_from_report(report: Path, limit: int = 4000) -> str:
     include = False
     for line in text.splitlines():
         lower = line.lower()
-        if "ingest" in lower or "r recipe" in lower or "download" in lower or "read_" in lower:
+        if (
+            "ingest" in lower
+            or "r recipe" in lower
+            or "python recipe" in lower
+            or "download" in lower
+            or "read_" in lower
+            or "read_csv" in lower
+        ):
             include = True
         if include:
             lines.append(line)
@@ -589,6 +604,8 @@ def _normalize_selection(data: dict, state: RunState) -> dict:
         "access_type": access,
         "source_url_or_path": source,
         "analysis_goal": analysis_goal or state.gap_topic or "Analyze the selected research question.",
+        "analysis_language": normalize_analysis_language(data.get("analysis_language") or state.analysis_language).value,
+        "ingest_recipe": str(data.get("ingest_recipe") or data.get("r_ingest_recipe") or "").strip(),
         "reasoning": str(data.get("reasoning") or "").strip()
         or "No structured reasoning was returned.",
     }
@@ -779,6 +796,7 @@ def _write_data_selection_manifest(
             "access_type": selection.get("access_type"),
             "source_url_or_path": selection.get("source_url_or_path"),
             "analysis_goal": selection.get("analysis_goal"),
+            "analysis_language": selection.get("analysis_language") or normalize_analysis_language(state.analysis_language).value,
             "candidate_datasets": selection.get("candidate_datasets", []),
             "required_sources": selection.get("required_sources", []),
             "fallback_candidates": selection.get("fallback_candidates", []),
@@ -814,6 +832,9 @@ def _write_skipped_data_selection_manifest(
             "access_type": "none",
             "source_url_or_path": "",
             "analysis_goal": "",
+            "analysis_language": normalize_analysis_language(state.analysis_language).value,
+            "analysis_language_label": language_label(state.analysis_language),
+            "ingest_recipe": "",
             "candidate_datasets": [],
             "reasoning": reason,
         },

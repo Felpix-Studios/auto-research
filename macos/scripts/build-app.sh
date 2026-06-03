@@ -48,6 +48,7 @@ if [ -d "$BUNDLED_PLUGIN_SRC" ]; then
         --exclude='output' \
         --exclude='scripts' \
         --exclude='skills-eval-workspace' \
+        --exclude='__pycache__' \
         "$BUNDLED_PLUGIN_SRC/" "$BUNDLED_PLUGIN_DST/"
     python3 - "$BUNDLED_PLUGIN_DST" <<'PY'
 import hashlib, json, sys
@@ -72,10 +73,12 @@ payload = {
     "canonical_provider": "claude",
     "plugin_version": plugin.get("version", "unknown"),
     "origin_path": "/Users/kevin/Developer/2026/social-science-research",
+    "origin_branch": "main",
+    "origin_commit": "b2e996e",
     "tree_hash": h.hexdigest(),
     "vendored_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     "included_hidden_skills": [".claude/skills/deep-audit/SKILL.md"],
-    "excluded_paths": [".DS_Store", "quality_reports/", "manuscripts/", "output/", "scripts/", "skills-eval-workspace/"],
+    "excluded_paths": [".DS_Store", "quality_reports/", "manuscripts/", "output/", "scripts/", "skills-eval-workspace/", "__pycache__/"],
 }
 (root / "auto_research_bundle.json").write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 PY

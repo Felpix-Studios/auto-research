@@ -27,68 +27,6 @@ enum EventDetailLevel: String, CaseIterable, Identifiable {
     }
 }
 
-struct EventListSnapshot: Equatable {
-    let events: [EngineEvent]
-    let activityGroups: [EventActivityGroup]
-    let detailedEvents: [EngineEvent]
-    let rawEvents: [EngineEvent]
-    let logLinks: [EventPath]
-
-    static func build(
-        events: [EngineEvent],
-        liveArtifacts: LiveArtifactDisk?,
-        currentStage: String?,
-        workspaceURL: URL
-    ) -> EventListSnapshot {
-        let detailed = events.filter(\.isDetailedVisible)
-        let raw = events.filter { !$0.isMidCallNoise }
-        return EventListSnapshot(
-            events: events,
-            activityGroups: EventActivityGroup.build(
-                events: events,
-                currentStage: currentStage,
-                liveArtifacts: liveArtifacts
-            ),
-            detailedEvents: detailed,
-            rawEvents: raw,
-            logLinks: Self.logLinks(workspaceURL: workspaceURL)
-        )
-    }
-
-    func filteredEvents(for detailLevel: EventDetailLevel) -> [EngineEvent] {
-        switch detailLevel {
-        case .compact:
-            return events.filter(\.isCompactVisible)
-        case .detailed:
-            return detailedEvents
-        case .raw:
-            return rawEvents
-        }
-    }
-
-    func countText(for detailLevel: EventDetailLevel) -> String {
-        switch detailLevel {
-        case .compact:
-            return "\(activityGroups.count) groups · \(events.count) loaded"
-        case .detailed:
-            return "\(detailedEvents.count) shown · \(events.count) loaded"
-        case .raw:
-            return "\(rawEvents.count) shown · \(events.count) loaded"
-        }
-    }
-
-    private static func logLinks(workspaceURL: URL) -> [EventPath] {
-        [
-            EventPath(label: "Stdout", path: "control/engine.stdout.log", systemImage: "terminal"),
-            EventPath(label: "Stderr", path: "control/engine.stderr.log", systemImage: "exclamationmark.triangle"),
-        ].filter { link in
-            FileManager.default.fileExists(
-                atPath: workspaceURL.appendingPathComponent(link.path).path
-            )
-        }
-    }
-}
-
 struct EventListView: View {
     let snapshot: EventListSnapshot
     let workspaceURL: URL
@@ -101,18 +39,12 @@ struct EventListView: View {
     @State private var hudHideTask: DispatchWorkItem? = nil
 
     init(
-        events: [EngineEvent],
-        liveArtifacts: LiveArtifactDisk?,
+        snapshot: EventListSnapshot,
         workspaceURL: URL,
         currentStage: String?,
         detailLevel: Binding<EventDetailLevel>
     ) {
-        self.snapshot = EventListSnapshot.build(
-            events: events,
-            liveArtifacts: liveArtifacts,
-            currentStage: currentStage,
-            workspaceURL: workspaceURL
-        )
+        self.snapshot = snapshot
         self.workspaceURL = workspaceURL
         self.currentStage = currentStage
         self._detailLevel = detailLevel
@@ -141,35 +73,70 @@ struct EventListView: View {
     // MARK: - Top chrome
 
     private var topChrome: some View {
-        HStack(spacing: 12) {
-            Picker("Detail", selection: $detailLevel) {
-                ForEach(EventDetailLevel.allCases) { level in
-                    Text(level.label).tag(level)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 280, alignment: .leading)
-
-            if !snapshot.logLinks.isEmpty {
-                LinkFlow(spacing: 6) {
-                    ForEach(snapshot.logLinks) { link in
-                        EventPathLink(link: link, workspaceURL: workspaceURL)
-                    }
-                }
-                .frame(maxWidth: 180, alignment: .leading)
-            }
-
-            Spacer()
-
-            if !snapshot.events.isEmpty {
-                Text(snapshot.countText(for: detailLevel))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+        ViewThatFits(in: .horizontal) {
+            topChromeWide
+            topChromeNarrow
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
+    }
+
+    private var topChromeWide: some View {
+        HStack(spacing: 12) {
+            detailPicker
+
+            logLinks
+                .frame(maxWidth: 180, alignment: .leading)
+
+            Spacer(minLength: 0)
+
+            eventCountText
+        }
+    }
+
+    private var topChromeNarrow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                detailPicker
+                Spacer(minLength: 0)
+                eventCountText
+            }
+
+            logLinks
+        }
+    }
+
+    private var detailPicker: some View {
+        Picker("Detail", selection: $detailLevel) {
+            ForEach(EventDetailLevel.allCases) { level in
+                Text(level.label).tag(level)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(minWidth: 0, maxWidth: 280, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var logLinks: some View {
+        if !snapshot.logLinks.isEmpty {
+            LinkFlow(spacing: 6) {
+                ForEach(snapshot.logLinks) { link in
+                    EventPathLink(link: link, workspaceURL: workspaceURL)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var eventCountText: some View {
+        if !snapshot.events.isEmpty {
+            Text(snapshot.countText(for: detailLevel))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
     }
 
     // MARK: - Scroll content
@@ -470,11 +437,14 @@ private struct ActivityGroupRow: View {
                                 .font(.callout.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
                             Text(group.statusText)
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(color)
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
 
                             Spacer(minLength: 0)
 
@@ -716,13 +686,6 @@ private struct EventRowLabel: View {
     }
 }
 
-struct EventPath: Identifiable, Hashable {
-    var id: String { path }
-    let label: String
-    let path: String
-    let systemImage: String
-}
-
 private struct EventPathLink: View {
     let link: EventPath
     let workspaceURL: URL
@@ -736,6 +699,7 @@ private struct EventPathLink: View {
             .underline(hovering)
             .padding(.horizontal, 4)
             .padding(.vertical, 2)
+            .frame(minWidth: 0, maxWidth: 260, alignment: .leading)
             .background(hovering ? Color.green.opacity(0.10) : Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: 4))
             .help("\(link.path)\nClick to open. Command-click to reveal in Finder.")
@@ -785,17 +749,7 @@ private struct LinkFlow<Content: View>: View {
     }
 
     var body: some View {
-        LazyVGrid(
-            columns: [
-                GridItem(
-                    .adaptive(minimum: minimumWidth, maximum: 260),
-                    spacing: spacing,
-                    alignment: .leading
-                )
-            ],
-            alignment: .leading,
-            spacing: spacing
-        ) {
+        FlowLayout(horizontalSpacing: spacing, verticalSpacing: spacing) {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)

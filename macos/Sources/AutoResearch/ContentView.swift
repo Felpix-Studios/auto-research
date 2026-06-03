@@ -11,15 +11,15 @@ struct ContentView: View {
     @AppStorage("auto_research.sidebarWidth") private var sidebarWidth: Double = 260
 
     private let defaultSidebarWidth: Double = 260
-    private let minSidebarWidth: Double = 260
+    private let minSidebarWidth: Double = 200
     private let maxSidebarWidth: Double = 480
-    private let detailMinWidth: Double = 560
+    private let preferredDetailWidth: Double = 420
 
     var body: some View {
         GeometryReader { geo in
             let effectiveMaxSidebarWidth = max(
                 minSidebarWidth,
-                min(maxSidebarWidth, Double(geo.size.width) - detailMinWidth)
+                min(maxSidebarWidth, Double(geo.size.width) - preferredDetailWidth)
             )
             HStack(spacing: 0) {
                 Sidebar(selection: $selection, showingNewThread: $showingNewThread)
@@ -38,7 +38,8 @@ struct ContentView: View {
                     }
 
                 detail
-                    .frame(minWidth: CGFloat(detailMinWidth), maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }

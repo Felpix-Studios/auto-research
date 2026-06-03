@@ -10,6 +10,7 @@ struct NewThreadSheet: View {
     @State private var field: ResearchField = .econ
     @State private var otherFieldText: String = ""
     @State private var budget: BudgetMode = .caffeinatedPostDoc
+    @State private var analysisLanguage: AnalysisLanguage = .r
     @State private var providerMode: ProviderMode = .claudeCodeCLI
     @State private var researchIdea: String = ""
     @State private var pdfURLs: [URL] = []
@@ -41,6 +42,19 @@ struct NewThreadSheet: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Effort").bold()
                     BudgetPicker(selection: $budget, costEstimates: settings.budgetCostEstimates)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Analysis").bold()
+                    Picker("Analysis language", selection: $analysisLanguage) {
+                        ForEach(AnalysisLanguage.allCases) { language in
+                            Text(language.displayName).tag(language)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(analysisLanguage.summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -171,6 +185,7 @@ struct NewThreadSheet: View {
                     fieldLabel: field == .other ? trimmedOtherField : nil,
                     budget: budget,
                     providerMode: providerMode,
+                    analysisLanguage: analysisLanguage,
                     researchIdea: trimmedResearchIdea,
                     pdfURLs: pdfURLs
                 )

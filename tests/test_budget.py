@@ -1,6 +1,6 @@
 import pytest
 
-from auto_research.budget import BUDGETS, OPUS_47, SONNET_46, get
+from auto_research.budget import BUDGETS, OPUS_48, SONNET_46, get
 
 
 def test_all_budgets_have_required_fields():
@@ -62,8 +62,8 @@ def test_medium_uses_opus_for_analysis_and_drafting_only():
     assert cfg.librarian_model == SONNET_46
     assert cfg.reasoning_model == SONNET_46
     assert cfg.plugin_model == SONNET_46
-    assert cfg.analysis_model == OPUS_47
-    assert cfg.writing_model == OPUS_47
+    assert cfg.analysis_model == OPUS_48
+    assert cfg.writing_model == OPUS_48
 
 
 def test_high_uses_opus_for_everything():
@@ -73,12 +73,12 @@ def test_high_uses_opus_for_everything():
     assert cfg.lit_review_plan.anchor_papers == 7
     assert cfg.qa_max_attempts == 8
     assert cfg.analysis_rounds == 3
-    assert cfg.ingest_model == OPUS_47
-    assert cfg.reasoning_model == OPUS_47
-    assert cfg.plugin_model == OPUS_47
-    assert cfg.librarian_model == OPUS_47
-    assert cfg.analysis_model == OPUS_47
-    assert cfg.writing_model == OPUS_47
+    assert cfg.ingest_model == OPUS_48
+    assert cfg.reasoning_model == OPUS_48
+    assert cfg.plugin_model == OPUS_48
+    assert cfg.librarian_model == OPUS_48
+    assert cfg.analysis_model == OPUS_48
+    assert cfg.writing_model == OPUS_48
 
 
 def test_get_unknown_mode():

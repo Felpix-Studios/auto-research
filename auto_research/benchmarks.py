@@ -282,6 +282,7 @@ def _report_sizes(workspace: Path) -> dict[str, int]:
         "lit_review": "quality_reports/lit_review_*.md",
         "data_finder": "quality_reports/data_exploration_*.md",
         "review_r": "quality_reports/*_r_review.md",
+        "review_py": "quality_reports/*_python_review.md",
         "quality_gate": "quality_reports/quality_gate_*.md",
         "review_paper": "quality_reports/paper_review_*.md",
         "revise_paper": "quality_reports/revision_summary_*.md",

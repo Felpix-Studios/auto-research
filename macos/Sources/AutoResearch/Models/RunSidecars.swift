@@ -125,6 +125,7 @@ struct CostForecastDisk: Decodable, Equatable {
 
     private static func modelLabel(_ model: String) -> String {
         if model.contains("sonnet-4-6") { return "Sonnet 4.6" }
+        if model.contains("opus-4-8") { return "Opus 4.8" }
         if model.contains("opus-4-7") { return "Opus 4.7" }
         return model
     }

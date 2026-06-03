@@ -117,6 +117,8 @@ DEFAULT_MODEL_RATES: dict[str, ModelRate] = {
     "claude-sonnet-4.5": _ANTHROPIC_SONNET,
     "claude-sonnet-4": _ANTHROPIC_SONNET,
     "sonnet": _ANTHROPIC_SONNET,
+    "claude-opus-4-8": _ANTHROPIC_OPUS,
+    "claude-opus-4.8": _ANTHROPIC_OPUS,
     "claude-opus-4-7": _ANTHROPIC_OPUS,
     "claude-opus-4.7": _ANTHROPIC_OPUS,
     "claude-opus-4-6": _ANTHROPIC_OPUS,

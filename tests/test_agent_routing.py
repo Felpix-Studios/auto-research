@@ -9,7 +9,7 @@ from auto_research.agent_routing import (
     route_key_for_call,
     validate_route,
 )
-from auto_research.budget import OPUS_47, SONNET_46
+from auto_research.budget import OPUS_48, SONNET_46
 from auto_research.runners.base import ProviderMode
 
 
@@ -29,7 +29,9 @@ from auto_research.runners.base import ProviderMode
         ("analysis_r1", None, "analysis"),
         ("analysis_backtrack_r2", None, "analysis_backtrack"),
         ("review_r_r1", None, "review_r"),
+        ("review_py_r1", None, "review_py"),
         ("r_review_summary", None, "r_review_summary"),
+        ("analysis_review_summary", None, "analysis_review_summary"),
         ("draft", None, "draft"),
         ("proofread_initial", None, "proofread"),
         ("revise_proofread", None, "revise_paper"),
@@ -55,6 +57,7 @@ def test_route_key_for_observed_stage_names(stage, profile, expected):
         ("data_finder", (SONNET_46, "medium"), (CODEX_54, "medium")),
         ("data_selection", (SONNET_46, "medium"), (CODEX_54, "medium")),
         ("analysis_r1", (SONNET_46, "max"), (CODEX_54, "xhigh")),
+        ("review_py_r1", (SONNET_46, "high"), (CODEX_54, "high")),
         ("draft", (SONNET_46, "max"), (CODEX_54, "xhigh")),
         ("quality_gate_r1", (SONNET_46, "high"), (CODEX_54, "high")),
         ("review_paper_r1", (SONNET_46, "high"), (CODEX_54, "high")),
@@ -76,6 +79,7 @@ def test_low_routes_match_requested_model_and_effort(stage, expected_claude, exp
         ("data_finder", "medium"),
         ("data_selection", "medium"),
         ("analysis_r1", "max"),
+        ("review_py_r1", "high"),
         ("draft", "max"),
         ("quality_gate_r1", "high"),
         ("review_paper_r1", "high"),
@@ -86,7 +90,7 @@ def test_medium_routes_use_opus_and_gpt55(stage, expected_effort):
     claude = route_for(ProviderMode.CLAUDE_CODE_CLI, "caffeinated-post-doc", stage)
     codex = route_for(ProviderMode.CODEX_CLI, "caffeinated-post-doc", stage)
 
-    assert (claude.model, claude.reasoning_effort) == (OPUS_47, expected_effort)
+    assert (claude.model, claude.reasoning_effort) == (OPUS_48, expected_effort)
     assert codex.model == CODEX_55
     assert codex.reasoning_effort == ("xhigh" if expected_effort == "max" else expected_effort)
 
@@ -98,6 +102,7 @@ def test_medium_routes_use_opus_and_gpt55(stage, expected_effort):
         "data_finder",
         "data_selection",
         "analysis_r1",
+        "review_py_r1",
         "draft",
         "revise_paper_r1",
         "quality_gate_r1",
@@ -109,19 +114,22 @@ def test_high_routes_use_max_opus_and_xhigh_gpt55(stage):
     claude = route_for(ProviderMode.CLAUDE_CODE_CLI, "tenure-track-professor", stage)
     codex = route_for(ProviderMode.CODEX_CLI, "tenure-track-professor", stage)
 
-    assert (claude.model, claude.reasoning_effort) == (OPUS_47, "max")
+    assert (claude.model, claude.reasoning_effort) == (OPUS_48, "max")
     assert (codex.model, codex.reasoning_effort) == (CODEX_55, "xhigh")
 
 
 def test_haiku_routes_have_no_effort():
     claude_health = route_for(ProviderMode.CLAUDE_CODE_CLI, "fast-and-dirty", "plugin_health")
     claude_summary = route_for(ProviderMode.CLAUDE_CODE_CLI, "fast-and-dirty", "r_review_summary")
+    claude_analysis_summary = route_for(ProviderMode.CLAUDE_CODE_CLI, "fast-and-dirty", "analysis_review_summary")
     codex_health = route_for(ProviderMode.CODEX_CLI, "fast-and-dirty", "plugin_health")
 
     assert claude_health.model == "haiku"
     assert claude_health.reasoning_effort is None
     assert claude_summary.model == "haiku"
     assert claude_summary.reasoning_effort is None
+    assert claude_analysis_summary.model == "haiku"
+    assert claude_analysis_summary.reasoning_effort is None
     assert codex_health.model == CODEX_54_MINI
     assert codex_health.reasoning_effort == "minimal"
 

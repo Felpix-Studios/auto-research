@@ -97,7 +97,7 @@ Draw from uploaded papers, `quality_reports/paper_summaries.md` when present,
 
 1. `/lit-review {topic}` — survey adjacent work
 2. `/data-finder from spec` if this remains empirical after research design
-3. `/data-analysis` in R if a public, automatable dataset is selected
+3. `/data-analysis` in the selected analysis language if a public, automatable dataset is selected
 4. `/write-paper from spec` — draft from this spec
 5. `/quality-gate` + `/review-paper` — iterate to convergence
 """
@@ -506,6 +506,6 @@ def _strategy(track: str, design: dict, fallback_reason: str | None) -> str:
         strategy = str(design.get("proposed_empirical_strategy") or "").strip()
         return (
             (strategy or "Run an empirical analysis using the selected public dataset.")
-            + "\n\nUse only scripts and outputs actually produced under `scripts/R/` and `output/`."
+            + "\n\nUse only scripts and outputs actually produced under `scripts/R/` or `scripts/python/` and `output/`."
         )
     return "Use `/lit-review` and research design to decide the final track before drafting."

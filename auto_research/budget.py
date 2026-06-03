@@ -40,7 +40,7 @@ class BudgetConfig:
 
 
 SONNET_46 = "claude-sonnet-4-6"
-OPUS_47 = "claude-opus-4-7"
+OPUS_48 = "claude-opus-4-8"
 LOW_ANALYSIS_REPAIR_ATTEMPTS = 1
 MEDIUM_ANALYSIS_REPAIR_ATTEMPTS = 2
 HIGH_ANALYSIS_REPAIR_ATTEMPTS = 3
@@ -107,8 +107,8 @@ BUDGETS: dict[str, BudgetConfig] = {
         reasoning_model=SONNET_46,
         plugin_model=SONNET_46,
         librarian_model=SONNET_46,
-        analysis_model=OPUS_47,
-        writing_model=OPUS_47,
+        analysis_model=OPUS_48,
+        writing_model=OPUS_48,
         rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
         description="Medium - 4 lit-review librarian agents, up to 5 review-revise attempts, up to 2 analysis repairs, deeper reasoning for data analysis and drafting; standard profile elsewhere.",
     ),
@@ -134,12 +134,12 @@ BUDGETS: dict[str, BudgetConfig] = {
         analysis_rounds=HIGH_ANALYSIS_REPAIR_ATTEMPTS,
         data_backtracks=COMMON_DATA_BACKTRACKS,
         data_search_redos=COMMON_DATA_SEARCH_REDOS,
-        ingest_model=OPUS_47,
-        reasoning_model=OPUS_47,
-        plugin_model=OPUS_47,
-        librarian_model=OPUS_47,
-        analysis_model=OPUS_47,
-        writing_model=OPUS_47,
+        ingest_model=OPUS_48,
+        reasoning_model=OPUS_48,
+        plugin_model=OPUS_48,
+        librarian_model=OPUS_48,
+        analysis_model=OPUS_48,
+        writing_model=OPUS_48,
         rigor_hint="finish the full manuscript workflow automatically; preserve honest caveats instead of stopping on fixable issues",
         description="High - 5 lit-review librarian agents, up to 8 review-revise attempts, up to 3 analysis repairs, deeper reasoning profile for all workflow calls.",
     ),

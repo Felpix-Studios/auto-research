@@ -52,6 +52,7 @@ class StagePluginContext:
     skill_paths: list[str]
     agent_paths: list[str]
     rule_paths: list[str]
+    reference_paths: list[str]
     template_paths: list[str]
     prompt_text: str
 
@@ -70,6 +71,11 @@ STAGE_PLUGIN_MAP: dict[str, list[str]] = {
     ],
     "analysis_loop": [
         "skills/data-analysis/SKILL.md",
+        "skills/data-analysis/references/ingest-recipes.md",
+        "skills/data-analysis/references/identification-r.md",
+        "skills/data-analysis/references/identification-py.md",
+        "skills/data-analysis/templates/analysis-script.R",
+        "skills/data-analysis/templates/analysis-script.py",
         "skills/review-r/SKILL.md",
         "rules/r-code-conventions.md",
         "rules/analysis-verification.md",
@@ -81,6 +87,14 @@ STAGE_PLUGIN_MAP: dict[str, list[str]] = {
         "rules/r-code-conventions.md",
         "rules/analysis-verification.md",
         "agents/r-reviewer.md",
+        "agents/verifier.md",
+    ],
+    "review_py": [
+        "skills/data-analysis/SKILL.md",
+        "skills/data-analysis/references/identification-py.md",
+        "skills/data-analysis/templates/analysis-script.py",
+        "rules/analysis-verification.md",
+        "rules/quality-gates.md",
         "agents/verifier.md",
     ],
     "draft": ["skills/write-paper/SKILL.md", "rules/quality-gates.md"],
@@ -101,6 +115,11 @@ REQUIRED_BUNDLE_PATHS = (
     ".claude-plugin/marketplace.json",
     "skills/data-finder/SKILL.md",
     "skills/data-analysis/SKILL.md",
+    "skills/data-analysis/references/ingest-recipes.md",
+    "skills/data-analysis/references/identification-r.md",
+    "skills/data-analysis/references/identification-py.md",
+    "skills/data-analysis/templates/analysis-script.R",
+    "skills/data-analysis/templates/analysis-script.py",
     "skills/review-r/SKILL.md",
     "skills/write-paper/SKILL.md",
     "agents/librarian.md",
@@ -124,6 +143,7 @@ _COPY_EXCLUDED_NAMES = {
     "output",
     "scripts",
     "skills-eval-workspace",
+    "__pycache__",
 }
 
 
@@ -167,8 +187,9 @@ def compute_plugin_tree_hash(root: str | Path) -> str:
     root = Path(root).expanduser().resolve()
     h = hashlib.sha256()
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        rel = path.relative_to(root).as_posix()
-        if path.name in _HASH_EXCLUDED_NAMES or any(part == ".git" for part in path.parts):
+        rel_path = path.relative_to(root)
+        rel = rel_path.as_posix()
+        if path.name in _HASH_EXCLUDED_NAMES or any(part in _COPY_EXCLUDED_NAMES for part in rel_path.parts):
             continue
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
@@ -274,10 +295,11 @@ def load_stage_plugin_context(
 ) -> StagePluginContext:
     canonical = canonical_stage(stage)
     rel_paths = STAGE_PLUGIN_MAP.get(canonical, [])
-    skills = [p for p in rel_paths if p.startswith("skills/")]
+    skills = [p for p in rel_paths if p.startswith("skills/") and p.endswith("/SKILL.md")]
     agents = [p for p in rel_paths if p.startswith("agents/")]
     rules = [p for p in rel_paths if p.startswith("rules/")]
-    templates = [p for p in rel_paths if p.startswith("templates/")]
+    references = [p for p in rel_paths if "/references/" in p]
+    templates = [p for p in rel_paths if p.startswith("templates/") or "/templates/" in p]
     mode = (context_mode or os.environ.get("AUTO_RESEARCH_PLUGIN_CONTEXT_MODE") or "digest").strip().lower()
     sections: list[str] = [_noninteractive_adapter(provider_mode)]
     if mode == "full":
@@ -306,6 +328,7 @@ def load_stage_plugin_context(
         skill_paths=skills,
         agent_paths=agents,
         rule_paths=rules,
+        reference_paths=references,
         template_paths=templates,
         prompt_text=prompt_text,
     )
@@ -328,6 +351,7 @@ def _plugin_contract_digest(bundle: PluginBundleInfo, stage: str, rel_paths: lis
                 "path": rel,
                 "sha256": _hash_file(path),
                 "summary": facts["summary"],
+                **_digest_inline_content(rel, text),
             }
         )
         allowed_reads.update(facts["reads"])
@@ -348,6 +372,17 @@ def _plugin_contract_digest(bundle: PluginBundleInfo, stage: str, rel_paths: lis
     }
 
 
+def _digest_inline_content(rel: str, text: str) -> dict[str, Any]:
+    if "/references/" not in rel and "/templates/" not in rel and not rel.startswith("templates/"):
+        return {}
+    limit = 12_000
+    stripped = text.strip()
+    return {
+        "content": stripped[:limit],
+        "content_truncated": len(stripped) > limit,
+    }
+
+
 def _extract_contract_facts(text: str) -> dict[str, Any]:
     reads: set[str] = set()
     writes: set[str] = set()
@@ -361,10 +396,22 @@ def _extract_contract_facts(text: str) -> dict[str, Any]:
             continue
         if len(summary) < 8 and (
             line.startswith("#")
-            or lower.startswith(("description:", "save", "write", "reads:", "writes:", "input:", "output:"))
+            or lower.startswith((
+                "description:",
+                "when_to_use:",
+                "save",
+                "write",
+                "reads:",
+                "writes:",
+                "input:",
+                "output:",
+            ))
         ):
             summary.append(line[:300])
-        paths = re.findall(r"`([^`]*(?:quality_reports|output|scripts|manuscripts|references|Bibliography_base\.bib)[^`]*)`", line)
+        paths = re.findall(
+            r"`([^`]*(?:quality_reports|output|scripts|data|manuscripts|references|Bibliography_base\.bib)[^`]*)`",
+            line,
+        )
         if "read" in lower or "input" in lower:
             reads.update(paths)
         if "write" in lower or "save" in lower or "output" in lower:
@@ -391,6 +438,8 @@ def canonical_stage(stage: str | None) -> str:
         return "analysis_loop"
     if raw.startswith("review_r"):
         return "review_r"
+    if raw.startswith("review_py"):
+        return "review_py"
     if raw.startswith("lit_review"):
         return "lit_review"
     if raw.startswith("quality_gate"):
@@ -519,6 +568,9 @@ def _noninteractive_adapter(provider_mode: str | None) -> str:
 - Do not ask the user questions during engine runs.
 - If a skill asks to call AskUserQuestion, infer from workspace state when possible.
 - If ambiguity remains, choose conservative defaults and document assumptions in the relevant output artifact.
+- `${{CLAUDE_PLUGIN_ROOT}}` maps to `.auto_research/plugin/social-science-research` in materialized workspaces.
+- `${{CLAUDE_SKILL_DIR}}` maps to `.auto_research/plugin/social-science-research/skills/<skill-name>`.
+- Read skill-referenced sibling files from the materialized workspace plugin copy.
 - If named agents or provider-native subagents are unavailable, run the same role inline using the bundled agent instructions.
 - Apply permitted workspace edits directly and preserve required artifacts at the paths specified by the stage contract.
 """

@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.analysis_language import language_label
 from auto_research.claude_runner import require_clean_exit
 from auto_research.context_builder import PromptBuilder, build_context_packet
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX
@@ -149,11 +150,20 @@ def _track_suffix(state: RunState, workspace: Path, draft_disposition: str) -> s
             f"Recorded caveats: {caveats or 'no clean empirical analysis artifact is available.'}"
         )
     review_note = ""
-    critical = int(state.r_review_critical_count or 0)
-    high = int(state.r_review_high_count or 0)
+    critical = int(
+        state.analysis_review_critical_count
+        if state.analysis_review_critical_count is not None
+        else (state.r_review_critical_count or 0)
+    )
+    high = int(
+        state.analysis_review_high_count
+        if state.analysis_review_high_count is not None
+        else (state.r_review_high_count or 0)
+    )
     if critical > 0 or high > 0:
         review_note = (
-            f" The latest R review still reports {critical} Critical and {high} High "
+            f" The latest {language_label(state.analysis_language)} analysis review still reports "
+            f"{critical} Critical and {high} High "
             "issues after the automated repair budget. You may still draft the paper, "
             "but frame empirical results as exploratory or descriptive, foreground "
             "identification and data limitations, and do not claim publication-ready "
@@ -232,8 +242,12 @@ def _draft_caveats(state: RunState) -> list[str]:
         caveats.append("Empirical track has no completed analysis round; empirical claims require caveats.")
     elif analysis_manifest is not None and analysis_manifest.status != "ok":
         caveats.append("Analysis manifest is degraded or blocked; empirical claims must be caveated.")
-    if (state.r_review_critical_count or 0) > 0 or (state.r_review_high_count or 0) > 0:
-        caveats.append("R review still has unresolved Critical or High findings.")
+    critical = state.analysis_review_critical_count if state.analysis_review_critical_count is not None else state.r_review_critical_count
+    high = state.analysis_review_high_count if state.analysis_review_high_count is not None else state.r_review_high_count
+    if (critical or 0) > 0 or (high or 0) > 0:
+        caveats.append(
+            f"{language_label(state.analysis_language)} analysis review still has unresolved Critical or High findings."
+        )
     if analysis_manifest is not None:
         for caveat in analysis_manifest.caveats:
             if caveat not in caveats:

@@ -8,6 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from auto_research.analysis_language import language_label
 from auto_research.sidecars import ArtifactRef, SidecarEnvelope, load_sidecar
 from auto_research.usage_accounting import (
     calculate_api_rate_cost,
@@ -255,8 +256,11 @@ def _write_run_report(
         f"- data_backtracks_run: {state.data_backtracks_run}",
         "",
         "## Analysis Loop",
-        f"- language: {state.analysis_language}",
+        f"- language: {language_label(state.analysis_language)}",
         f"- rounds run: {state.analysis_rounds_run}",
+        f"- analysis review reports: {_join_paths(state.analysis_review_report_paths)}",
+        f"- analysis review Critical count: {state.analysis_review_critical_count}",
+        f"- analysis review High count: {state.analysis_review_high_count}",
         f"- R review reports: {_join_paths(state.r_review_report_paths)}",
         f"- R review Critical count: {state.r_review_critical_count}",
         f"- R review High count: {state.r_review_high_count}",
@@ -405,7 +409,9 @@ def _ordered_stages_for_report(observed: list[str]) -> list[str]:
         "analysis_r": "analysis_loop",
         "analysis_backtrack_r": "analysis_loop",
         "review_r_r": "analysis_loop",
+        "review_py_r": "analysis_loop",
         "r_review_summary": "analysis_loop",
+        "analysis_review_summary": "analysis_loop",
         "manuscript_review_loop": "manuscript_review_loop",
         "quality_gate_r": "manuscript_review_loop",
         "review_paper_r": "manuscript_review_loop",
@@ -485,6 +491,7 @@ def _report_size_hotspots(workspace: Path) -> list[tuple[str, str, int]]:
         "lit_review": ("quality_reports/literature_review_*.md", "quality_reports/lit_review_*.md"),
         "data_finder": ("quality_reports/data_exploration_*.md",),
         "review_r": ("quality_reports/*_r_review.md",),
+        "review_py": ("quality_reports/*_python_review.md",),
         "quality_gate": ("quality_reports/quality_gate_*.md",),
         "review_paper": ("quality_reports/paper_review_*.md",),
         "revise_paper": ("quality_reports/revision_summary_*.md",),
@@ -599,6 +606,11 @@ def _write_caveats(workspace: Path, state: RunState) -> None:
     if r_review:
         lines.append(f"\n## R Review: `{r_review.name}`")
         lines.append(_truncate(r_review.read_text(), 2000))
+
+    py_review = _latest(workspace, "quality_reports/*_python_review.md")
+    if py_review:
+        lines.append(f"\n## Python Analysis Review: `{py_review.name}`")
+        lines.append(_truncate(py_review.read_text(), 2000))
 
     # Pull adversarial-reviewer fatal_flaws + over_claims from latest paper_review
     paper_review = _latest(workspace, "quality_reports/paper_review_*.md")

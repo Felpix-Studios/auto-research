@@ -20,6 +20,8 @@ let _modelTests: Void = {
         eventLocalTimeFormatting()
         researchFieldCases()
         try appSettingsFirstLaunchDefaults()
+        try analysisLanguageDecoding()
+        try threadDiskStateDecodesAnalysisLanguage()
         budgetModeSummaries()
         stageCatalogResolution()
         stageCatalogOrderMatchesEngine()
@@ -94,7 +96,7 @@ private func sidecarDecodeModels() throws {
       "projected_total_usd_mid": 20.44,
       "projected_total_usd_high": 28.24,
       "current_stage": "analysis_loop",
-      "model_mix": {"claude-sonnet-4-6": 0.31, "claude-opus-4-7": 0.69},
+      "model_mix": {"claude-sonnet-4-6": 0.31, "claude-opus-4-8": 0.69},
       "price_source": "Anthropic pricing docs; overrideable"
     }
     """.data(using: .utf8)!
@@ -102,7 +104,7 @@ private func sidecarDecodeModels() throws {
     check(forecast.valueText == "$12.34", "forecast value text")
     check(forecast.actualText == "$12.34", "forecast actual-only text")
     check(forecast.remainingText == "~$8.10 remaining", "forecast remaining text")
-    check(forecast.modelMixCaption.contains("Opus 4.7"), "forecast model mix labels opus")
+    check(forecast.modelMixCaption.contains("Opus 4.8"), "forecast model mix labels opus")
     check(forecast.tooltipText.contains("Forecast total range"), "forecast tooltip keeps range")
 
     let forecastV2JSON = """
@@ -121,7 +123,7 @@ private func sidecarDecodeModels() throws {
       "active_call_stage": "analysis_r1",
       "confidence": "low",
       "basis": "active call estimate",
-      "model_mix": {"claude-sonnet-4-6": 0.31, "claude-opus-4-7": 0.69},
+      "model_mix": {"claude-sonnet-4-6": 0.31, "claude-opus-4-8": 0.69},
       "price_source": "Anthropic pricing docs; bundled rates overrideable",
       "price_source_url": "https://docs.anthropic.com/en/docs/about-claude/pricing",
       "price_checked_at": "2026-05-17",
@@ -246,6 +248,8 @@ private func threadReadsForecastLiveActivityAndCounts() throws {
         check(thread.costForecast?.projectedTotalUSDMid == 2.0, "thread loads cost forecast")
         check(thread.liveActivity?.lastToolName == "Read", "thread loads live activity")
         check(thread.liveArtifacts?.latestPath == "quality_reports/lit_review.md", "thread loads live artifacts")
+        check(thread.eventListSnapshot.events.count == 2, "thread rebuilds event list snapshot")
+        check(!thread.eventListSnapshot.activityGroups.isEmpty, "thread snapshot precomputes activity groups")
     }
 }
 
@@ -378,6 +382,35 @@ private func researchFieldCases() {
     check(ResearchField.creationCases == [.econ, .polisci, .sociology, .other], "creation fields include other")
 }
 
+private func analysisLanguageDecoding() throws {
+    let decoder = JSONDecoder()
+    let r = try decoder.decode(AnalysisLanguage.self, from: #""r""#.data(using: .utf8)!)
+    let legacyR = try decoder.decode(AnalysisLanguage.self, from: #""R""#.data(using: .utf8)!)
+    let python = try decoder.decode(AnalysisLanguage.self, from: #""python""#.data(using: .utf8)!)
+
+    check(r == .r, "analysis language decodes r")
+    check(legacyR == .r, "analysis language decodes legacy R")
+    check(python == .python, "analysis language decodes python")
+    check(AnalysisLanguage.r.displayName == "R", "analysis language R display name")
+    check(AnalysisLanguage.python.displayName == "Python", "analysis language Python display name")
+}
+
+private func threadDiskStateDecodesAnalysisLanguage() throws {
+    let json = """
+    {
+      "workspace_path": "/tmp/ws",
+      "budget_mode": "fast-and-dirty",
+      "analysis_language": "Python",
+      "status": "idle",
+      "stages_completed": []
+    }
+    """.data(using: .utf8)!
+
+    let state = try JSONDecoder().decode(ThreadDiskState.self, from: json)
+
+    check(state.analysisLanguage == .python, "thread disk state decodes analysis language")
+}
+
 private func appSettingsFirstLaunchDefaults() throws {
     let suiteName = "AutoResearchTests.\(UUID().uuidString)"
     guard let defaults = UserDefaults(suiteName: suiteName) else {
@@ -463,6 +496,10 @@ private func stageCatalogResolution() {
         "r_review_summary maps to analysis loop for activity grouping"
     )
     check(
+        StageCatalog.activityInfo(for: "analysis_review_summary")?.key == "analysis_loop",
+        "analysis_review_summary maps to analysis loop for activity grouping"
+    )
+    check(
         StageCatalog.activityInfo(for: "data_selection")?.key == "data_finder",
         "data_selection maps to data finder for activity grouping"
     )
@@ -491,6 +528,10 @@ private func stageCatalogResolution() {
     check(
         StageCatalog.displayName(forInvocation: "review_r_r1") == "R review round 1",
         "R review invocation display name"
+    )
+    check(
+        StageCatalog.displayName(forInvocation: "review_py_r1") == "Python review round 1",
+        "Python review invocation display name"
     )
     check(
         StageCatalog.displayName(forInvocation: "review_paper_r2") == "Manuscript review round 2",
@@ -569,7 +610,8 @@ private func stageWindowModelDerivation() {
         currentStage: "lit_review",
         stagesCompleted: ["ingest", "topic_seed", "spec_seed"],
         events: runningEvents,
-        fallbackStartedAt: fallback
+        fallbackStartedAt: fallback,
+        runningElapsedSeconds: 125
     )
     check(running.previous?.title == "Seed Spec", "stage window previous stage")
     check(running.current.title == "Lit Review", "stage window current stage")
@@ -578,6 +620,7 @@ private func stageWindowModelDerivation() {
         running.current.startedAt == ISO8601DateFormatter.autoResearch.date(fromAutoResearch: "2026-01-01T00:01:00+00:00"),
         "stage window uses stage_start timestamp over fallback"
     )
+    check(running.current.runningElapsedSeconds == 125, "stage window carries sidecar elapsed seconds")
     check(running.next?.title == "Research Design", "stage window next stage")
 
     let idle = StageWindowModel.build(status: .idle, currentStage: nil, stagesCompleted: [], events: [])
@@ -700,6 +743,7 @@ private func eventActivityGrouping() {
         ),
     ]
     let groups = EventActivityGroup.build(events: events, currentStage: nil)
+    check(EventListSnapshot.empty.events.isEmpty, "event list snapshot empty has no events")
     check(groups.contains(where: { $0.id == "run" }), "activity groups include run")
     let stage = groups.first { $0.stageKey == "lit_review" }
     check(stage?.events.count == 4, "activity groups collapse stage rows")

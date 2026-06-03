@@ -1,4 +1,4 @@
-"""Stage 7 — analysis_loop: run /data-analysis in R and review the R code."""
+"""Stage 7 — analysis_loop: run /data-analysis and review generated analysis code."""
 
 from __future__ import annotations
 
@@ -17,6 +17,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from auto_research.analysis_language import (
+    AnalysisLanguage,
+    engine_contract_path,
+    host_timeout_s,
+    language_label,
+    normalize_analysis_language,
+    resolve_host_command,
+    review_report_glob,
+    review_stage_key,
+    run_all_paths,
+    script_dir,
+    script_glob,
+)
 from auto_research.context_builder import PromptBuilder, build_context_packet
 from auto_research.events import EventDetail
 from auto_research.prompt_policy import ARTIFACT_FIRST_SUFFIX, stage_output_contract
@@ -31,7 +44,10 @@ _INTERNAL_OUTPUT_FILES = {
 }
 
 _ANALYSIS_PROMOTION_DIRS = [
+    Path("scripts") / "ingest",
     Path("scripts") / "R",
+    Path("scripts") / "python",
+    Path("data") / "processed",
     Path("output") / "tables",
     Path("output") / "figures",
     Path("output") / "diagnostics",
@@ -100,7 +116,8 @@ def run(
         return state
 
     workspace = Path(state.workspace_path)
-    state.analysis_language = "R"
+    selected_language = normalize_analysis_language(state.analysis_language)
+    state.analysis_language = selected_language.value
     max_rounds = 1 + _max_analysis_fix_rounds(budget)
     last_error: str | None = None
     last_failure_class = "unknown"
@@ -110,8 +127,8 @@ def run(
     for round_idx in range(1, max_rounds + 1):
         staging = _prepare_analysis_staging(workspace)
         try:
-            _write_engine_contract(staging)
-            before_scripts = _snapshot(staging, "scripts/R/*.R")
+            _write_engine_contract(staging, selected_language)
+            before_scripts = _snapshot(staging, script_glob(selected_language))
             before_outputs = _snapshot_outputs(staging)
             result = runner.run(
                 _analysis_prompt(state, staging, budget, round_idx, extra_context),
@@ -131,25 +148,33 @@ def run(
                     last_error,
                     last_trace_path,
                 )
-                _promote_analysis_failure_diagnostics(staging, workspace, round_idx, last_error, emit)
+                _promote_analysis_failure_diagnostics(
+                    staging,
+                    workspace,
+                    round_idx,
+                    last_error,
+                    emit,
+                    selected_language,
+                )
                 emit.emit("info", stage="analysis_loop", message=last_error)
                 if round_idx == max_rounds:
                     break
                 continue
 
-            _analysis_preflight(staging, emit)
+            _analysis_preflight(staging, emit, selected_language)
             require_regenerated = round_idx > 1 or backtrack
             if _needs_host_execution(
                 staging,
                 before_outputs,
                 require_regenerated=require_regenerated,
             ):
-                _run_generated_analysis(staging, emit)
+                _run_generated_analysis(staging, emit, selected_language)
             _verify_analysis_outputs(
                 staging,
                 before_scripts,
                 before_outputs,
                 require_regenerated=require_regenerated,
+                language=selected_language,
             )
             synthetic_hits = _synthetic_data_violations(staging)
             if synthetic_hits:
@@ -164,7 +189,14 @@ def run(
                     output_files=_violation_paths(synthetic_hits),
                 )
                 _emit_analysis_failure_classified(emit, last_failure_class, last_error, last_trace_path)
-                _promote_analysis_failure_diagnostics(staging, workspace, round_idx, last_error, emit)
+                _promote_analysis_failure_diagnostics(
+                    staging,
+                    workspace,
+                    round_idx,
+                    last_error,
+                    emit,
+                    selected_language,
+                )
                 if round_idx == max_rounds:
                     break
                 continue
@@ -174,7 +206,14 @@ def run(
             last_error = str(e)
             last_failure_class = _classify_analysis_failure(last_error)
             _emit_analysis_failure_classified(emit, last_failure_class, last_error, last_trace_path)
-            _promote_analysis_failure_diagnostics(staging, workspace, round_idx, last_error, emit)
+            _promote_analysis_failure_diagnostics(
+                staging,
+                workspace,
+                round_idx,
+                last_error,
+                emit,
+                selected_language,
+            )
             emit.emit("info", stage="analysis_loop", message=last_error)
             if round_idx == max_rounds:
                 break
@@ -185,31 +224,61 @@ def run(
 
         state.analysis_rounds_run = round_idx
         try:
-            review_report = _run_r_review(state, runner, budget, emit, workspace, round_idx, extra_context)
-            summary = _summarize_r_review(runner, emit, workspace, review_report, budget)
-            _write_r_review_manifest(state, workspace, emit, review_report, summary, round_idx)
+            review_report = _run_analysis_review(
+                state,
+                runner,
+                budget,
+                emit,
+                workspace,
+                round_idx,
+                extra_context,
+            )
+            summary = _summarize_analysis_review(
+                runner,
+                emit,
+                workspace,
+                review_report,
+                budget,
+                selected_language,
+            )
+            _write_analysis_review_manifest(
+                state,
+                workspace,
+                emit,
+                review_report,
+                summary,
+                round_idx,
+                selected_language,
+            )
         except RuntimeError as e:
             last_error = str(e)
             emit.emit("info", stage="analysis_loop", message=last_error)
             if round_idx == max_rounds:
                 break
             extra_context = (
-                "The generated R pipeline produced output, but `/review-r` could not complete: "
+                f"The generated {language_label(selected_language)} pipeline produced output, "
+                "but the analysis review could not complete: "
                 f"{last_error}. Keep the pipeline runnable, regenerate outputs, and write diagnostics."
             )
             continue
-        state.r_review_report_paths.append(str(review_report.relative_to(workspace)))
-        state.r_review_critical_count = int(summary.get("critical_count", 0) or 0)
-        state.r_review_high_count = int(summary.get("high_count", 0) or 0)
+        rel_review = str(review_report.relative_to(workspace))
+        state.analysis_review_report_paths.append(rel_review)
+        state.analysis_review_critical_count = int(summary.get("critical_count", 0) or 0)
+        state.analysis_review_high_count = int(summary.get("high_count", 0) or 0)
+        if selected_language == AnalysisLanguage.R:
+            state.r_review_report_paths.append(rel_review)
+            state.r_review_critical_count = state.analysis_review_critical_count
+            state.r_review_high_count = state.analysis_review_high_count
 
-        if state.r_review_critical_count == 0 and state.r_review_high_count == 0:
+        if state.analysis_review_critical_count == 0 and state.analysis_review_high_count == 0:
             emit.emit("info", stage="analysis_loop", message=f"analysis accepted after round {round_idx}")
             _write_analysis_manifest(state, workspace, emit, status="ok", caveats=[], failure_class="none")
             return state
 
         last_error = (
-            f"review-r found {state.r_review_critical_count} Critical and "
-            f"{state.r_review_high_count} High issues"
+            f"{language_label(selected_language)} analysis review found "
+            f"{state.analysis_review_critical_count} Critical and "
+            f"{state.analysis_review_high_count} High issues"
         )
         emit.emit("info", stage="analysis_loop", message=last_error)
         if round_idx == max_rounds:
@@ -218,8 +287,10 @@ def run(
             emit.emit(
                 "analysis_review_unresolved",
                 stage="analysis_loop",
-                critical_count=state.r_review_critical_count,
-                high_count=state.r_review_high_count,
+                critical_count=state.analysis_review_critical_count,
+                high_count=state.analysis_review_high_count,
+                analysis_language=selected_language.value,
+                analysis_language_label=language_label(selected_language),
                 review_report_path=str(review_report.relative_to(workspace)),
                 rounds_run=round_idx,
                 failure_class=review_failure_class,
@@ -237,7 +308,9 @@ def run(
                 workspace,
                 emit,
                 status="degraded",
-                caveats=["R review still has severe findings after repair budget."],
+                caveats=[
+                    f"{language_label(selected_language)} analysis review still has severe findings after repair budget."
+                ],
                 failure_class=review_failure_class,
                 review_summary=summary,
                 review_report_path=str(review_report.relative_to(workspace)),
@@ -252,6 +325,8 @@ def run(
         max_rounds=max_rounds,
         failure_class=last_failure_class,
         last_error=last_error or "unknown error",
+        analysis_language=selected_language.value,
+        analysis_language_label=language_label(selected_language),
         reuse_data=True,
         next_stage="analysis_loop",
         data_selection_hash=_file_hash(workspace / state.data_selection_path) if state.data_selection_path else "",
@@ -282,28 +357,14 @@ def _analysis_prompt(
     selection_digest = _selection_digest(workspace / state.data_selection_path) if state.data_selection_path else ""
     analysis_goal = _extract_analysis_goal(selection_digest) or state.gap_topic or "the project analysis goal"
     stage = "analysis_backtrack" if extra_context else "analysis_loop"
+    selected_language = normalize_analysis_language(state.analysis_language)
+    contract = _analysis_language_contract(selected_language)
     builder = PromptBuilder(stage=stage, workspace=workspace)
     builder.add_instruction(
         "analysis_contract",
         f"""/data-analysis {source}
 
-Use R. Do not ask language-selection questions.
-Use the `/data-finder` recommended dataset and R ingest recipe.
-Use the verified real-data source from `data_access_manifest` when present.
-Run non-tabular, API, compressed, or remote ingestion when needed.
-Write scripts under `scripts/R/`.
-The engine provides `scripts/R/00_engine_contract.R`; source it and use
-`ENGINE_PROVENANCE_PATH`, `record_real_input()`, and `write_engine_provenance()`.
-Write an idempotent run-all script at `scripts/R/99_run_all.R` or `scripts/R/run_all.R`.
-Produce outputs under all relevant directories:
-- `output/tables/`
-- `output/figures/`
-- `output/diagnostics/`
-- `output/analysis/`
-Do not stop after writing scripts. The run-all script must execute from the workspace root
-and create at least one real artifact under the expected `output/` directories.
-Write data provenance only to `output/analysis/data_provenance.json`. Do not write
-`data_provenance.json` at the workspace root.
+{contract}
 
 The analysis goal is: {analysis_goal}
 
@@ -338,7 +399,7 @@ Budget guidance: {budget.rigor_hint}
     if extra_context:
         repair_text = (
             "This is a repair round. Prioritize fixing every Critical and High issue below. "
-            "Edit the R scripts, rerun the run-all script, and regenerate outputs. "
+            f"Edit the {language_label(selected_language)} scripts, rerun the run-all script, and regenerate outputs. "
             "If the issue is an identification or causal-credibility blocker, repair by "
             "narrowing the estimand, adding the missing diagnostic, changing to a better "
             "supported design with the verified data, or demoting the claim to exploratory "
@@ -360,6 +421,59 @@ Budget guidance: {budget.rigor_hint}
         )
     builder.add_user_context()
     return builder.render()
+
+
+def _analysis_language_contract(language: AnalysisLanguage) -> str:
+    if language == AnalysisLanguage.PYTHON:
+        return """Use Python. Do not ask language-selection questions.
+Use the `/data-finder` recommended dataset and Python ingest recipe.
+Use the verified real-data source from `data_access_manifest` when present.
+Run non-tabular, API, compressed, or remote ingestion when needed.
+Save slow extraction/API scripts under `scripts/ingest/`.
+Save cleaned derivative intermediates under `data/processed/`.
+Write scripts under `scripts/python/`.
+The engine provides `scripts/python/00_engine_contract.py`; import from it and use
+`ENGINE_PROVENANCE_PATH`, `record_real_input()`, and `write_engine_provenance()`.
+Write an idempotent run-all script at `scripts/python/99_run_all.py` or `scripts/python/run_all.py`.
+Produce outputs under all relevant directories:
+- `output/tables/`
+- `output/figures/`
+- `output/diagnostics/`
+- `output/analysis/`
+Do not stop after writing scripts. The run-all script must execute from the workspace root
+and create at least one real artifact under the expected `output/` directories.
+Cleaned files under `data/processed/` are useful intermediates, but they do not
+count as final analysis output artifacts.
+Write data provenance only to `output/analysis/data_provenance.json`. Do not write
+`data_provenance.json` at the workspace root.
+Write `output/diagnostics/causal_credibility.json` when the analysis makes any causal claim.
+The provenance JSON must include at least one verified original raw/source input
+from `data_access_manifest`; it may also include derivative `data/processed/`
+files used by the analysis."""
+    return """Use R. Do not ask language-selection questions.
+Use the `/data-finder` recommended dataset and R ingest recipe.
+Use the verified real-data source from `data_access_manifest` when present.
+Run non-tabular, API, compressed, or remote ingestion when needed.
+Save slow extraction/API scripts under `scripts/ingest/`.
+Save cleaned derivative intermediates under `data/processed/`.
+Write scripts under `scripts/R/`.
+The engine provides `scripts/R/00_engine_contract.R`; source it and use
+`ENGINE_PROVENANCE_PATH`, `record_real_input()`, and `write_engine_provenance()`.
+Write an idempotent run-all script at `scripts/R/99_run_all.R` or `scripts/R/run_all.R`.
+Produce outputs under all relevant directories:
+- `output/tables/`
+- `output/figures/`
+- `output/diagnostics/`
+- `output/analysis/`
+Do not stop after writing scripts. The run-all script must execute from the workspace root
+and create at least one real artifact under the expected `output/` directories.
+Cleaned files under `data/processed/` are useful intermediates, but they do not
+count as final analysis output artifacts.
+Write data provenance only to `output/analysis/data_provenance.json`. Do not write
+`data_provenance.json` at the workspace root.
+The provenance JSON must include at least one verified original raw/source input
+from `data_access_manifest`; it may also include derivative `data/processed/`
+files used by the analysis."""
 
 
 def _needs_host_execution(
@@ -392,6 +506,8 @@ def _selection_digest(path: Path, limit: int = 16_000) -> str:
         "access_type",
         "source_url_or_path",
         "analysis_goal",
+        "analysis_language",
+        "ingest_recipe",
         "reasoning",
         "required_sources",
         "fallback_candidates",
@@ -430,22 +546,29 @@ def _repair_delta(text: str, limit: int = 18_000) -> str:
     return ("\n".join(lines).strip() or text[:limit])[:limit]
 
 
-def _run_generated_analysis(workspace: Path, emit: EventEmitter) -> None:
+def _run_generated_analysis(
+    workspace: Path,
+    emit: EventEmitter,
+    language: str | AnalysisLanguage | None = None,
+) -> None:
+    selected_language = normalize_analysis_language(language)
     lock_path = workspace / "control" / "analysis_execution.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     _acquire_analysis_lock(lock_path, emit)
-    run_script = _select_run_script(workspace)
-    rscript_cmd = _resolve_rscript_command()
-    timeout_s = _rscript_timeout_s()
+    run_script = _select_run_script(workspace, selected_language)
+    host_cmd = resolve_host_command(selected_language)
+    timeout_s = host_timeout_s(selected_language)
     log_path = workspace / "output" / "diagnostics" / "analysis_exec.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     rel_script = run_script.relative_to(workspace).as_posix()
     rel_log = log_path.relative_to(workspace).as_posix()
-    cmd = [*rscript_cmd, rel_script]
+    cmd = [*host_cmd, rel_script]
 
     emit.emit(
         "analysis_exec_start",
         stage="analysis_loop",
+        analysis_language=selected_language.value,
+        analysis_language_label=language_label(selected_language),
         command=" ".join(shlex.quote(part) for part in cmd),
         script_path=rel_script,
         log_path=rel_log,
@@ -466,7 +589,7 @@ def _run_generated_analysis(workspace: Path, emit: EventEmitter) -> None:
                     start_new_session=True,
                 )
             except OSError as e:
-                raise RuntimeError(f"could not start Rscript: {e}") from e
+                raise RuntimeError(f"could not start {language_label(selected_language)} analysis command: {e}") from e
             try:
                 pgid = os.getpgid(proc.pid)
             except Exception:
@@ -486,6 +609,8 @@ def _run_generated_analysis(workspace: Path, emit: EventEmitter) -> None:
                         emit.emit(
                             "analysis_exec_done",
                             stage="analysis_loop",
+                            analysis_language=selected_language.value,
+                            analysis_language_label=language_label(selected_language),
                             exit_code=None,
                             duration_s=round(time.time() - started_at, 2),
                             script_path=rel_script,
@@ -524,6 +649,8 @@ def _run_generated_analysis(workspace: Path, emit: EventEmitter) -> None:
     emit.emit(
         "analysis_exec_done",
         stage="analysis_loop",
+        analysis_language=selected_language.value,
+        analysis_language_label=language_label(selected_language),
         exit_code=exit_code,
         duration_s=duration_s,
         script_path=rel_script,
@@ -551,9 +678,61 @@ def _prepare_analysis_staging(workspace: Path) -> Path:
     return staging
 
 
-def _write_engine_contract(workspace: Path) -> None:
-    path = workspace / "scripts" / "R" / "00_engine_contract.R"
+def _write_engine_contract(
+    workspace: Path,
+    language: str | AnalysisLanguage | None = None,
+) -> None:
+    selected_language = normalize_analysis_language(language)
+    path = workspace / engine_contract_path(selected_language)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if selected_language == AnalysisLanguage.PYTHON:
+        path.write_text(
+            "\n".join(
+                [
+                    '"""AutoResearch engine-owned analysis contract."""',
+                    "",
+                    "from __future__ import annotations",
+                    "",
+                    "import json",
+                    "from datetime import datetime, timezone",
+                    "from pathlib import Path",
+                    "",
+                    "ENGINE_PROVENANCE_PATH = Path('output') / 'analysis' / 'data_provenance.json'",
+                    "",
+                    "",
+                    "def assert_verified_input_path(path):",
+                    "    candidate = Path(path)",
+                    "    if not candidate.exists():",
+                    "        raise FileNotFoundError(f'verified input does not exist: {path}')",
+                    "    return candidate.resolve()",
+                    "",
+                    "",
+                    "def record_real_input(role, source, local_path, sha256='', size_bytes=None, notes=''):",
+                    "    return {",
+                    "        'role': role,",
+                    "        'source': source,",
+                    "        'local_path': local_path,",
+                    "        'sha256': sha256,",
+                    "        'size_bytes': size_bytes,",
+                    "        'notes': notes,",
+                    "    }",
+                    "",
+                    "",
+                    "def write_engine_provenance(inputs, scripts=None, outputs=None):",
+                    "    ENGINE_PROVENANCE_PATH.parent.mkdir(parents=True, exist_ok=True)",
+                    "    payload = {",
+                    "        'inputs': list(inputs),",
+                    "        'scripts': list(scripts or []),",
+                    "        'outputs': list(outputs or []),",
+                    "        'generated_at': datetime.now(timezone.utc).isoformat(),",
+                    "    }",
+                    "    ENGINE_PROVENANCE_PATH.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\\n')",
+                    "    return ENGINE_PROVENANCE_PATH",
+                    "",
+                ]
+            )
+        )
+        return
     path.write_text(
         "\n".join(
             [
@@ -584,19 +763,26 @@ def _write_engine_contract(workspace: Path) -> None:
     )
 
 
-def _analysis_preflight(workspace: Path, emit: EventEmitter) -> None:
+def _analysis_preflight(
+    workspace: Path,
+    emit: EventEmitter,
+    language: str | AnalysisLanguage | None = None,
+) -> None:
+    selected_language = normalize_analysis_language(language)
     root_provenance = workspace / "data_provenance.json"
     if root_provenance.exists():
         raise RuntimeError(
             "analysis wrote data_provenance.json at workspace root; expected output/analysis/data_provenance.json"
         )
-    scripts = _analysis_scripts(workspace)
+    scripts = _analysis_scripts(workspace, selected_language)
     if not scripts and not _output_files(workspace):
-        raise RuntimeError("data-analysis produced no R scripts under scripts/R/")
-    if scripts and not any((workspace / rel).exists() for rel in ("scripts/R/99_run_all.R", "scripts/R/run_all.R")):
+        rel_dir = script_dir(selected_language).as_posix()
+        raise RuntimeError(f"data-analysis produced no {language_label(selected_language)} scripts under {rel_dir}/")
+    if scripts and not any((workspace / rel).exists() for rel in run_all_paths(selected_language)):
+        expected = " or ".join(rel.as_posix() for rel in run_all_paths(selected_language))
         raise RuntimeError(
-            "data-analysis produced R scripts but no run-all orchestrator "
-            "(expected scripts/R/99_run_all.R or scripts/R/run_all.R)"
+            f"data-analysis produced {language_label(selected_language)} scripts but no run-all orchestrator "
+            f"(expected {expected})"
         )
     offenders = [p.relative_to(workspace).as_posix() for p in scripts if _script_parses_year_from_hashed_filename(p)]
     if offenders:
@@ -653,7 +839,9 @@ def _promote_analysis_failure_diagnostics(
     round_idx: int,
     last_error: str,
     emit: EventEmitter,
+    language: str | AnalysisLanguage | None = None,
 ) -> None:
+    selected_language = normalize_analysis_language(language)
     failure_dir = workspace / "output" / "diagnostics" / "analysis_failures" / f"round_{round_idx}"
     copied: list[str] = []
     for rel in (
@@ -673,15 +861,26 @@ def _promote_analysis_failure_diagnostics(
             archived.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, archived)
             copied.append(archived.relative_to(workspace).as_posix())
-    scripts = staging / "scripts" / "R"
+    scripts = staging / script_dir(selected_language)
     if scripts.exists():
-        dst_scripts = failure_dir / "scripts" / "R"
+        dst_scripts = failure_dir / script_dir(selected_language)
         if dst_scripts.exists():
             shutil.rmtree(dst_scripts)
         shutil.copytree(scripts, dst_scripts)
         copied.extend(
             path.relative_to(workspace).as_posix()
             for path in sorted(dst_scripts.rglob("*"))
+            if path.is_file()
+        )
+    ingest = staging / "scripts" / "ingest"
+    if ingest.exists():
+        dst_ingest = failure_dir / "scripts" / "ingest"
+        if dst_ingest.exists():
+            shutil.rmtree(dst_ingest)
+        shutil.copytree(ingest, dst_ingest)
+        copied.extend(
+            path.relative_to(workspace).as_posix()
+            for path in sorted(dst_ingest.rglob("*"))
             if path.is_file()
         )
     if copied:
@@ -740,36 +939,52 @@ def _validate_data_provenance(workspace: Path) -> None:
     verified = _verified_source_keys(workspace)
     if not verified:
         raise RuntimeError("data_access_manifest has no verified_sources for provenance validation")
-    missing = [item for item in inputs if not _matches_verified_source(item, verified, workspace)]
+    has_verified_original = any(_matches_verified_source(item, verified, workspace) for item in inputs)
+    missing = []
+    for item in inputs:
+        if _matches_verified_source(item, verified, workspace):
+            continue
+        if has_verified_original and _is_processed_derivative(item, workspace):
+            continue
+        missing.append(item)
     if missing:
         preview = ", ".join(missing[:5])
         raise RuntimeError(f"analysis used unverified input source(s): {preview}")
+    missing_processed = [
+        path.relative_to(workspace).as_posix()
+        for path in _processed_data_files(workspace)
+        if not _provenance_mentions(path, inputs, workspace)
+    ]
+    if missing_processed:
+        preview = ", ".join(missing_processed[:5])
+        raise RuntimeError(f"data_provenance.json omitted processed input(s): {preview}")
 
 
 def _provenance_inputs(data: object) -> list[str]:
     if not isinstance(data, dict):
         return []
-    raw = data.get("inputs") or data.get("input_sources") or data.get("source_files") or []
-    if not isinstance(raw, list):
-        return []
     out: list[str] = []
-    for item in raw:
-        if isinstance(item, str):
-            value = item
-        elif isinstance(item, dict):
-            value = str(
-                item.get("path")
-                or item.get("local_path")
-                or item.get("source")
-                or item.get("resolved_source")
-                or item.get("url_or_path")
-                or ""
-            )
-        else:
-            value = ""
-        value = value.strip()
-        if value:
-            out.append(value)
+    for key in ("inputs", "input_sources", "source_files", "processed_inputs", "derived_inputs"):
+        raw = data.get(key) or []
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if isinstance(item, str):
+                value = item
+            elif isinstance(item, dict):
+                value = str(
+                    item.get("path")
+                    or item.get("local_path")
+                    or item.get("source")
+                    or item.get("resolved_source")
+                    or item.get("url_or_path")
+                    or ""
+                )
+            else:
+                value = ""
+            value = value.strip()
+            if value and value not in out:
+                out.append(value)
     return out
 
 
@@ -804,6 +1019,28 @@ def _matches_verified_source(value: str, verified: set[str], workspace: Path) ->
     if not urllib.parse.urlparse(value).scheme:
         resolved = str((workspace / value).resolve())
         if resolved in verified:
+            return True
+    return False
+
+
+def _is_processed_derivative(value: str, workspace: Path) -> bool:
+    if urllib.parse.urlparse(value).scheme:
+        return False
+    path = Path(value)
+    try:
+        rel = path.resolve().relative_to(workspace) if path.is_absolute() else path
+    except ValueError:
+        return False
+    return rel.as_posix().startswith("data/processed/")
+
+
+def _provenance_mentions(path: Path, inputs: list[str], workspace: Path) -> bool:
+    rel = path.relative_to(workspace).as_posix()
+    resolved = str(path.resolve())
+    for item in inputs:
+        if item == rel or item == resolved:
+            return True
+        if not urllib.parse.urlparse(item).scheme and str((workspace / item).resolve()) == resolved:
             return True
     return False
 
@@ -885,45 +1122,47 @@ def _line_excerpt(text: str, limit: int) -> str:
     return " ".join(text.split())[:limit]
 
 
-def _select_run_script(workspace: Path) -> Path:
-    scripts = _analysis_scripts(workspace)
+def _select_run_script(
+    workspace: Path,
+    language: str | AnalysisLanguage | None = None,
+) -> Path:
+    selected_language = normalize_analysis_language(language)
+    scripts = _analysis_scripts(workspace, selected_language)
     if not scripts:
-        raise RuntimeError("data-analysis produced no R scripts under scripts/R/")
-    for rel in ("scripts/R/99_run_all.R", "scripts/R/run_all.R"):
+        rel_dir = script_dir(selected_language).as_posix()
+        raise RuntimeError(f"data-analysis produced no {language_label(selected_language)} scripts under {rel_dir}/")
+    for rel in run_all_paths(selected_language):
         candidate = workspace / rel
         if candidate.exists():
             return candidate
+    expected = " or ".join(rel.as_posix() for rel in run_all_paths(selected_language))
     raise RuntimeError(
-        "data-analysis produced R scripts but no run-all orchestrator "
-        "(expected scripts/R/99_run_all.R or scripts/R/run_all.R)"
+        f"data-analysis produced {language_label(selected_language)} scripts but no run-all orchestrator "
+        f"(expected {expected})"
     )
 
 
 def _resolve_rscript_command() -> list[str]:
-    configured = os.environ.get("AUTO_RESEARCH_RSCRIPT", "Rscript").strip() or "Rscript"
-    parts = shlex.split(configured)
-    if not parts:
-        parts = ["Rscript"]
-    executable = parts[0]
-    if Path(executable).is_absolute():
-        if not Path(executable).exists():
-            raise RuntimeError(
-                "Rscript not found; install R or configure AUTO_RESEARCH_RSCRIPT"
-            )
-        return parts
-    resolved = shutil.which(executable)
-    if resolved is None:
-        raise RuntimeError("Rscript not found; install R or configure AUTO_RESEARCH_RSCRIPT")
-    return [resolved, *parts[1:]]
+    return resolve_host_command(AnalysisLanguage.R)
 
 
 def _rscript_timeout_s() -> int:
-    raw = os.environ.get("AUTO_RESEARCH_RSCRIPT_TIMEOUT_S", "3600")
-    try:
-        value = int(raw)
-    except ValueError:
-        value = 3600
-    return max(1, value)
+    return host_timeout_s(AnalysisLanguage.R)
+
+
+def _run_analysis_review(
+    state: RunState,
+    runner: ClaudeRunner,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+    workspace: Path,
+    round_idx: int,
+    extra_context: str | None,
+) -> Path:
+    selected_language = normalize_analysis_language(state.analysis_language)
+    if selected_language == AnalysisLanguage.R:
+        return _run_r_review(state, runner, budget, emit, workspace, round_idx, extra_context)
+    return _run_python_review(state, runner, budget, emit, workspace, round_idx, extra_context)
 
 
 def _run_r_review(
@@ -979,28 +1218,87 @@ def _run_r_review(
     return report
 
 
-def _summarize_r_review(
+def _run_python_review(
+    state: RunState,
+    runner: ClaudeRunner,
+    budget: BudgetConfig,
+    emit: EventEmitter,
+    workspace: Path,
+    round_idx: int,
+    extra_context: str | None,
+) -> Path:
+    del state
+    builder = PromptBuilder(stage="review_py", workspace=workspace, emit=emit)
+    builder.add_instruction(
+        "review_python_contract",
+        "Review the Python empirical analysis pipeline.\n\n"
+        "Review only `scripts/python/*.py`, the Python run-all script, logs, provenance, diagnostics, tables, and figures unless a referenced artifact is missing or inconsistent. "
+        "Do not call `/review-r`; this is the Python analysis review path. "
+        "Classify findings as Critical, High, Medium, or Low. "
+        "For each Critical or High issue, classify the issue category as one of "
+        "execution, data_provenance, identification, manuscript_handoff, artifact_size, "
+        "style, or other. Treat failed causal credibility diagnostics, unsupported "
+        "causal language, missing pretrend/placebo evidence, weak-IV evidence, or an "
+        "unidentified estimand as identification issues. "
+        "Write a report to `quality_reports/<slug>_python_review.md`. "
+        f"Also write a machine-readable summary to "
+        f"`quality_reports/python_review_summary_round_{round_idx}.json` with keys "
+        "critical_count, high_count, medium_count, low_count, requires_rerun, issues, and reasoning. "
+        "Each issue should include severity, summary, category, transient, allows_draft, "
+        "requires_new_data, requires_new_analysis, and recommended_disposition when known. "
+        + budget.rigor_hint
+        + ".\n\n"
+        + ARTIFACT_FIRST_SUFFIX
+        + stage_output_contract("review_py"),
+        required=True,
+    )
+    builder.add_context_packet(build_context_packet(workspace, "review_py", emit=emit))
+    if extra_context:
+        builder.add_context_section("Review Delta", _repair_delta(extra_context), priority=35)
+    builder.add_user_context()
+    prompt = builder.render()
+    before = _snapshot(workspace, review_report_glob(AnalysisLanguage.PYTHON))
+    result = runner.run(
+        prompt,
+        workspace,
+        emit=emit,
+        stage=review_stage_key(AnalysisLanguage.PYTHON, round_idx),
+        **runner_kwargs("review_py"),
+    )
+    if result.exit_code != 0:
+        raise RuntimeError(f"Python analysis review exited {result.exit_code}")
+    report = _newest_after(workspace, review_report_glob(AnalysisLanguage.PYTHON), before)
+    if report is None:
+        raise RuntimeError("Python analysis review produced no *_python_review.md report")
+    emit_report_budget_warnings(workspace, emit, "review_py", report)
+    return report
+
+
+def _summarize_analysis_review(
     runner: ClaudeRunner,
     emit: EventEmitter,
     workspace: Path,
     report: Path,
     budget: BudgetConfig,
+    language: str | AnalysisLanguage | None = None,
 ) -> dict:
-    sidecar = _newest_review_summary_sidecar(workspace, report)
+    selected_language = normalize_analysis_language(language)
+    sidecar = _newest_review_summary_sidecar(workspace, report, selected_language)
     if sidecar is not None:
         try:
             data = json.loads(sidecar.read_text(errors="replace"))
             if _valid_r_review_summary(data):
                 emit.emit(
                     "info",
-                    stage="r_review_summary",
+                    stage=_analysis_review_summary_stage(selected_language),
                     message=f"used sidecar summary {sidecar.name}",
                 )
                 return data
         except json.JSONDecodeError:
             pass
     text = _read(report, 60_000)
-    prompt = f"""Summarize this R review report using the structured output schema.
+    label = language_label(selected_language)
+    prompt = f"""Summarize this {label} analysis review report using the structured output schema.
 
 Count Critical, High, Medium, and Low findings. Set requires_rerun true if any
 Critical or High issue remains.
@@ -1018,7 +1316,7 @@ language, or a design that cannot identify the claimed estimand.
 
 Budget guidance: {budget.rigor_hint}
 
-R REVIEW REPORT
+{label.upper()} ANALYSIS REVIEW REPORT
 ---
 {text}
 ---
@@ -1029,17 +1327,42 @@ R REVIEW REPORT
             workspace,
             schema=R_REVIEW_SUMMARY_SCHEMA,
             emit=emit,
-            stage="r_review_summary",
+            stage=_analysis_review_summary_stage(selected_language),
             profile="structured_reasoning",
         )
     except Exception as e:
-        emit.emit("info", stage="r_review_summary", message=f"structured R review summary failed: {e}")
+        emit.emit(
+            "info",
+            stage=_analysis_review_summary_stage(selected_language),
+            message=f"structured {label} analysis review summary failed: {e}",
+        )
         return _heuristic_r_review_summary(text)
 
 
-def _newest_review_summary_sidecar(workspace: Path, report: Path) -> Path | None:
+def _summarize_r_review(
+    runner: ClaudeRunner,
+    emit: EventEmitter,
+    workspace: Path,
+    report: Path,
+    budget: BudgetConfig,
+) -> dict:
+    return _summarize_analysis_review(runner, emit, workspace, report, budget, AnalysisLanguage.R)
+
+
+def _analysis_review_summary_stage(language: str | AnalysisLanguage | None = None) -> str:
+    selected_language = normalize_analysis_language(language)
+    return "analysis_review_summary" if selected_language == AnalysisLanguage.PYTHON else "r_review_summary"
+
+
+def _newest_review_summary_sidecar(
+    workspace: Path,
+    report: Path,
+    language: str | AnalysisLanguage | None = None,
+) -> Path | None:
+    selected_language = normalize_analysis_language(language)
+    prefix = "python_review_summary" if selected_language == AnalysisLanguage.PYTHON else "r_review_summary"
     candidates = sorted(
-        (workspace / "quality_reports").glob("r_review_summary*.json"),
+        (workspace / "quality_reports").glob(f"{prefix}*.json"),
         key=lambda p: p.stat().st_mtime_ns,
     )
     after_report = [p for p in candidates if p.stat().st_mtime_ns >= report.stat().st_mtime_ns]
@@ -1081,9 +1404,14 @@ def _write_analysis_manifest(
     review_report_path: str | None = None,
 ) -> None:
     include_result_artifacts = status in {"ok", "degraded"}
-    scripts = _analysis_scripts(workspace) if include_result_artifacts else []
+    selected_language = normalize_analysis_language(state.analysis_language)
+    scripts = _analysis_scripts(workspace, selected_language) if include_result_artifacts else []
+    ingest_scripts = _ingest_scripts(workspace) if include_result_artifacts else []
+    processed_data = _processed_data_files(workspace) if include_result_artifacts else []
     outputs = _output_files(workspace) if include_result_artifacts else []
     script_paths = [p.relative_to(workspace).as_posix() for p in scripts]
+    ingest_script_paths = [p.relative_to(workspace).as_posix() for p in ingest_scripts]
+    processed_data_paths = [p.relative_to(workspace).as_posix() for p in processed_data]
     output_paths = [p.relative_to(workspace).as_posix() for p in outputs]
     failure_class = failure_class or _manifest_failure_class(status, caveats, rejected_artifacts)
     draft_disposition = _draft_disposition_for_failure(
@@ -1100,7 +1428,9 @@ def _write_analysis_manifest(
         "theoretical",
     }
     artifacts = [
+        *[ArtifactRef(path=path, kind="ingest_script", required=False) for path in ingest_script_paths],
         *[ArtifactRef(path=path, kind="script", required=status == "ok") for path in script_paths],
+        *[ArtifactRef(path=path, kind="processed_data", required=False) for path in processed_data_paths],
         *[ArtifactRef(path=path, kind=_artifact_kind(path), required=status == "ok") for path in output_paths],
     ]
     if include_result_artifacts and (workspace / "output" / "diagnostics" / "analysis_exec.log").exists():
@@ -1111,7 +1441,8 @@ def _write_analysis_manifest(
         and include_result_artifacts
         else None
     )
-    review_manifest_path = state.sidecar_paths.get(f"r_review_manifest_round_{state.analysis_rounds_run}")
+    review_manifest_path = state.sidecar_paths.get(f"analysis_review_manifest_round_{state.analysis_rounds_run}")
+    legacy_r_review_manifest_path = state.sidecar_paths.get(f"r_review_manifest_round_{state.analysis_rounds_run}")
     sidecar = SidecarEnvelope(
         sidecar_type="analysis_manifest",
         stage="analysis_loop",
@@ -1124,12 +1455,16 @@ def _write_analysis_manifest(
         caveats=caveats,
         metrics={
             "analysis_rounds_run": state.analysis_rounds_run,
+            "analysis_review_critical_count": state.analysis_review_critical_count,
+            "analysis_review_high_count": state.analysis_review_high_count,
             "r_review_critical_count": state.r_review_critical_count,
             "r_review_high_count": state.r_review_high_count,
             "output_count": len(output_paths),
         },
         payload={
-            "language": state.analysis_language,
+            "language": selected_language.value,
+            "analysis_language": selected_language.value,
+            "analysis_language_label": language_label(selected_language),
             "execution_status": status,
             "empirical_data_policy": "real_data_only",
             "failure_class": failure_class,
@@ -1140,17 +1475,24 @@ def _write_analysis_manifest(
             "promoted_from_staging": include_result_artifacts and bool(script_paths or output_paths),
             "provenance_path": provenance_path,
             "rejected_artifacts": rejected_artifacts or [],
+            "ingest_scripts": ingest_script_paths,
+            "processed_data": processed_data_paths,
             "scripts": script_paths,
-            "run_script": _run_script_rel(workspace) if include_result_artifacts else None,
+            "run_script": _run_script_rel(workspace, selected_language) if include_result_artifacts else None,
             "tables": [p for p in output_paths if p.startswith("output/tables/")],
             "figures": [p for p in output_paths if p.startswith("output/figures/")],
             "diagnostics": [p for p in output_paths if p.startswith("output/diagnostics/")],
             "model_files": [p for p in output_paths if p.startswith("output/analysis/")],
+            "analysis_review_reports": state.analysis_review_report_paths,
+            "latest_analysis_review_manifest": review_manifest_path,
+            "latest_analysis_review_report": review_report_path,
+            "analysis_review_issue_categories": _issue_categories(review_summary),
+            "analysis_review_summary": _compact_review_summary(review_summary),
             "r_review_reports": state.r_review_report_paths,
-            "latest_r_review_manifest": review_manifest_path,
-            "latest_r_review_report": review_report_path,
-            "r_review_issue_categories": _issue_categories(review_summary),
-            "r_review_summary": _compact_review_summary(review_summary),
+            "latest_r_review_manifest": legacy_r_review_manifest_path,
+            "latest_r_review_report": review_report_path if selected_language == AnalysisLanguage.R else None,
+            "r_review_issue_categories": _issue_categories(review_summary) if selected_language == AnalysisLanguage.R else [],
+            "r_review_summary": _compact_review_summary(review_summary) if selected_language == AnalysisLanguage.R else {},
             "limitations": caveats,
         },
     )
@@ -1159,19 +1501,55 @@ def _write_analysis_manifest(
     state.validation_status = sidecar.validation.get("status")
 
 
-def _write_r_review_manifest(
+def _write_analysis_review_manifest(
     state: RunState,
     workspace: Path,
     emit: EventEmitter,
     report: Path,
     summary: dict,
     round_idx: int,
+    language: str | AnalysisLanguage | None = None,
+) -> None:
+    selected_language = normalize_analysis_language(language)
+    _write_single_analysis_review_manifest(
+        state,
+        workspace,
+        emit,
+        report,
+        summary,
+        round_idx,
+        selected_language,
+        sidecar_type="analysis_review_manifest",
+    )
+    if selected_language == AnalysisLanguage.R:
+        _write_single_analysis_review_manifest(
+            state,
+            workspace,
+            emit,
+            report,
+            summary,
+            round_idx,
+            selected_language,
+            sidecar_type="r_review_manifest",
+        )
+
+
+def _write_single_analysis_review_manifest(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    report: Path,
+    summary: dict,
+    round_idx: int,
+    language: AnalysisLanguage,
+    *,
+    sidecar_type: str,
 ) -> None:
     rel = report.relative_to(workspace).as_posix()
     failure_class = _classify_r_review_blocker(summary, _read(report, 60_000))
     issue_categories = _issue_categories(summary)
     sidecar = SidecarEnvelope(
-        sidecar_type="r_review_manifest",
+        sidecar_type=sidecar_type,
         stage="analysis_loop",
         source_markdown=rel,
         summary=str(summary.get("reasoning") or summary.get("summary") or "")[:500],
@@ -1184,6 +1562,8 @@ def _write_r_review_manifest(
         },
         payload={
             "round": round_idx,
+            "analysis_language": language.value,
+            "analysis_language_label": language_label(language),
             "requires_rerun": bool(summary.get("requires_rerun")),
             "issues": summary.get("issues", []),
             "issue_categories": issue_categories,
@@ -1194,8 +1574,27 @@ def _write_r_review_manifest(
         },
     )
     path = write_validated_sidecar(workspace, sidecar, emit=emit)
-    state.sidecar_paths[f"r_review_manifest_round_{round_idx}"] = str(path.relative_to(workspace))
+    state.sidecar_paths[f"{sidecar_type}_round_{round_idx}"] = str(path.relative_to(workspace))
     state.validation_status = sidecar.validation.get("status")
+
+
+def _write_r_review_manifest(
+    state: RunState,
+    workspace: Path,
+    emit: EventEmitter,
+    report: Path,
+    summary: dict,
+    round_idx: int,
+) -> None:
+    _write_analysis_review_manifest(
+        state,
+        workspace,
+        emit,
+        report,
+        summary,
+        round_idx,
+        AnalysisLanguage.R,
+    )
 
 
 def _manifest_failure_class(
@@ -1212,7 +1611,7 @@ def _manifest_failure_class(
         return "synthetic_data"
     if "real data access was not verified" in text or "not automatable" in text:
         return "data_unverified"
-    if "r review" in text or "severe findings" in text:
+    if "analysis review" in text or "r review" in text or "severe findings" in text:
         return "review_requires_attention"
     return "analysis_failed"
 
@@ -1337,18 +1736,21 @@ def _verify_analysis_outputs(
     before_outputs: dict[Path, int],
     *,
     require_regenerated: bool,
+    language: str | AnalysisLanguage | None = None,
 ) -> None:
-    scripts = _analysis_scripts(workspace)
+    selected_language = normalize_analysis_language(language)
+    scripts = _analysis_scripts(workspace, selected_language)
     outputs = _output_files(workspace)
     if not scripts:
-        raise RuntimeError("data-analysis produced no R scripts under scripts/R/")
+        rel_dir = script_dir(selected_language).as_posix()
+        raise RuntimeError(f"data-analysis produced no {language_label(selected_language)} scripts under {rel_dir}/")
     if not outputs:
         raise RuntimeError("data-analysis produced no files under output/")
     if require_regenerated:
         changed_scripts = _changed_after(scripts, before_scripts)
         changed_outputs = _changed_after(outputs, before_outputs)
         if not changed_scripts:
-            raise RuntimeError("data-analysis did not regenerate any R scripts")
+            raise RuntimeError(f"data-analysis did not regenerate any {language_label(selected_language)} scripts")
         if not changed_outputs:
             raise RuntimeError("data-analysis did not regenerate any output artifacts")
 
@@ -1364,7 +1766,9 @@ def _synthetic_data_violations(workspace: Path) -> list[dict[str, str | int]]:
     }
     violations: list[dict[str, str | int]] = []
     candidates = [
+        *sorted((workspace / "scripts" / "ingest").glob("*")),
         *sorted((workspace / "scripts" / "R").glob("*.R")),
+        *sorted((workspace / "scripts" / "python").glob("*.py")),
         *sorted((workspace / "output" / "diagnostics").glob("*.txt")),
         *sorted((workspace / "output" / "diagnostics").glob("*.log")),
         *sorted((workspace / "output" / "diagnostics").glob("*.md")),
@@ -1429,10 +1833,12 @@ def _classify_analysis_failure(message: str) -> str:
         return "invalid_provenance"
     if "idle_timeout_local" in lower or "idle timeout" in lower:
         return "idle_timeout"
+    if "python executable not found" in lower:
+        return "python_dependency_missing"
     if "rscript not found" in lower:
         return "r_dependency_missing"
     if "analysis execution exited" in lower:
-        return "r_exec_failure"
+        return "analysis_exec_failure"
     if "no run-all" in lower or "no run-all orchestrator" in lower:
         return "missing_run_script"
     return "analysis_failed"
@@ -1459,7 +1865,7 @@ def _heuristic_r_review_summary(text: str) -> dict:
         **counts,
         "requires_rerun": counts["critical_count"] > 0 or counts["high_count"] > 0,
         "issues": [],
-        "reasoning": "Heuristic severity counts from the R review report.",
+        "reasoning": "Heuristic severity counts from the analysis review report.",
     }
 
 
@@ -1484,12 +1890,31 @@ def _snapshot(workspace: Path, glob: str) -> dict[Path, int]:
     return {p: p.stat().st_mtime_ns for p in workspace.glob(glob)}
 
 
-def _analysis_scripts(workspace: Path) -> list[Path]:
+def _analysis_scripts(
+    workspace: Path,
+    language: str | AnalysisLanguage | None = None,
+) -> list[Path]:
+    selected_language = normalize_analysis_language(language)
+    contract_name = engine_contract_path(selected_language).name
     return [
         path
-        for path in sorted((workspace / "scripts" / "R").glob("*.R"))
-        if path.name != "00_engine_contract.R"
+        for path in sorted((workspace / script_dir(selected_language)).glob(f"*{script_extension_for_language(selected_language)}"))
+        if path.name != contract_name
     ]
+
+
+def _ingest_scripts(workspace: Path) -> list[Path]:
+    root = workspace / "scripts" / "ingest"
+    if not root.exists():
+        return []
+    return sorted(p for p in root.rglob("*") if p.is_file())
+
+
+def _processed_data_files(workspace: Path) -> list[Path]:
+    root = workspace / "data" / "processed"
+    if not root.exists():
+        return []
+    return sorted(p for p in root.rglob("*") if p.is_file())
 
 
 def _snapshot_outputs(workspace: Path) -> dict[Path, int]:
@@ -1516,6 +1941,10 @@ def _output_files(workspace: Path) -> list[Path]:
 
 
 def _artifact_kind(rel_path: str) -> str:
+    if rel_path.startswith("scripts/ingest/"):
+        return "ingest_script"
+    if rel_path.startswith("data/processed/"):
+        return "processed_data"
     if rel_path.startswith("output/tables/"):
         return "table"
     if rel_path.startswith("output/figures/"):
@@ -1527,9 +1956,16 @@ def _artifact_kind(rel_path: str) -> str:
     return "file"
 
 
-def _run_script_rel(workspace: Path) -> str | None:
+def script_extension_for_language(language: str | AnalysisLanguage | None) -> str:
+    return ".py" if normalize_analysis_language(language) == AnalysisLanguage.PYTHON else ".R"
+
+
+def _run_script_rel(
+    workspace: Path,
+    language: str | AnalysisLanguage | None = None,
+) -> str | None:
     try:
-        return _select_run_script(workspace).relative_to(workspace).as_posix()
+        return _select_run_script(workspace, language).relative_to(workspace).as_posix()
     except RuntimeError:
         return None
 

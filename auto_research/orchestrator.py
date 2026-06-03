@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from auto_research import artifacts, runtime
+from auto_research.analysis_language import language_label, normalize_analysis_language
 from auto_research.budget import BudgetConfig
 from auto_research.budget import get as get_budget
 from auto_research.claude_runner import TransientStageError
@@ -226,6 +227,7 @@ def run(
     codex_plugin_source_path: str | None = None,
     plugin_source_mode: str | PluginSourceMode = PluginSourceMode.BUNDLED,
     installed_plugin_path: str | None = None,
+    analysis_language: str | None = None,
     python_path: str | None = None,
     allow_generated_data_collection: bool = False,
 ) -> int:
@@ -245,6 +247,7 @@ def run(
     )
 
     state = RunState.load_or_create(workspace, mode)
+    persisted_analysis_language = normalize_analysis_language(state.analysis_language).value
     state, _ = runtime.reconcile_stale_state(workspace, state)
     _, is_live, _ = runtime.effective_status(workspace, state)
 
@@ -252,7 +255,12 @@ def run(
         runtime.clear_runtime(workspace)
         clear_pause_request(workspace)
         clear_cancel_request(workspace)
-        state = RunState(workspace_path=str(workspace), budget_mode=mode, run_id=uuid4().hex)
+        state = RunState(
+            workspace_path=str(workspace),
+            budget_mode=mode,
+            run_id=uuid4().hex,
+            analysis_language=persisted_analysis_language,
+        )
     elif state.status in runtime.ACTIVE_STATUSES and is_live:
         raise RuntimeError(f"workspace already has a live run; use --restart: {workspace}")
     elif state.status in runtime.ACTIVE_STATUSES and not resume:
@@ -266,11 +274,13 @@ def run(
     elif not state.run_id:
         state.run_id = uuid4().hex
     active_provider = normalize_provider_mode(provider_mode or state.provider_mode)
+    active_analysis_language = normalize_analysis_language(analysis_language or state.analysis_language)
     if resume:
         clear_pause_request(workspace)
         clear_cancel_request(workspace)
     state.budget_mode = mode  # update in case the user re-ran with a different mode
     state.provider_mode = active_provider.value
+    state.analysis_language = active_analysis_language.value
     state.plugin_source_mode = plugin_bundle.source_mode.value
     state.plugin_source_path = str(plugin_bundle.root)
     state.plugin_version = plugin_bundle.version
@@ -434,6 +444,8 @@ def run(
             budget=budget.name,
             provider_mode=active_provider.value,
             provider_label=getattr(runner, "provider_label", active_provider.value),
+            analysis_language=active_analysis_language.value,
+            analysis_language_label=language_label(active_analysis_language),
             restart=restart,
             resume=resume,
             allow_generated_data_collection=False,
@@ -982,7 +994,8 @@ def _empirical_retry_decision(state: RunState, workspace: Path) -> EmpiricalRetr
         "invalid_provenance",
         "misplaced_provenance",
         "idle_timeout",
-        "r_exec_failure",
+        "analysis_exec_failure",
+        "python_dependency_missing",
         "r_dependency_missing",
         "missing_run_script",
         "provider_exit",
@@ -1009,6 +1022,8 @@ def _analysis_failure_class(workspace: Path) -> str:
     text = " ".join(str(item) for item in [data.get("summary", ""), *list(caveats or [])])
     if isinstance(payload, dict):
         text += " " + " ".join(str(item) for item in payload.get("limitations", []) or [])
+        text += " " + str(payload.get("analysis_review_summary") or "")
+        text += " " + str(payload.get("analysis_review_issue_categories") or "")
         text += " " + str(payload.get("r_review_summary") or "")
         text += " " + str(payload.get("r_review_issue_categories") or "")
         rejected = payload.get("rejected_artifacts")
@@ -1030,7 +1045,10 @@ def _analysis_failure_class(workspace: Path) -> str:
         )
     ):
         return "substantive_identification_blocker"
-    if "r review" in lower and ("critical" in lower or "high" in lower or "severe" in lower):
+    if (
+        ("analysis review" in lower or "r review" in lower or "python review" in lower)
+        and ("critical" in lower or "high" in lower or "severe" in lower)
+    ):
         return "review_requires_attention"
     if "synthetic" in lower or "simulated" in lower or "placeholder" in lower:
         return "synthetic_data"

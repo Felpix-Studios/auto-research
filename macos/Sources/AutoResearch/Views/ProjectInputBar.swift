@@ -50,20 +50,24 @@ struct ProjectInputBar: View {
                     chooseAttachments()
                 } label: {
                     Image(systemName: "paperclip")
+                        .frame(width: 24, height: 24)
                 }
                 .help("Attach PDF")
 
                 TextField("Add steering note for the next stage", text: $message, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
+                    .frame(minWidth: 0, maxWidth: .infinity)
 
                 Button {
                     send()
                 } label: {
-                    Label("Send", systemImage: "paperplane.fill")
+                    Image(systemName: "paperplane.fill")
+                        .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!canSend)
+                .help("Send")
             }
 
             if let errorMessage {

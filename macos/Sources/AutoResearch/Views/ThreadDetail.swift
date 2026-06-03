@@ -20,27 +20,27 @@ struct ThreadDetail: View {
 
             Divider()
 
-            GeometryReader { geometry in
-                let topHeight = topDetailHeight(for: geometry.size.height)
-                VStack(alignment: .leading, spacing: 14) {
-                    ScrollView {
-                        topDetailContent
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
-                    }
-                    .frame(height: topHeight)
-                    .clipped()
-
-                    eventsCard
-                        .frame(minHeight: 180, maxHeight: .infinity)
-                        .layoutPriority(1)
+            VSplitView {
+                ScrollView {
+                    topDetailContent
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading)
+                        .padding(16)
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .frame(minWidth: 0, maxWidth: .infinity)
+                .frame(minHeight: 220, idealHeight: 320, maxHeight: 440)
+                .clipped()
+
+                eventsCard
+                    .padding(16)
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
+                    .clipped()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             Divider()
 
             ProjectInputBar(thread: thread)
+                .frame(minWidth: 0, maxWidth: .infinity)
                 .padding(12)
                 .background(.bar)
         }
@@ -89,16 +89,7 @@ struct ThreadDetail: View {
                 status: thread.status,
                 workspaceURL: thread.workspaceURL
             )
-
-            controlBar
         }
-    }
-
-    private func topDetailHeight(for availableHeight: CGFloat) -> CGFloat {
-        let innerHeight = max(0, availableHeight - 32)
-        let desiredHeight = min(420, max(220, innerHeight * 0.40))
-        let maxHeightLeavingEvents = max(120, innerHeight - 180 - 14)
-        return min(desiredHeight, maxHeightLeavingEvents)
     }
 
     // MARK: - Header
@@ -110,7 +101,9 @@ struct ThreadDetail: View {
                 .bold()
                 .lineLimit(1)
                 .truncationMode(.tail)
-            Spacer()
+                .layoutPriority(1)
+            Spacer(minLength: 8)
+            headerControls
             Button {
                 thread.showInFinder()
             } label: {
@@ -120,7 +113,9 @@ struct ThreadDetail: View {
             .buttonStyle(.borderless)
             .help("Show in Finder")
             StatusIndicator(status: thread.status, diameter: 12)
-            Text(thread.status.label).foregroundStyle(.secondary)
+            Text(thread.status.label)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
         .padding(.horizontal, 16)
         .frame(height: 52, alignment: .center)
@@ -138,13 +133,18 @@ struct ThreadDetail: View {
                 currentStage: thread.currentStage,
                 stagesCompleted: thread.stagesCompleted,
                 events: thread.events,
-                liveActivity: thread.liveActivity
+                liveActivity: thread.liveActivity,
+                runningElapsedSeconds: thread.liveActivity?.elapsedSeconds
             )
 
             metricsGrid
 
             HStack(spacing: 6) {
                 Text("Effort: \(thread.budgetMode.displayName)")
+                Text("·")
+                Text("Provider: \(thread.providerMode.shortLabel)")
+                Text("·")
+                Text("Analysis: \(thread.analysisLanguage.displayName)")
                 Text("·")
                 Text("Stages run: \(thread.stagesCompleted.count)")
             }
@@ -153,6 +153,7 @@ struct ThreadDetail: View {
 
         }
         .padding(14)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color.secondary.opacity(0.06))
@@ -164,7 +165,7 @@ struct ThreadDetail: View {
     }
 
     private var metricsGrid: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 10)], spacing: 10) {
+        FlowLayout(horizontalSpacing: 10, verticalSpacing: 10) {
             MetricTile(
                 icon: "dollarsign.circle",
                 label: "Cost",
@@ -172,18 +173,21 @@ struct ThreadDetail: View {
                 monospacedValue: true,
                 helpText: thread.costForecast?.tooltipText
             )
+            .frame(minWidth: 140, idealWidth: 160, maxWidth: 190, alignment: .leading)
             MetricTile(
                 icon: "arrow.down.circle",
                 label: "Tokens In",
                 value: formatInt(thread.tokensIn),
                 monospacedValue: true
             )
+            .frame(minWidth: 140, idealWidth: 160, maxWidth: 190, alignment: .leading)
             MetricTile(
                 icon: "arrow.up.circle",
                 label: "Tokens Out",
                 value: formatInt(thread.tokensOut),
                 monospacedValue: true
             )
+            .frame(minWidth: 140, idealWidth: 160, maxWidth: 190, alignment: .leading)
             MetricTile(
                 icon: "target",
                 label: "Quality Gate",
@@ -191,6 +195,7 @@ struct ThreadDetail: View {
                 monospacedValue: true,
                 emphasis: qualityEmphasis
             )
+            .frame(minWidth: 140, idealWidth: 160, maxWidth: 190, alignment: .leading)
             MetricTile(
                 icon: "exclamationmark.triangle",
                 label: "Fatal Flaws",
@@ -198,12 +203,14 @@ struct ThreadDetail: View {
                 monospacedValue: true,
                 emphasis: (thread.fatalFlawsCount ?? 0) > 0 ? .danger : .neutral
             )
+            .frame(minWidth: 140, idealWidth: 160, maxWidth: 190, alignment: .leading)
             MetricTile(
                 icon: "arrow.triangle.2.circlepath",
                 label: "QA Rounds",
                 value: "\(thread.qaRoundsRun)",
                 monospacedValue: true
             )
+            .frame(minWidth: 140, idealWidth: 160, maxWidth: 190, alignment: .leading)
         }
     }
 
@@ -231,14 +238,15 @@ struct ThreadDetail: View {
         return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
-    // MARK: - Control bar
+    // MARK: - Header controls
 
-    private var controlBar: some View {
-        HStack(spacing: 12) {
+    private var headerControls: some View {
+        HStack(spacing: 8) {
             primaryButton
             secondaryButton
-            Spacer()
         }
+        .controlSize(.small)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     @ViewBuilder
@@ -337,14 +345,14 @@ struct ThreadDetail: View {
                 .padding(.top, 10)
 
             EventListView(
-                events: thread.events,
-                liveArtifacts: thread.liveArtifacts,
+                snapshot: thread.eventListSnapshot,
                 workspaceURL: thread.workspaceURL,
                 currentStage: thread.currentStage,
                 detailLevel: eventDetailLevel
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(minWidth: 0, maxWidth: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color.secondary.opacity(0.04))

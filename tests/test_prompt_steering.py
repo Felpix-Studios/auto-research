@@ -66,6 +66,8 @@ def test_data_finder_prompt_contains_bounded_contract_and_retry_modes(tmp_path: 
     assert "identification-compatible" in first
     assert "claim strength as exploratory/descriptive" in first
     assert "Budget guidance for data-finder" in first
+    assert "R ingest recipe" in first
+    assert 'analysis_language="r"' in first
     assert "Current IPUMS API collection map" in first
     assert "collection=cps" in first
     assert "collection=usa" in first
@@ -81,6 +83,33 @@ def test_data_finder_prompt_contains_bounded_contract_and_retry_modes(tmp_path: 
     assert "Retry mode: prior data-finder attempt" in second
     assert "Recovery mode: complete the required data-selection decision" in third
     assert "reviewer concern" in third
+
+
+def test_data_finder_prompt_uses_selected_analysis_language(tmp_path: Path):
+    budget = get_budget("fast-and-dirty")
+    r_state = _state(tmp_path)
+    py_state = _state(tmp_path)
+    py_state.analysis_language = "python"
+
+    r_prompt = data_acquirer._build_data_finder_prompt(
+        r_state,
+        budget,
+        tmp_path,
+        extra_context=None,
+        attempt=1,
+    )
+    py_prompt = data_acquirer._build_data_finder_prompt(
+        py_state,
+        budget,
+        tmp_path,
+        extra_context=None,
+        attempt=1,
+    )
+
+    assert "R ingest recipe" in r_prompt
+    assert 'analysis_language="r"' in r_prompt
+    assert "Python ingest recipe" in py_prompt
+    assert 'analysis_language="python"' in py_prompt
 
 
 def test_data_finder_omits_spec_markdown_when_spec_manifest_present(tmp_path: Path):

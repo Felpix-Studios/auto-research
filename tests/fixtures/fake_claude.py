@@ -228,6 +228,13 @@ def _synth_response(workspace: Path, prompt: str) -> str:
     # data_selection prompt
     if "extract the data-selection decision" in lower:
         selection = os.environ.get("FAKE_CLAUDE_DATA_SELECTION", "public")
+        use_python = 'analysis_language: exactly "python"' in lower or "python ingest recipe" in lower
+        language = "python" if use_python else "r"
+        ingest_recipe = (
+            "pandas.read_csv('data/raw/public.csv')"
+            if use_python
+            else "readr::read_csv('data/raw/public.csv')"
+        )
         if selection == "restricted":
             return json.dumps({
                 "data_available": True,
@@ -236,6 +243,8 @@ def _synth_response(workspace: Path, prompt: str) -> str:
                 "access_type": "restricted",
                 "source_url_or_path": "https://example.com/restricted",
                 "analysis_goal": "Would analyze restricted test data if accessible.",
+                "analysis_language": language,
+                "ingest_recipe": "unavailable until approval",
                 "reasoning": "The data require manual approval.",
             })
         return json.dumps({
@@ -245,6 +254,8 @@ def _synth_response(workspace: Path, prompt: str) -> str:
             "access_type": "local_file",
             "source_url_or_path": "data/raw/public.csv",
             "analysis_goal": "Estimate a descriptive relationship in public test data.",
+            "analysis_language": language,
+            "ingest_recipe": ingest_recipe,
             "reasoning": "The data are public and scriptable.",
             "source_kind": "local_file",
         })
@@ -289,6 +300,13 @@ def _synth_response(workspace: Path, prompt: str) -> str:
 
     if p.startswith("/data-finder"):
         restricted = os.environ.get("FAKE_CLAUDE_DATA_SELECTION") == "restricted"
+        use_python = 'analysis_language="python"' in p or "Python ingest recipe" in p
+        language = "python" if use_python else "r"
+        ingest_recipe = (
+            "Python ingest recipe: pandas.read_csv('data/raw/public.csv')"
+            if use_python
+            else "R ingest recipe: readr::read_csv('data/raw/public.csv')"
+        )
         if not restricted:
             write_file(workspace, "data/raw/public.csv", "x,y\n1,2\n")
         write_file(
@@ -298,14 +316,14 @@ def _synth_response(workspace: Path, prompt: str) -> str:
                 "# Data Exploration\n\n"
                 "## Recommended Dataset\n\n"
                 "Restricted Test Dataset. Access requires manual approval.\n"
-                "R ingest recipe: unavailable until approval.\n"
+                f"{'Python ingest recipe' if use_python else 'R ingest recipe'}: unavailable until approval.\n"
             )
             if restricted
             else (
                 "# Data Exploration\n\n"
                 "## Recommended Dataset\n\n"
                 "Public Test Dataset. Local file: data/raw/public.csv\n\n"
-                "R ingest recipe: readr::read_csv('data/raw/public.csv')\n"
+                f"{ingest_recipe}\n"
             ),
         )
         if os.environ.get("FAKE_CLAUDE_SKIP_SIDECARS") != "1":
@@ -328,6 +346,16 @@ def _synth_response(workspace: Path, prompt: str) -> str:
                             if restricted
                             else "Estimate a descriptive relationship in public test data."
                         ),
+                        "analysis_language": language,
+                        "ingest_recipe": (
+                            "unavailable until approval"
+                            if restricted
+                            else (
+                                "pandas.read_csv('data/raw/public.csv')"
+                                if use_python
+                                else "readr::read_csv('data/raw/public.csv')"
+                            )
+                        ),
                         "reasoning": (
                             "The data require manual approval."
                             if restricted
@@ -342,6 +370,62 @@ def _synth_response(workspace: Path, prompt: str) -> str:
     if p.startswith("/data-analysis"):
         if os.environ.get("FAKE_CLAUDE_MISSING_ANALYSIS_OUTPUTS") == "1":
             return "Analysis failed to write artifacts."
+        use_python = "Use Python" in p or "scripts/python" in p
+        if use_python:
+            existing = list((workspace / "scripts" / "python").glob("analysis_*.py"))
+            idx = len(existing) + 1
+            script_body = "from pathlib import Path\n# fake python analysis\n"
+            if os.environ.get("FAKE_CLAUDE_ANALYSIS_SYNTHETIC") == "1":
+                script_body += "# synthetic placeholder panel for test\n"
+            write_file(workspace, f"scripts/python/analysis_{idx}.py", script_body)
+            write_file(
+                workspace,
+                "scripts/python/run_all.py",
+                "\n".join([
+                    "from pathlib import Path",
+                    "import json",
+                    "for p in ['output/tables', 'output/figures', 'output/diagnostics', 'output/analysis']:",
+                    "    Path(p).mkdir(parents=True, exist_ok=True)",
+                    "Path('output/tables/table_from_run_all.tex').write_text('table\\n')",
+                    "Path('output/figures/figure_from_run_all.png').write_text('figure\\n')",
+                    "Path('output/diagnostics/diagnostics_from_run_all.txt').write_text('diagnostics ok\\n')",
+                    "Path('output/analysis/model_from_run_all.pkl').write_text('model\\n')",
+                    "Path('output/analysis/data_provenance.json').write_text(json.dumps({'inputs': [{'path': 'data/raw/public.csv'}]}) + '\\n')",
+                    "",
+                ]),
+            )
+            if os.environ.get("FAKE_CLAUDE_ANALYSIS_SCRIPTS_ONLY") == "1":
+                return "Python analysis scripts written but not executed."
+            if os.environ.get("FAKE_CLAUDE_ANALYSIS_RUN_STATUS_ONLY") == "1":
+                write_file(
+                    workspace,
+                    "output/diagnostics/run_status.txt",
+                    "Run status: scripts/python/run_all.py -- BLOCKED at execution\n",
+                )
+                return "Python analysis scripts written; execution blocked."
+            write_file(workspace, f"output/tables/table_{idx}.tex", "\\begin{tabular}{lr}A & 1\\\\\\end{tabular}\n")
+            write_file(workspace, f"output/figures/figure_{idx}.png", "fakepng")
+            write_file(workspace, f"output/diagnostics/diagnostics_{idx}.txt", "diagnostics ok\n")
+            write_file(
+                workspace,
+                "output/diagnostics/causal_credibility.json",
+                json.dumps(
+                    {
+                        "claim_strength": "descriptive",
+                        "diagnostic_failures": [],
+                        "recommended_framing": "Descriptive fake Python analysis.",
+                        "needs_new_data": False,
+                        "needs_new_analysis": False,
+                    }
+                ),
+            )
+            write_file(workspace, f"output/analysis/model_{idx}.pkl", "fakepkl")
+            write_file(
+                workspace,
+                "output/analysis/data_provenance.json",
+                json.dumps({"inputs": [{"path": "data/raw/public.csv"}]}),
+            )
+            return "Python analysis written."
         existing = list((workspace / "scripts" / "R").glob("analysis_*.R"))
         idx = len(existing) + 1
         script_body = "library(readr)\n# fake analysis\n"
@@ -416,6 +500,46 @@ def _synth_response(workspace: Path, prompt: str) -> str:
             json.dumps({"inputs": [{"path": "data/raw/public.csv"}]}),
         )
         return "Analysis written."
+
+    if "Review the Python empirical analysis pipeline" in p:
+        existing = list((workspace / "quality_reports").glob("*_python_review.md"))
+        idx = len(existing) + 1
+        mode = os.environ.get("FAKE_CLAUDE_PY_REVIEW", "clean")
+        if mode == "critical" or (mode == "critical_once" and idx == 1):
+            body = "# Python Analysis Review\n\n## Critical\n\n- Critical: causal credibility fake issue with failed pretrend diagnostics.\n"
+            critical = 1
+        else:
+            body = "# Python Analysis Review\n\nNo severe issues.\n"
+            critical = 0
+        write_file(workspace, f"quality_reports/test_{idx}_python_review.md", body)
+        if os.environ.get("FAKE_CLAUDE_SKIP_SIDECARS") != "1":
+            write_file(
+                workspace,
+                f"quality_reports/python_review_summary_round_{idx}.json",
+                json.dumps(
+                    {
+                        "critical_count": critical,
+                        "high_count": 0,
+                        "medium_count": 0,
+                        "low_count": 0,
+                        "requires_rerun": critical > 0,
+                        "issues": [
+                            {
+                                "severity": "Critical",
+                                "summary": "Causal credibility fake issue with failed pretrend diagnostics.",
+                                "category": "identification",
+                                "transient": False,
+                                "allows_draft": True,
+                                "requires_new_data": False,
+                                "requires_new_analysis": True,
+                                "recommended_disposition": "proceed_with_caveats",
+                            }
+                        ] if critical else [],
+                        "reasoning": "Fake Python review summary.",
+                    }
+                ),
+            )
+        return "Python review written."
 
     if p.startswith("/review-r"):
         existing = list((workspace / "quality_reports").glob("*_r_review.md"))

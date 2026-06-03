@@ -2,23 +2,19 @@ import Foundation
 
 enum ViewRenderProbe {
     static func mark(_ name: String) {
-        #if DEBUG
-        guard ProcessInfo.processInfo.environment["AUTO_RESEARCH_RENDER_PROBE"] == "1" else {
-            return
-        }
+        guard RenderProbeState.isEnabled else { return }
         RenderProbeState.shared.mark(name)
-        #endif
     }
 }
 
-#if DEBUG
 private final class RenderProbeState {
     static let shared = RenderProbeState()
+    static let isEnabled = ProcessInfo.processInfo.environment["AUTO_RESEARCH_RENDER_PROBE"] == "1"
 
     private let lock = NSLock()
     private var buckets: [String: [Date]] = [:]
     private let windowSeconds: TimeInterval = 10
-    private let warningThreshold = 120
+    private let warningThreshold = 60
 
     func mark(_ name: String) {
         let now = Date()
@@ -33,4 +29,3 @@ private final class RenderProbeState {
         }
     }
 }
-#endif

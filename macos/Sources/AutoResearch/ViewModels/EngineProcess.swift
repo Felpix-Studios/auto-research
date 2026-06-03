@@ -4,6 +4,7 @@ final class EngineProcess {
     private let workspaceURL: URL
     private let mode: BudgetMode
     private let providerMode: ProviderMode
+    private let analysisLanguage: AnalysisLanguage
     private let pythonPath: String
     private let claudePath: String
     private let codexPath: String
@@ -29,6 +30,7 @@ final class EngineProcess {
         workspaceURL: URL,
         mode: BudgetMode,
         providerMode: ProviderMode,
+        analysisLanguage: AnalysisLanguage,
         settings: AppSettings,
         resume: Bool = false,
         restart: Bool = false
@@ -36,6 +38,7 @@ final class EngineProcess {
         self.workspaceURL = workspaceURL
         self.mode = mode
         self.providerMode = providerMode
+        self.analysisLanguage = analysisLanguage
         self.pythonPath = settings.pythonPath
         self.claudePath = settings.claudePath
         self.codexPath = settings.codexPath
@@ -71,38 +74,41 @@ final class EngineProcess {
         guard !hasStarted else { return }
         hasStarted = true
 
-        process.executableURL = URL(fileURLWithPath: pythonPath)
-        var arguments = [
+        var engineArguments = [
+            pythonPath,
             "-m", "auto_research.engine", "run",
             "--workspace", workspaceURL.path,
             "--mode", mode.rawValue,
             "--provider-mode", providerMode.rawValue,
+            "--analysis-language", analysisLanguage.rawValue,
             "--claude-bin", claudePath,
             "--codex-bin", codexPath,
             "--plugin-source-mode", pluginSourceMode,
         ]
         if pluginSourceMode == "installed" {
-            arguments.append(contentsOf: ["--installed-plugin-path", installedPluginPath])
+            engineArguments.append(contentsOf: ["--installed-plugin-path", installedPluginPath])
         }
         if !ingestModel.isEmpty {
-            arguments.append(contentsOf: ["--ingest-model", ingestModel])
+            engineArguments.append(contentsOf: ["--ingest-model", ingestModel])
         }
         if !reasoningModel.isEmpty {
-            arguments.append(contentsOf: ["--reasoning-model", reasoningModel])
+            engineArguments.append(contentsOf: ["--reasoning-model", reasoningModel])
         }
         if !pluginModel.isEmpty {
-            arguments.append(contentsOf: ["--plugin-model", pluginModel])
+            engineArguments.append(contentsOf: ["--plugin-model", pluginModel])
         }
         if !codexModel.isEmpty {
-            arguments.append(contentsOf: ["--codex-model", codexModel])
+            engineArguments.append(contentsOf: ["--codex-model", codexModel])
         }
         if resume {
-            arguments.append("--resume")
+            engineArguments.append("--resume")
         }
         if restart {
-            arguments.append("--restart")
+            engineArguments.append("--restart")
         }
-        process.arguments = arguments
+
+        process.executableURL = URL(fileURLWithPath: pythonPath)
+        process.arguments = ["-c", Self.detachedLauncherScript] + engineArguments
         process.currentDirectoryURL = workspaceURL
         var environment = ProcessInfo.processInfo.environment
         if let ipumsKey = CredentialStore.shared.get("ipums") {
@@ -121,16 +127,20 @@ final class EngineProcess {
            FileManager.default.fileExists(atPath: bundleURL.appendingPathComponent(".claude-plugin/plugin.json").path) {
             environment["AUTO_RESEARCH_PLUGIN_BUNDLE_ROOT"] = bundleURL.path
         }
-        process.environment = environment
 
         let controlURL = workspaceURL.appendingPathComponent("control", isDirectory: true)
         try FileManager.default.createDirectory(at: controlURL, withIntermediateDirectories: true)
-        stdoutHandle = try Self.openAppendHandle(
-            controlURL.appendingPathComponent("engine.stdout.log")
-        )
-        stderrHandle = try Self.openAppendHandle(
-            controlURL.appendingPathComponent("engine.stderr.log")
-        )
+        let stdoutURL = controlURL.appendingPathComponent("engine.stdout.log")
+        let stderrURL = controlURL.appendingPathComponent("engine.stderr.log")
+        environment["AUTO_RESEARCH_ENGINE_STDOUT_LOG"] = stdoutURL.path
+        environment["AUTO_RESEARCH_ENGINE_STDERR_LOG"] = stderrURL.path
+        environment["AUTO_RESEARCH_ENGINE_LAUNCH_PID"] = controlURL
+            .appendingPathComponent("engine.launch.pid")
+            .path
+        process.environment = environment
+
+        stdoutHandle = try Self.openAppendHandle(stdoutURL)
+        stderrHandle = try Self.openAppendHandle(stderrURL)
         process.standardOutput = stdoutHandle
         process.standardError = stderrHandle
 
@@ -165,4 +175,36 @@ final class EngineProcess {
         try handle.seekToEnd()
         return handle
     }
+
+    private static let detachedLauncherScript = """
+import os
+import subprocess
+import sys
+
+stdout_path = os.environ.pop("AUTO_RESEARCH_ENGINE_STDOUT_LOG")
+stderr_path = os.environ.pop("AUTO_RESEARCH_ENGINE_STDERR_LOG")
+pid_path = os.environ.pop("AUTO_RESEARCH_ENGINE_LAUNCH_PID", "")
+command = sys.argv[1:]
+if not command:
+    raise SystemExit("missing engine command")
+
+stdin = open(os.devnull, "rb")
+stdout = open(stdout_path, "ab", buffering=0)
+stderr = open(stderr_path, "ab", buffering=0)
+process = subprocess.Popen(
+    command,
+    stdin=stdin,
+    stdout=stdout,
+    stderr=stderr,
+    cwd=os.getcwd(),
+    env=os.environ.copy(),
+    start_new_session=True,
+    close_fds=True,
+)
+if pid_path:
+    tmp_path = f"{pid_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        handle.write(f"{process.pid}\\n")
+    os.replace(tmp_path, pid_path)
+"""
 }

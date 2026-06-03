@@ -8,7 +8,7 @@ import pytest
 
 import auto_research.claude_runner as claude_runner_module
 from auto_research import runtime
-from auto_research.budget import OPUS_47, SONNET_46
+from auto_research.budget import OPUS_48, SONNET_46
 from auto_research.claude_profiles import plugin_skill
 from auto_research.claude_runner import ClaudeRunner
 from auto_research.events import EventEmitter
@@ -50,9 +50,9 @@ def test_build_cmd_always_skips_claude_permissions(tmp_path: Path, profile: str 
 
 def test_build_cmd_includes_profile_model(tmp_path: Path):
     runner = ClaudeRunner(claude_bin="claude")
-    cmd, _, _ = runner._build_cmd(tmp_path, profile=plugin_skill("claude-opus-4-7"))
+    cmd, _, _ = runner._build_cmd(tmp_path, profile=plugin_skill("claude-opus-4-8"))
 
-    assert cmd[cmd.index("--model") + 1] == "claude-opus-4-7"
+    assert cmd[cmd.index("--model") + 1] == "claude-opus-4-8"
 
 
 def test_build_cmd_routes_low_lit_review_to_sonnet_medium(tmp_path: Path):
@@ -78,7 +78,7 @@ def test_build_cmd_routes_medium_analysis_to_opus_max(tmp_path: Path):
     cmd, _, route = runner._build_cmd(tmp_path, stage="analysis_r1")
 
     assert route.route_key == "analysis"
-    assert cmd[cmd.index("--model") + 1] == OPUS_47
+    assert cmd[cmd.index("--model") + 1] == OPUS_48
     assert cmd[cmd.index("--effort") + 1] == "max"
 
 

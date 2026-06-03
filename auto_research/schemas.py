@@ -103,6 +103,8 @@ DATA_SELECTION_SCHEMA: dict[str, Any] = {
         "access_type": {"type": "string", "enum": ["public", "restricted", "none"]},
         "source_url_or_path": {"type": "string"},
         "analysis_goal": {"type": "string"},
+        "analysis_language": {"type": "string", "enum": ["r", "python"]},
+        "ingest_recipe": {"type": "string"},
         "reasoning": {"type": "string"},
         "source_kind": {
             "type": "string",
@@ -315,6 +317,8 @@ DATA_SELECTION_SCHEMA: dict[str, Any] = {
         },
         "source_url_or_path": {"type": "string"},
         "analysis_goal": {"type": "string"},
+        "analysis_language": {"type": "string", "enum": ["r", "python"]},
+        "ingest_recipe": {"type": "string"},
         "reasoning": {"type": "string"},
         "source_kind": {
             "type": "string",

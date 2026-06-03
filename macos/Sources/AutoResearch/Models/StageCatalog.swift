@@ -97,7 +97,7 @@ enum StageCatalog {
             displayName: "Analysis Loop",
             aliases: ["analysis"],
             isLoop: true,
-            loopInvocationPrefixes: ["analysis", "review_r"]
+            loopInvocationPrefixes: ["analysis", "review_r", "review_py"]
         ),
         StageInfo(
             key: "draft",
@@ -172,6 +172,8 @@ enum StageCatalog {
             return info(for: "data_finder")
         case "r_review_summary":
             return info(for: "analysis_loop")
+        case "analysis_review_summary":
+            return info(for: "analysis_loop")
         case "proofread_initial", "revise_proofread":
             return info(for: "proofread_revise")
         case "provider_docs_ipums":
@@ -217,6 +219,9 @@ enum StageCatalog {
         }
         if let round = roundNumber(name, prefix: "review_r_r") {
             return "R review round \(round)"
+        }
+        if let round = roundNumber(name, prefix: "review_py_r") {
+            return "Python review round \(round)"
         }
         if let round = roundNumber(name, prefix: "review_paper_r") {
             return "Manuscript review round \(round)"

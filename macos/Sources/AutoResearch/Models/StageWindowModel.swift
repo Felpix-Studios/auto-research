@@ -6,6 +6,7 @@ struct StageWindowItem: Identifiable, Equatable {
     let status: StageStatus
     let durationSeconds: Double?
     let startedAt: Date?
+    let runningElapsedSeconds: Double?
     let isSynthetic: Bool
 }
 
@@ -32,7 +33,8 @@ struct StageWindowModel: Equatable {
         currentStage: String?,
         stagesCompleted: [String],
         events: [EngineEvent],
-        fallbackStartedAt: Date? = nil
+        fallbackStartedAt: Date? = nil,
+        runningElapsedSeconds: Double? = nil
     ) -> StageWindowModel {
         let completedKeys = Set(stagesCompleted.compactMap { StageCatalog.info(for: $0)?.key })
         let lastCompletedIndex = stagesCompleted
@@ -49,6 +51,7 @@ struct StageWindowModel: Equatable {
                 status: .completed,
                 durationSeconds: nil,
                 startedAt: nil,
+                runningElapsedSeconds: nil,
                 isSynthetic: true
             )
             return StageWindowModel(previous: previous, current: current, next: nil, currentKey: current.id)
@@ -61,6 +64,7 @@ struct StageWindowModel: Equatable {
                 status: .pending,
                 durationSeconds: nil,
                 startedAt: nil,
+                runningElapsedSeconds: nil,
                 isSynthetic: true
             )
             let next = StageCatalog.all.first.map { item(for: $0, status: .pending, events: events) }
@@ -89,7 +93,8 @@ struct StageWindowModel: Equatable {
             for: stage,
             status: currentStatus,
             events: events,
-            fallbackStartedAt: fallbackStartedAt
+            fallbackStartedAt: fallbackStartedAt,
+            runningElapsedSeconds: currentStatus == .running ? runningElapsedSeconds : nil
         )
         let next = currentIndex + 1 < StageCatalog.all.count
             ? item(for: StageCatalog.all[currentIndex + 1], status: .pending, events: events)
@@ -157,7 +162,8 @@ struct StageWindowModel: Equatable {
         for stage: StageInfo,
         status: StageStatus,
         events: [EngineEvent],
-        fallbackStartedAt: Date? = nil
+        fallbackStartedAt: Date? = nil,
+        runningElapsedSeconds: Double? = nil
     ) -> StageWindowItem {
         let startedAt = startedAt(for: stage, events: events) ?? fallbackStartedAt
         return StageWindowItem(
@@ -166,6 +172,7 @@ struct StageWindowModel: Equatable {
             status: status,
             durationSeconds: durationSeconds(for: stage, events: events),
             startedAt: status == .running ? startedAt : nil,
+            runningElapsedSeconds: status == .running ? runningElapsedSeconds : nil,
             isSynthetic: false
         )
     }

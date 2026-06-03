@@ -4,8 +4,10 @@
   "canonical_provider": "claude",
   "plugin_version": "1.0.4",
   "origin_path": "/Users/kevin/Developer/2026/social-science-research",
-  "tree_hash": "1a07606f9270ab56694fab89f99a488c3e160851820d5ed44ac06000a32619dc",
-  "vendored_at": "2026-05-21T05:05:24Z",
+  "origin_branch": "main",
+  "origin_commit": "b2e996e",
+  "tree_hash": "b13b451fbb4d69ab58fbf57071662c42de93f5077da40f33b659522b11a14e9d",
+  "vendored_at": "2026-05-31T21:26:15.882945Z",
   "included_hidden_skills": [
     ".claude/skills/deep-audit/SKILL.md"
   ],
@@ -15,6 +17,7 @@
     "manuscripts/",
     "output/",
     "scripts/",
-    "skills-eval-workspace/"
+    "skills-eval-workspace/",
+    "__pycache__/"
   ]
 }

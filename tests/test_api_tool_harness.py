@@ -17,6 +17,43 @@ def test_tool_harness_rejects_protected_write(tmp_path: Path):
     assert "protected file" in result.content
 
 
+def test_tool_harness_reads_materialized_plugin_files(tmp_path: Path):
+    plugin_file = (
+        tmp_path
+        / ".auto_research"
+        / "plugin"
+        / "social-science-research"
+        / "skills"
+        / "data-analysis"
+        / "references"
+        / "identification-r.md"
+    )
+    plugin_file.parent.mkdir(parents=True)
+    plugin_file.write_text("# Identification Diagnostics\n")
+    tools = WorkspaceTools(tmp_path)
+
+    result = tools.run(
+        "read_file",
+        {"path": ".auto_research/plugin/social-science-research/skills/data-analysis/references/identification-r.md"},
+    )
+
+    assert result.ok
+    assert "Identification Diagnostics" in result.content
+
+
+def test_tool_harness_rejects_materialized_plugin_writes(tmp_path: Path):
+    tools = WorkspaceTools(tmp_path)
+    result = tools.run(
+        "write_file",
+        {
+            "path": ".auto_research/plugin/social-science-research/skills/data-analysis/references/identification-r.md",
+            "content": "x",
+        },
+    )
+    assert not result.ok
+    assert "protected plugin copy" in result.content
+
+
 def test_tool_harness_runs_allowed_command_without_secret_env(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "secret")
     tools = WorkspaceTools(tmp_path)

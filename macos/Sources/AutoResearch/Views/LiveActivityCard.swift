@@ -26,7 +26,7 @@ struct LiveActivityCard: View {
 
     private struct ActiveActivity {
         let stage: String
-        let invocationDate: Date?
+        let elapsedSeconds: Double?
         let promptPreview: String?
         let tracePath: String?
         let lastText: String?
@@ -52,7 +52,7 @@ struct LiveActivityCard: View {
         let hasTool = !(liveActivity.lastToolName ?? "").isEmpty
         return ActiveActivity(
             stage: stage,
-            invocationDate: liveActivity.startedAtDate,
+            elapsedSeconds: liveActivity.elapsedSeconds,
             promptPreview: nil,
             tracePath: liveActivity.tracePath,
             lastText: liveActivity.lastTextExcerpt,
@@ -157,7 +157,7 @@ struct LiveActivityCard: View {
 
         return ActiveActivity(
             stage: stage,
-            invocationDate: invocation.date,
+            elapsedSeconds: invocation.date.map { max(0, Date().timeIntervalSince($0)) },
             promptPreview: invocation.promptPreview,
             tracePath: invocation.tracePath,
             lastText: lastText,
@@ -216,6 +216,7 @@ struct LiveActivityCard: View {
             RoundedRectangle(cornerRadius: 12)
                 .stroke(Color.accentColor.opacity(0.25), lineWidth: 1)
         )
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Header
@@ -231,6 +232,9 @@ struct LiveActivityCard: View {
             Text(stageDisplayName(activity.stage))
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             if let attempt = activity.retryAttempt, attempt > 1 {
                 attemptBadge(attempt)
@@ -238,7 +242,7 @@ struct LiveActivityCard: View {
 
             Spacer(minLength: 0)
 
-            elapsedTimer(start: activity.invocationDate)
+            elapsedLabel(seconds: activity.elapsedSeconds)
         }
     }
 
@@ -254,14 +258,12 @@ struct LiveActivityCard: View {
     }
 
     @ViewBuilder
-    private func elapsedTimer(start: Date?) -> some View {
-        if let start {
-            TimelineView(.periodic(from: start, by: 1.0)) { context in
-                Text(formatElapsed(seconds: context.date.timeIntervalSince(start)))
-                    .font(.caption.weight(.medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
+    private func elapsedLabel(seconds: Double?) -> some View {
+        if let seconds {
+            Text(formatElapsed(seconds: seconds))
+                .font(.caption.weight(.medium))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -330,6 +332,8 @@ struct LiveActivityCard: View {
             Text(toolCountLabel(activity.toolCalls))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
 
             Spacer(minLength: 0)
 

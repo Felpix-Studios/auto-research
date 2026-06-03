@@ -38,6 +38,7 @@ def test_data_finder_budget_caps_candidate_datasets():
 
 
 def test_review_and_revise_budgets_use_stage_specific_limits():
+    assert "Findings maximum: 30" in output_budget_text("review_py_r1")
     assert "Findings maximum: 20" in output_budget_text("review_paper_r2")
     assert "5000 words" in output_budget_text("review_paper_r2")
     assert "Revision summary maximum: 1000 words" in output_budget_text("revise_paper_r1")
@@ -51,6 +52,8 @@ def test_non_analysis_claude_stage_policies_use_thirty_minute_idle_timeout():
         "provider_docs_ipums",
         "draft",
         "review_r_r1",
+        "review_py_r1",
+        "analysis_review_summary",
         "quality_gate_r1",
         "review_paper_r1",
         "revise_paper_r1",

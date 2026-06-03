@@ -1,6 +1,7 @@
 ---
 name: data-analysis
-description: "End-to-end data analysis workflow in R or Python — from exploration through regression to publication-ready tables and figures. Make sure to use this skill whenever the user wants to run any empirical analysis, write analysis code, or produce output from data. Triggers include: \"analyze this data\", \"run a regression\", \"write R code for this\", \"write Python code for this\", \"I have a dataset\", \"help me with this regression\", \"run a DiD\", \"run an RDD\", \"event study\", \"IV regression\", \"fit a model\", \"produce a table\", \"make a figure\", \"explore my data\", or any request involving a dataset path or empirical estimation."
+description: "End-to-end data analysis in R or Python — exploration through regression to publication-ready tables and figures. Use when running empirical analysis, writing analysis code, or producing output from data."
+when_to_use: "analyze data, run regression, write R code, write Python code, I have a dataset, help with regression, DiD, RDD, event study, IV regression, fit a model, produce a table, make a figure, explore data, dataset path, empirical estimation"
 argument-hint: "[dataset path or description of analysis goal]"
 allowed-tools: ["Read", "Grep", "Glob", "Write", "Edit", "Bash", "Task", "AskUserQuestion"]
 ---
@@ -14,58 +15,12 @@ Run an end-to-end data analysis in R or Python: load, explore, analyze, and prod
 
 ## Phase 0: Choose Language
 
-Determine language from `$ARGUMENTS` or ask the user:
-- User mentions `tidyverse`, `fixest`, `lm`, `.R` context → **R track**
-- User mentions `pandas`, `statsmodels`, `sklearn`, `.py` or `.ipynb` context → **Python track**
-- Dataset is `.csv`/`.parquet` with no language cue → use AskUserQuestion with a single-select menu:
-  - header: "Language"
-  - question: "Which language should I use for this analysis?"
-  - options:
-    - label: "R (Recommended)", description: "tidyverse, fixest, ggplot2 — full plugin support with coding conventions and R reviewer"
-    - label: "Python", description: "pandas, statsmodels — supported for analysis scripts and figures"
-    - label: "Both", description: "R for figures and tables, Python for data processing"
+R is the default. If ambiguous, use AskUserQuestion to pick R (Recommended — tidyverse/fixest/ggplot2, full plugin support including r-reviewer) or Python (pandas/statsmodels). Pick R when the project has existing `.R` code; Python when it has existing `.py` or `.ipynb`.
 
 
 ## Phase 0.5: Ingest Non-Tabular Inputs
 
-If `$ARGUMENTS` points to a PDF, scraped HTML page, government portal URL, or other non-tabular source, extract it into a tidy dataset before Phase 1. Skip this phase when the input is already a flat file (`.csv`, `.parquet`, `.dta`, `.rds`, `.feather`, `.json`).
-
-### Detection cues
-- File extension: `.pdf`, `.html`, `.htm`, `.xml`
-- URL points to a portal: FRED, BLS, Census, Eurostat, World Bank, IMF, IPUMS
-- Description mentions "scrape", "extract from", "table on page X", or "OCR"
-
-### R recipes
-| Source | Package | Pattern |
-|---|---|---|
-| PDF tables | `tabulizer`, `pdftools` | `tabulizer::extract_tables("file.pdf", pages = 3)` |
-| Scanned PDFs (OCR) | `tesseract` | `tesseract::ocr("file.png")` |
-| HTML tables | `rvest` | `read_html(url) %>% html_table()` |
-| Generic scrape | `rvest`, `httr2` | `read_html(url) %>% html_elements(".css-selector")` |
-| FRED | `fredr` | `fredr(series_id = "UNRATE")` |
-| BLS | `blsAPI` | `blsAPI(payload)` |
-| Census / ACS | `tidycensus` | `get_acs(geography, variables, year)` |
-| World Bank | `WDI` | `WDI(indicator = "NY.GDP.MKTP.CD", country = "all")` |
-
-### Python recipes
-| Source | Package | Pattern |
-|---|---|---|
-| PDF text | `pdfplumber` | `pdfplumber.open(path).pages[0].extract_text()` |
-| PDF tables | `camelot` | `camelot.read_pdf(path, pages='3')` |
-| Scanned PDFs | `pytesseract`, `Pillow` | `pytesseract.image_to_string(Image.open(...))` |
-| HTML tables | `pandas` | `pd.read_html(url)[0]` |
-| Generic scrape | `bs4`, `httpx` | `BeautifulSoup(httpx.get(url).text, "html.parser")` |
-| FRED | `fredapi` | `Fred(api_key).get_series("UNRATE")` |
-| Census / ACS | `census` | `Census(api_key).acs5.state(...)` |
-
-### Output requirements
-1. Save the ingest script separately at `scripts/ingest/[name]_ingest.R` (or `.py`) — distinct from the analysis script so the slow extraction step does not rerun every analysis.
-2. Save the cleaned intermediate to `data/processed/[name].csv` or `.parquet`.
-3. Save a short extraction memo to `quality_reports/ingest_[name].md`: source URL/file, date pulled, page range or CSS selectors, row count, dropped rows and reason.
-4. Phase 1 reads from `data/processed/` — not the raw source.
-
-### When to ask
-If the source is ambiguous (which table, which page, which date range), ask once with AskUserQuestion before extracting. Do not guess on legal or government documents — the wrong table is worse than no table.
+If `$ARGUMENTS` points to a PDF, HTML page, government portal URL, or other non-tabular source, Read `${CLAUDE_SKILL_DIR}/references/ingest-recipes.md` and follow it before Phase 1. Skip this phase for flat files (`.csv`, `.parquet`, `.dta`, `.rds`, `.feather`, `.json`).
 
 
 ## R Track
@@ -74,11 +29,11 @@ If the source is ambiguous (which table, which page, which date range), ask once
 - Follow `rules/r-code-conventions.md` for all standards
 - Save scripts to `scripts/R/` with descriptive names
 - Save all outputs (figures, tables, lean RDS summaries) to `output/`
-- Use `saveRDS()` for compact objects needed downstream; do not serialize giant model environments by default
+- Use `saveRDS()` for compact objects needed downstream; do not serialize giant model environments or raw panels by default
 - Run `r-reviewer` on the generated script before presenting results
 
 ### Phase 1: Setup and Data Loading
-1. Create R script with proper header (title, author, purpose, inputs, outputs)
+1. Create R script with proper header (title, author, purpose, inputs, outputs) — Read `${CLAUDE_SKILL_DIR}/templates/analysis-script.R` and adapt
 2. Load required packages at top (`library()`, never `require()`)
 3. Set seed once at top: `set.seed(42)`
 4. Create output directories: `dir.create("output/analysis", recursive = TRUE, showWarnings = FALSE)`
@@ -99,68 +54,7 @@ If the source is ambiguous (which table, which page, which date range), ask once
 
 ### Phase 3.5: Identification Diagnostics
 
-Run the design-specific diagnostics referees expect to see *for the design being claimed*. This phase is mandatory for any analysis with a causal interpretation. Detect the design from the analysis goal and the model call (`feols(... | id + t)` with treatment-timing → DiD; `rdrobust` → RDD; `feols(y ~ ... | 0 | endog ~ instr)` → IV). Ask once with AskUserQuestion only if the design is genuinely ambiguous.
-
-Save every diagnostic figure to `output/diagnostics/` and every numerical result to RDS for `/quality-gate` and `/write-paper` to consume.
-
-### Causal-Claim Gate
-
-After running the relevant diagnostics, decide the strongest defensible claim:
-
-- `causal` only if the design diagnostics support the identifying assumptions well enough for the claimed estimand.
-- `descriptive` when the estimates are real and useful but identification assumptions are not credible.
-- `exploratory` when diagnostics are mixed or fail but the exercise still informs feasibility or patterns.
-- `proposal` when the available data cannot support interpretable estimates.
-
-If diagnostics fail, first try a better supported estimand/specification using the verified data. If no credible causal design is supported, demote the framing instead of forcing the original causal claim. Write `output/diagnostics/causal_credibility.json` with:
-
-```json
-{
-  "claim_strength": "causal | descriptive | exploratory | proposal",
-  "diagnostic_failures": ["..."],
-  "recommended_framing": "...",
-  "needs_new_data": false,
-  "needs_new_analysis": false
-}
-```
-
-The manuscript may use descriptive or exploratory real-data results, but must not describe them as clean causal evidence unless `claim_strength` is `causal`.
-
-**DiD / event study:**
-- Pre-trends event-study coefficients with 95% CI via `fixest::iplot()` (or `ggiplot::ggiplot()`)
-- If staggered timing: re-estimate with `fixest::feols(y ~ sunab(g, t) | id + t)`, `did::att_gt()` (Callaway-Sant'Anna), or `DIDmultiplegt::did_multiplegt_dyn()` (de Chaisemartin); compare to TWFE headline
-- `bacondecomp::bacon()` when TWFE is the headline estimate
-- Placebo outcome and/or placebo period when available
-
-**RDD:**
-- `rddensity::rddensity(X, c = cutoff)` for the McCrary-type density discontinuity test — report t-stat and p-value
-- `rdrobust::rdbwselect(y, x, c)` for optimal bandwidth; re-estimate at 0.5×, 1×, 2× the optimal
-- Donut-hole sensitivity: drop observations within ε of the cutoff and re-estimate
-- Covariate balance at the cutoff using `rdrobust::rdrobust(z, x, c)` for each covariate z
-
-**IV:**
-- `fixest::feols(y ~ controls | fe | endog ~ instr)` — report the effective F via `fitstat(., "ivf1")`; Olea-Pflueger via `ivDiag::ivDiag()`
-- Anderson-Rubin weak-IV-robust CI when F < 100 — `ivDiag::AR_test()` or `ivmodel::AR.test()`
-- Over-identification (Hansen J) via `fixest::wald()` when instruments > 1
-- Report the reduced-form coefficient alongside the 2SLS estimate
-
-**Synthetic control:**
-- `tidysynth::generate_placebos()` for in-space placebo permutation; plot treatment-vs-donor effect paths
-- Pre-period RMSPE for treated unit vs distribution across donors
-- In-time placebo if a clear pre-treatment cutoff exists
-- Donor weights table
-
-**RCT / OLS with exogenous treatment:**
-- Balance table on pre-treatment covariates via `modelsummary::datasummary_balance(~ treat, data = df)`
-- Randomization inference via `ri2::conduct_ri()` for the primary outcome
-- CONSORT-style attrition summary if attrition > 5%
-
-**Matching / propensity score:**
-- Pre/post balance with standardized mean differences via `cobalt::bal.tab()`
-- Common support plot
-- Sensitivity to caliper width
-
-Detected design → run the corresponding block automatically. Multiple designs (e.g., DiD with IV robustness) → run all relevant blocks. The user does not need to ask for these; they are the default for any causal claim.
+Mandatory for any analysis with a causal interpretation. Detect the design from the analysis goal and the model call (`feols(... | id + t)` with treatment-timing → DiD; `rdrobust` → RDD; `feols(y ~ ... | 0 | endog ~ instr)` → IV; `tidysynth` → synthetic control; random assignment → RCT; `MatchIt`/`cobalt` → matching). Read `${CLAUDE_SKILL_DIR}/references/identification-r.md` and run the block matching the detected design, including the causal-claim gate. Ask once with AskUserQuestion only if the design is genuinely ambiguous. Skip this phase for purely descriptive analyses.
 
 ### Phase 4: Publication-Ready Output
 **Tables:** `modelsummary` (preferred) or `stargazer` — export `.tex` and `.html`
@@ -176,43 +70,18 @@ Detected design → run the corresponding block automatically. Multiple designs 
    ```
 3. Address Critical and High issues before presenting results
 
-### R Script Template
-```r
-# ============================================================
-# [Descriptive Title]
-# Author: [from project context]
-# Purpose: [What this script does]
-# Inputs:  [Data files]
-# Outputs: [Figures, tables, RDS files]
-# ============================================================
-
-# 0. Setup ----
-library(tidyverse)
-library(fixest)
-library(modelsummary)
-
-set.seed(42)
-dir.create("output/analysis", recursive = TRUE, showWarnings = FALSE)
-
-# 1. Data Loading ----
-# 2. Exploratory Analysis ----
-# 3. Main Analysis ----
-# 4. Tables and Figures ----
-# 5. Export ----
-```
-
 
 ## Python Track
 
 ### Constraints
 - Save scripts to `scripts/python/` with descriptive names
-- Save all outputs (figures, tables, pickles) to `output/`
-- Use `joblib.dump()` for model objects; `.to_parquet()` for DataFrames
+- Save all outputs (figures, tables, pickles/parquet) to `output/`
+- Use `joblib.dump()` or compact `.pkl` files for downstream-needed summaries; `.to_parquet()` for DataFrames
 - Use `pathlib.Path` for all file paths — never hardcode absolute paths
 - Set random seeds at the top of the script
 
 ### Phase 1: Setup and Data Loading
-1. Create Python script with header (title, author, purpose, inputs, outputs)
+1. Create Python script with header — Read `${CLAUDE_SKILL_DIR}/templates/analysis-script.py` and adapt
 2. Import all packages at the top of the file
 3. Set seeds: `np.random.seed(42)` and `random.seed(42)`
 4. Create output directories: `Path("output/analysis").mkdir(parents=True, exist_ok=True)`
@@ -233,88 +102,16 @@ dir.create("output/analysis", recursive = TRUE, showWarnings = FALSE)
 
 ### Phase 3.5: Identification Diagnostics
 
-Mirror of the R-track diagnostics with Python tooling. Mandatory for any analysis with a causal interpretation. Detect the design from the analysis goal and the model call (`PanelOLS(..., entity_effects=True, time_effects=True)` with treatment timing → DiD; `rdrobust` Python port → RDD; `IV2SLS` → IV). Ask once if ambiguous.
-
-Save diagnostic figures to `output/diagnostics/` and numerical results to `.pkl` or `.parquet`.
-
-**DiD / event study:**
-- Event-study coefficients with 95% CI from `linearmodels.PanelOLS` interaction terms — plot leads and lags
-- Staggered timing: `differences::ATTgt` (Callaway-Sant'Anna port) or `pyfixest` Sun-Abraham; compare to the TWFE headline
-- Manual Goodman-Bacon decomposition when TWFE is headline
-- Placebo outcome / placebo period
-
-**RDD:**
-- `rdrobust` Python port: `rdrobust.rddensity(X, c=cutoff)` — report McCrary-type t and p
-- `rdrobust.rdbwselect(...)` for bandwidth; re-estimate at 0.5×, 1×, 2×
-- Donut-hole sensitivity
-- Covariate balance at cutoff
-
-**IV:**
-- `linearmodels.IV2SLS(...).fit()` — first-stage F via `results.first_stage` / `results.diagnostics`
-- Anderson-Rubin weak-IV-robust CI when F < 100 (manual or via `linearmodels` Wald tools)
-- Over-identification: Sargan/Hansen J from the results object
-- Reduced form alongside 2SLS
-
-**Synthetic control:**
-- `pysyncon` for in-space placebo permutation
-- Pre-period RMSPE comparison
-- In-time placebo
-- Donor weights
-
-**RCT / OLS with exogenous treatment:**
-- Balance table per covariate (t-tests via `scipy.stats.ttest_ind` or `stargazer`)
-- Randomization inference via `numpy.random.permutation` loop
-- Attrition summary if relevant
-
-**Matching:**
-- Standardized mean differences pre/post via `causalinference` or manual computation
-- Common support plot
-- Sensitivity to caliper
-
-Detection rule and "no need to ask the user" rule match the R track.
+Mandatory for any analysis with a causal interpretation. Detect the design from the analysis goal and the model call (`PanelOLS(..., entity_effects=True, time_effects=True)` with treatment timing → DiD; `rdrobust` port → RDD; `IV2SLS` → IV; `pysyncon` → synthetic control; experiment → RCT; `causalinference` → matching). Read `${CLAUDE_SKILL_DIR}/references/identification-py.md` and run the block matching the detected design, including the causal-claim gate. Skip this phase for purely descriptive analyses.
 
 ### Phase 4: Publication-Ready Output
 **Tables:** Format with `pandas` and export via `.to_latex()` or `stargazer` (Python port)
 **Figures:** `matplotlib`/`seaborn`; explicit `fig.savefig(path, dpi=300, bbox_inches="tight")`; save as `.pdf` and `.png`
 
 ### Phase 5: Save and Review
-1. `joblib.dump(model, "output/model.pkl")` for fitted models
-2. `df_results.to_parquet("output/results.parquet")` for DataFrames
-3. Review the script manually against the Python checklist below before presenting
-
-### Python Script Template
-```python
-# ============================================================
-# [Descriptive Title]
-# Author: [from project context]
-# Purpose: [What this script does]
-# Inputs:  [Data files]
-# Outputs: [Figures, tables, pickle/parquet files]
-# ============================================================
-
-import random
-import numpy as np
-import pandas as pd
-import statsmodels.formula.api as smf
-import matplotlib.pyplot as plt
-import seaborn as sns
-import joblib
-from pathlib import Path
-
-# Seeds
-np.random.seed(42)
-random.seed(42)
-
-# Output directories
-Path("output/analysis").mkdir(parents=True, exist_ok=True)
-Path("output/figures").mkdir(parents=True, exist_ok=True)
-
-# 1. Data Loading
-# 2. Exploratory Analysis
-# 3. Main Analysis
-# 4. Tables and Figures
-# 5. Export
-```
+1. Save compact model summaries or downstream-needed fitted objects to `output/analysis/`
+2. `df_results.to_parquet("output/analysis/results.parquet")` for result DataFrames
+3. Review manually against the checklist below before presenting
 
 ### Python Quality Checklist
 ```
@@ -323,7 +120,7 @@ Path("output/figures").mkdir(parents=True, exist_ok=True)
 [ ] All paths use pathlib.Path — no hardcoded strings
 [ ] Output directories created with mkdir(exist_ok=True)
 [ ] Figures saved with explicit dpi=300, bbox_inches="tight"
-[ ] Model objects saved with joblib.dump()
+[ ] Model/result objects saved compactly
 [ ] DataFrames saved as parquet
 [ ] Comments explain WHY, not WHAT
 ```

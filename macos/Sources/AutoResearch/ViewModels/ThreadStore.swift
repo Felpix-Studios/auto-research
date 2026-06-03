@@ -8,6 +8,10 @@ final class ThreadStore: ObservableObject {
     private var monitorTask: Task<Void, Never>?
     private var selectedThreadID: ResearchThread.ID?
     private var lastPollByThreadID: [ResearchThread.ID: Date] = [:]
+    private let selectedActivePollInterval: TimeInterval = 2
+    private let unselectedActivePollInterval: TimeInterval = 5
+    private let selectedInactivePollInterval: TimeInterval = 5
+    private let unselectedInactivePollInterval: TimeInterval = 20
 
     init(settings: AppSettings) {
         self.settings = settings
@@ -52,6 +56,7 @@ final class ThreadStore: ObservableObject {
         fieldLabel: String?,
         budget: BudgetMode,
         providerMode: ProviderMode,
+        analysisLanguage: AnalysisLanguage,
         researchIdea: String,
         pdfURLs: [URL]
     ) throws -> ResearchThread {
@@ -141,6 +146,7 @@ final class ThreadStore: ObservableObject {
             "--institution", settings.defaultInstitution,
             "--mode", budget.rawValue,
             "--provider-mode", providerMode.rawValue,
+            "--analysis-language", analysisLanguage.rawValue,
             "--plugin-source-mode", settings.pluginSourceMode,
         ]
         if settings.pluginSourceMode == "installed" {
@@ -190,6 +196,7 @@ final class ThreadStore: ObservableObject {
 
         let thread = ResearchThread(workspaceURL: workspaceURL)
         thread.budgetMode = budget
+        thread.analysisLanguage = analysisLanguage
         threads.append(thread)
         threads = Self.displaySorted(threads)
         keepWorkspace = true
@@ -284,7 +291,7 @@ final class ThreadStore: ObservableObject {
         var didRefresh = false
         for thread in threads {
             let isSelected = thread.id == selectedThreadID
-            let interval: TimeInterval = (thread.status.isActive || isSelected) ? 1 : 10
+            let interval = pollInterval(isSelected: isSelected, isActive: thread.status.isActive)
             let last = lastPollByThreadID[thread.id] ?? .distantPast
             guard now.timeIntervalSince(last) >= interval else { continue }
             thread.refreshFromDisk()
@@ -296,6 +303,19 @@ final class ThreadStore: ObservableObject {
             if sorted.map(\.id) != threads.map(\.id) {
                 threads = sorted
             }
+        }
+    }
+
+    private func pollInterval(isSelected: Bool, isActive: Bool) -> TimeInterval {
+        switch (isSelected, isActive) {
+        case (true, true):
+            return selectedActivePollInterval
+        case (false, true):
+            return unselectedActivePollInterval
+        case (true, false):
+            return selectedInactivePollInterval
+        case (false, false):
+            return unselectedInactivePollInterval
         }
     }
 }

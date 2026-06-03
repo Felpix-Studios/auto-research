@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from auto_research import __version__, runtime
+from auto_research.analysis_language import AnalysisLanguage
 from auto_research.budget import BUDGETS
 from auto_research.control import queue_input, request_cancel, request_pause
 from auto_research.costing import budget_estimates, budget_estimates_for_all
@@ -42,6 +43,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         args.mode,
         research_idea=args.research_idea,
         provider_mode=args.provider_mode,
+        analysis_language=args.analysis_language,
     )
     print(f"initialized workspace at {workspace}", file=sys.stderr)
     return 0
@@ -70,6 +72,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         codex_plugin_source_path=args.codex_plugin_source_path,
         plugin_source_mode=args.plugin_source_mode,
         installed_plugin_path=args.installed_plugin_path,
+        analysis_language=args.analysis_language,
         python_path=sys.executable,
         allow_generated_data_collection=args.allow_generated_data_collection,
     )
@@ -162,6 +165,11 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--institution", default="")
     p_init.add_argument("--mode", choices=sorted(BUDGETS), default="caffeinated-post-doc")
     p_init.add_argument(
+        "--analysis-language",
+        choices=[lang.value for lang in AnalysisLanguage],
+        default=AnalysisLanguage.R.value,
+    )
+    p_init.add_argument(
         "--provider-mode",
         choices=[mode.value for mode in ProviderMode],
         default=ProviderMode.CLAUDE_CODE_CLI.value,
@@ -189,6 +197,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--analysis-model", default=None)
     p_run.add_argument("--writing-model", default=None)
     p_run.add_argument("--codex-model", default=None)
+    p_run.add_argument(
+        "--analysis-language",
+        choices=[lang.value for lang in AnalysisLanguage],
+        default=None,
+    )
     p_run.add_argument("--codex-plugin-source-path", default=None)
     p_run.add_argument("--plugin-source-mode", choices=["bundled", "installed"], default="bundled")
     p_run.add_argument("--installed-plugin-path", default=None)

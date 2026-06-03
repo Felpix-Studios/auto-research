@@ -6,6 +6,7 @@ struct RunHeaderView: View {
     let stagesCompleted: [String]
     let events: [EngineEvent]
     let liveActivity: LiveActivityDisk?
+    let runningElapsedSeconds: Double?
 
     var body: some View {
         let _ = ViewRenderProbe.mark("RunHeaderView")
@@ -17,7 +18,8 @@ struct RunHeaderView: View {
                 currentStage: currentStage,
                 stagesCompleted: stagesCompleted,
                 events: events,
-                fallbackStartedAt: liveActivity?.startedAtDate
+                fallbackStartedAt: liveActivity?.startedAtDate,
+                runningElapsedSeconds: runningElapsedSeconds
             )
         }
     }
@@ -118,6 +120,7 @@ private struct StageWindowView: View {
     let stagesCompleted: [String]
     let events: [EngineEvent]
     let fallbackStartedAt: Date?
+    let runningElapsedSeconds: Double?
 
     @State private var showingAllStages = false
 
@@ -127,13 +130,22 @@ private struct StageWindowView: View {
             currentStage: currentStage,
             stagesCompleted: stagesCompleted,
             events: events,
-            fallbackStartedAt: fallbackStartedAt
+            fallbackStartedAt: fallbackStartedAt,
+            runningElapsedSeconds: runningElapsedSeconds
         )
     }
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            stageRow(items: model.visibleItems)
+            stageRow(items: [("Current", model.current)])
+        }
+        .animation(.easeInOut(duration: 0.25), value: model.currentKey)
+    }
+
+    private func stageRow(items: [(label: String, item: StageWindowItem)]) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            ForEach(Array(model.visibleItems.enumerated()), id: \.element.item.id) { _, visible in
+            ForEach(Array(items.enumerated()), id: \.element.item.id) { _, visible in
                 StageWindowSegment(label: visible.label, item: visible.item)
                     .transition(.asymmetric(
                         insertion: .opacity.combined(with: .move(edge: .trailing)),
@@ -154,13 +166,14 @@ private struct StageWindowView: View {
                     status: status,
                     currentStage: currentStage,
                     stagesCompleted: stagesCompleted,
-                    events: events
+                    events: events,
+                    runningElapsedSeconds: runningElapsedSeconds
                 )
                 .padding(14)
                 .frame(width: 340)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: model.currentKey)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -184,6 +197,7 @@ private struct StageWindowSegment: View {
                     .foregroundStyle(titleColor)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
                 Spacer(minLength: 0)
             }
@@ -210,7 +224,7 @@ private struct StageWindowSegment: View {
     private var trailingText: some View {
         switch item.status {
         case .running:
-            StageElapsedLabel(startedAt: item.startedAt)
+            StageElapsedLabel(elapsedSeconds: item.runningElapsedSeconds)
         case .completed:
             if let seconds = item.durationSeconds {
                 Text(formatStageDuration(seconds))
@@ -247,14 +261,12 @@ private struct StageWindowSegment: View {
 }
 
 private struct StageElapsedLabel: View {
-    let startedAt: Date?
+    let elapsedSeconds: Double?
 
     var body: some View {
-        if let startedAt {
-            TimelineView(.periodic(from: startedAt, by: 1)) { context in
-                Text("running \(formatStageDuration(max(0, context.date.timeIntervalSince(startedAt))))")
-                    .foregroundStyle(Color.accentColor)
-            }
+        if let elapsedSeconds {
+            Text("running \(formatStageDuration(max(0, elapsedSeconds)))")
+                .foregroundStyle(Color.accentColor)
         } else {
             Text("running")
                 .foregroundStyle(Color.accentColor)

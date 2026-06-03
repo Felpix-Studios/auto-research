@@ -241,7 +241,7 @@ _POLICIES: dict[str, ContextPolicy] = {
         soft_target_chars=25_000,
         warning_limit_chars=40_000,
         hard_limit_chars=50_000,
-        allowed_sidecars=("research_design_manifest", "data_selection_manifest", "data_access_manifest", "analysis_manifest", "r_review_manifest"),
+        allowed_sidecars=("research_design_manifest", "data_selection_manifest", "data_access_manifest", "analysis_manifest", "analysis_review_manifest", "r_review_manifest"),
         allowed_payload_keys={
             "research_design_manifest": ("final_research_question", "claim_strength", "diagnostic_plan"),
             "data_selection_manifest": ("best_dataset", "source_url_or_path", "analysis_goal", "required_sources"),
@@ -251,6 +251,8 @@ _POLICIES: dict[str, ContextPolicy] = {
                 "failure_class",
                 "draft_disposition",
                 "allows_draft",
+                "ingest_scripts",
+                "processed_data",
                 "scripts",
                 "run_script",
                 "tables",
@@ -261,6 +263,7 @@ _POLICIES: dict[str, ContextPolicy] = {
                 "rejected_artifacts",
             ),
             "r_review_manifest": ("failure_class", "allows_draft", "issues", "recommended_disposition"),
+            "analysis_review_manifest": ("failure_class", "allows_draft", "issues", "recommended_disposition"),
         },
         markdown_excerpt_policy="never",
     ),
@@ -273,6 +276,8 @@ _POLICIES: dict[str, ContextPolicy] = {
         allowed_payload_keys={
             "analysis_manifest": (
                 "scripts",
+                "ingest_scripts",
+                "processed_data",
                 "run_script",
                 "tables",
                 "figures",
@@ -287,6 +292,31 @@ _POLICIES: dict[str, ContextPolicy] = {
         },
         markdown_excerpt_policy="never",
     ),
+    "review_py": ContextPolicy(
+        stage="review_py",
+        soft_target_chars=18_000,
+        warning_limit_chars=28_000,
+        hard_limit_chars=35_000,
+        allowed_sidecars=("analysis_manifest", "data_access_manifest", "data_selection_manifest"),
+        allowed_payload_keys={
+            "analysis_manifest": (
+                "scripts",
+                "ingest_scripts",
+                "processed_data",
+                "run_script",
+                "tables",
+                "figures",
+                "diagnostics",
+                "model_files",
+                "provenance_path",
+                "draft_disposition",
+                "allows_draft",
+            ),
+            "data_access_manifest": ("status", "verified_sources", "local_files", "source_group_hash"),
+            "data_selection_manifest": ("analysis_goal", "best_dataset", "required_sources", "analysis_language", "ingest_recipe"),
+        },
+        markdown_excerpt_policy="never",
+    ),
     "draft": ContextPolicy(
         stage="draft",
         soft_target_chars=45_000,
@@ -298,6 +328,7 @@ _POLICIES: dict[str, ContextPolicy] = {
             "data_selection_manifest",
             "data_access_manifest",
             "analysis_manifest",
+            "analysis_review_manifest",
             "r_review_manifest",
             "lit_review_manifest",
         ),
@@ -318,6 +349,8 @@ _POLICIES: dict[str, ContextPolicy] = {
                 "draft_disposition",
                 "allows_draft",
                 "scripts",
+                "ingest_scripts",
+                "processed_data",
                 "run_script",
                 "tables",
                 "figures",
@@ -329,6 +362,7 @@ _POLICIES: dict[str, ContextPolicy] = {
                 "rejected_artifacts",
             ),
             "r_review_manifest": ("failure_class", "allows_draft", "issues", "recommended_disposition"),
+            "analysis_review_manifest": ("failure_class", "allows_draft", "issues", "recommended_disposition"),
             "lit_review_manifest": ("key_claims", "evidence_gaps", "important_papers"),
         },
         markdown_excerpt_policy="required_if_missing_digest",
@@ -339,10 +373,19 @@ _POLICIES: dict[str, ContextPolicy] = {
         soft_target_chars=22_000,
         warning_limit_chars=36_000,
         hard_limit_chars=45_000,
-        allowed_sidecars=("draft_manifest", "analysis_manifest", "lit_review_manifest", "data_selection_manifest", "data_access_manifest"),
+        allowed_sidecars=("draft_manifest", "analysis_manifest", "analysis_review_manifest", "lit_review_manifest", "data_selection_manifest", "data_access_manifest"),
         allowed_payload_keys={
             "draft_manifest": ("manuscript_path", "draft_disposition", "empirical_claims_allowed", "cited_artifact_paths", "citation_keys", "caveats"),
-            "analysis_manifest": ("draft_disposition", "allows_draft", "tables", "figures", "diagnostics", "failure_class"),
+            "analysis_manifest": (
+                "draft_disposition",
+                "allows_draft",
+                "ingest_scripts",
+                "processed_data",
+                "tables",
+                "figures",
+                "diagnostics",
+                "failure_class",
+            ),
             "lit_review_manifest": ("important_papers", "key_claims", "evidence_gaps"),
             "data_selection_manifest": ("analysis_goal", "best_dataset", "required_sources"),
             "data_access_manifest": ("status", "verified_sources", "source_group_hash"),
@@ -354,10 +397,11 @@ _POLICIES: dict[str, ContextPolicy] = {
         soft_target_chars=35_000,
         warning_limit_chars=56_000,
         hard_limit_chars=70_000,
-        allowed_sidecars=("draft_manifest", "analysis_manifest", "lit_review_manifest", "data_selection_manifest", "data_access_manifest"),
+        allowed_sidecars=("draft_manifest", "analysis_manifest", "analysis_review_manifest", "lit_review_manifest", "data_selection_manifest", "data_access_manifest"),
         allowed_payload_keys={
             "draft_manifest": ("manuscript_path", "draft_disposition", "empirical_claims_allowed", "cited_artifact_paths", "citation_keys", "caveats"),
-            "analysis_manifest": ("draft_disposition", "allows_draft", "tables", "figures", "diagnostics", "failure_class", "review_summary"),
+            "analysis_manifest": ("draft_disposition", "allows_draft", "ingest_scripts", "processed_data", "tables", "figures", "diagnostics", "failure_class", "analysis_review_summary", "review_summary"),
+            "analysis_review_manifest": ("failure_class", "allows_draft", "issues", "recommended_disposition"),
             "lit_review_manifest": ("important_papers", "key_claims", "evidence_gaps"),
             "data_selection_manifest": ("analysis_goal", "best_dataset"),
             "data_access_manifest": ("status", "verified_sources", "source_group_hash"),
@@ -369,7 +413,7 @@ _POLICIES: dict[str, ContextPolicy] = {
         soft_target_chars=35_000,
         warning_limit_chars=56_000,
         hard_limit_chars=70_000,
-        allowed_sidecars=("draft_manifest", "analysis_manifest", "lit_review_manifest", "data_selection_manifest", "data_access_manifest"),
+        allowed_sidecars=("draft_manifest", "analysis_manifest", "analysis_review_manifest", "lit_review_manifest", "data_selection_manifest", "data_access_manifest"),
         allowed_payload_keys={},
         markdown_excerpt_policy="never",
     ),
@@ -419,6 +463,7 @@ _STAGE_ALIASES = {
     "analysis_backtrack": "analysis_backtrack",
     "analysis_r": "analysis_loop",
     "review_r": "review_r",
+    "review_py": "review_py",
     "quality_gate": "quality_gate",
     "review_paper": "review_paper",
     "revise_paper": "revise_paper",
@@ -833,7 +878,16 @@ def _hide_non_draftable_analysis_outputs(data: dict[str, Any]) -> None:
         return
     data["artifacts"] = []
     if isinstance(payload, dict):
-        for key in ("scripts", "run_script", "tables", "figures", "diagnostics", "model_files"):
+        for key in (
+            "scripts",
+            "ingest_scripts",
+            "processed_data",
+            "run_script",
+            "tables",
+            "figures",
+            "diagnostics",
+            "model_files",
+        ):
             if key == "run_script":
                 payload[key] = None
             else:

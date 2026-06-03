@@ -52,6 +52,22 @@ def test_bundle_validation_requires_canonical_files(tmp_path: Path):
     assert not validate_plugin_bundle(bundled_plugin_root())
 
 
+def test_bundle_validation_requires_data_analysis_sibling_files(tmp_path: Path):
+    src = bundled_plugin_root()
+    copy = tmp_path / "bundle"
+    shutil.copytree(src, copy, ignore=shutil.ignore_patterns(".DS_Store"))
+    target = copy / "skills" / "data-analysis" / "references" / "ingest-recipes.md"
+    target.unlink()
+
+    issues = validate_plugin_bundle(copy)
+
+    assert any(
+        issue.code == "missing_required_path"
+        and issue.path == "skills/data-analysis/references/ingest-recipes.md"
+        for issue in issues
+    )
+
+
 def test_missing_installed_override_falls_back_to_bundled(tmp_path: Path):
     bundle = resolve_plugin_bundle("installed", tmp_path / "missing")
     assert bundle.source_mode == PluginSourceMode.BUNDLED
@@ -66,6 +82,10 @@ def test_materialize_plugin_for_workspace_writes_managed_copy(tmp_path: Path):
     assert target == tmp_path / ".auto_research" / "plugin" / "social-science-research"
     assert (target / ".claude-plugin" / "plugin.json").exists()
     assert (target / ".codex-plugin" / "plugin.json").exists()
+    assert (target / "skills" / "data-analysis" / "references" / "identification-r.md").exists()
+    assert (target / "skills" / "data-analysis" / "references" / "identification-py.md").exists()
+    assert (target / "skills" / "data-analysis" / "templates" / "analysis-script.R").exists()
+    assert (target / "skills" / "data-analysis" / "templates" / "analysis-script.py").exists()
     marketplace = json.loads((tmp_path / ".agents" / "plugins" / "marketplace.json").read_text())
     assert marketplace["plugins"][0]["source"]["path"] == "./.auto_research/plugin/social-science-research"
     manifest = json.loads((tmp_path / ".auto_research" / "plugin" / "manifest.json").read_text())
@@ -80,9 +100,26 @@ def test_stage_context_uses_canonical_claude_bundle():
     assert "skills/data-analysis/SKILL.md" in context.prompt_text
     assert "rules/r-code-conventions.md" in context.prompt_text
     assert "agents/r-reviewer.md" in context.prompt_text
+    assert "skills/data-analysis/references/ingest-recipes.md" in context.prompt_text
+    assert "Identification Diagnostics" in context.prompt_text
+    assert "when_to_use" in context.prompt_text
     assert "Compact Plugin Contract Digest" in context.prompt_text
     assert "AutoResearch Noninteractive Adapter" in context.prompt_text
     assert context.skill_paths == ["skills/data-analysis/SKILL.md", "skills/review-r/SKILL.md"]
+    assert "skills/data-analysis/references/identification-r.md" in context.reference_paths
+    assert "skills/data-analysis/templates/analysis-script.R" in context.template_paths
+
+
+def test_python_review_stage_context_uses_analysis_verification_bundle():
+    bundle = resolve_plugin_bundle("bundled")
+    context = load_stage_plugin_context(bundle, "review_py", provider_mode="openai_api")
+
+    assert "skills/data-analysis/SKILL.md" in context.prompt_text
+    assert "rules/analysis-verification.md" in context.prompt_text
+    assert "rules/quality-gates.md" in context.prompt_text
+    assert "skills/data-analysis/references/identification-py.md" in context.reference_paths
+    assert "skills/data-analysis/templates/analysis-script.py" in context.template_paths
+    assert "agents/r-reviewer.md" not in context.agent_paths
 
 
 def test_stage_context_full_mode_injects_skill_text():
@@ -97,4 +134,22 @@ def test_stage_context_full_mode_injects_skill_text():
 
     assert "Compact Plugin Contract Digest" not in context.prompt_text
     assert "## skills/data-analysis/SKILL.md" in context.prompt_text
+    assert "## skills/data-analysis/references/identification-r.md" in context.prompt_text
     assert "## agents/r-reviewer.md" in context.prompt_text
+
+
+def test_tree_hash_excludes_generated_plugin_dirs(tmp_path: Path):
+    src = bundled_plugin_root()
+    copy = tmp_path / "bundle"
+    shutil.copytree(src, copy, ignore=shutil.ignore_patterns(".DS_Store"))
+    before = compute_plugin_tree_hash(copy)
+    (copy / "quality_reports").mkdir()
+    (copy / "quality_reports" / "dogfood.md").write_text("generated")
+    (copy / "scripts").mkdir()
+    (copy / "scripts" / "scratch.R").write_text("generated")
+    (copy / "hooks" / "__pycache__").mkdir(exist_ok=True)
+    (copy / "hooks" / "__pycache__" / "hook.pyc").write_text("cache")
+
+    after = compute_plugin_tree_hash(copy)
+
+    assert after == before

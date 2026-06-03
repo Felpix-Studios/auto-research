@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from auto_research.agent_routing import CODEX_54
-from auto_research.budget import OPUS_47, SONNET_46
+from auto_research.budget import OPUS_48, SONNET_46
 from auto_research.budget import get as get_budget
 from auto_research.costing import (
     ActiveCallEstimate,
@@ -132,7 +132,9 @@ def test_canonical_stage_rollup_names():
     assert canonical_stage_for_cost("analysis_r1") == "analysis_loop"
     assert canonical_stage_for_cost("analysis_backtrack_r2") == "analysis_loop"
     assert canonical_stage_for_cost("review_r_r1") == "analysis_loop"
+    assert canonical_stage_for_cost("review_py_r1") == "analysis_loop"
     assert canonical_stage_for_cost("r_review_summary") == "analysis_loop"
+    assert canonical_stage_for_cost("analysis_review_summary") == "analysis_loop"
     assert canonical_stage_for_cost("proofread_initial") == "proofread_revise"
     assert canonical_stage_for_cost("revise_proofread") == "proofread_revise"
     assert canonical_stage_for_cost("quality_gate_r1") == "manuscript_review_loop"
@@ -168,10 +170,10 @@ def test_forecast_combines_actuals_remaining_stages_and_mode_routing(tmp_path: P
     assert forecast.actual_cost_usd == pytest.approx(4.0)
     assert forecast.projected_remaining_usd_mid > 0
     stages = {stage.stage: stage for stage in forecast.stages}
-    assert stages["data_finder"].model == OPUS_47
-    assert stages["analysis_loop"].model == OPUS_47
-    assert stages["draft"].model == OPUS_47
-    assert stages["manuscript_review_loop"].model == OPUS_47
+    assert stages["data_finder"].model == OPUS_48
+    assert stages["analysis_loop"].model == OPUS_48
+    assert stages["draft"].model == OPUS_48
+    assert stages["manuscript_review_loop"].model == OPUS_48
     assert forecast.model_mix[SONNET_46] == pytest.approx(1.0)
 
 
@@ -183,7 +185,7 @@ def test_forecast_rolls_substage_actuals_into_parent_remaining(tmp_path: Path):
             "type": "claude_call_finished",
             "stage": "analysis_r1",
             "cost_usd": 2.5,
-            "model": OPUS_47,
+            "model": OPUS_48,
             "run_id": "run-1",
         },
     )

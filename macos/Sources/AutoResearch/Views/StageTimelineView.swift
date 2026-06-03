@@ -9,16 +9,18 @@ struct StageTimelineView: View {
     let currentStage: String?
     let stagesCompleted: [String]
     let events: [EngineEvent]
+    let runningElapsedSeconds: Double?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(StageCatalog.all.enumerated()), id: \.element.id) { index, stage in
+                let status = rowStatus(for: stage)
                 StageTimelineRow(
                     stage: stage,
                     isLastStage: index == StageCatalog.all.count - 1,
-                    rowStatus: rowStatus(for: stage),
+                    rowStatus: status,
                     durationSeconds: StageWindowModel.durationSeconds(for: stage, events: events),
-                    startedAt: StageWindowModel.startedAt(for: stage, events: events),
+                    runningElapsedSeconds: status == .running ? runningElapsedSeconds : nil,
                     subRounds: subRounds(for: stage)
                 )
             }
@@ -160,7 +162,7 @@ private struct StageTimelineRow: View {
     let isLastStage: Bool
     let rowStatus: StageStatus
     let durationSeconds: Double?
-    let startedAt: Date?
+    let runningElapsedSeconds: Double?
     let subRounds: [LoopSubRound]
 
     @State private var isExpanded: Bool = true
@@ -211,7 +213,7 @@ private struct StageTimelineRow: View {
     private var trailingText: some View {
         switch rowStatus {
         case .running:
-            RunningElapsedLabel(startedAt: startedAt)
+            RunningElapsedLabel(elapsedSeconds: runningElapsedSeconds)
         case .completed:
             if let seconds = durationSeconds {
                 Text(formatStageDuration(seconds))
@@ -301,18 +303,14 @@ struct StageStatusIcon: View {
 
 // MARK: - Running elapsed timer
 
-/// Ticking "running 2m 17s" label that updates every second without forcing
-/// a parent rerender.
+/// Sidecar-driven "running 2m 17s" label. It never starts its own timer.
 private struct RunningElapsedLabel: View {
-    let startedAt: Date?
+    let elapsedSeconds: Double?
 
     var body: some View {
-        if let startedAt {
-            TimelineView(.periodic(from: startedAt, by: 1)) { context in
-                let elapsed = max(0, context.date.timeIntervalSince(startedAt))
-                Text("running \(formatStageDuration(elapsed))")
-                    .foregroundStyle(Color.accentColor)
-            }
+        if let elapsedSeconds {
+            Text("running \(formatStageDuration(max(0, elapsedSeconds)))")
+                .foregroundStyle(Color.accentColor)
         } else {
             Text("running")
                 .foregroundStyle(Color.accentColor)

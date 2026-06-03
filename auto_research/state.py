@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
+from auto_research.analysis_language import normalize_analysis_language
+
 
 class ThreadStatus(StrEnum):
     IDLE = "idle"
@@ -79,8 +81,11 @@ class RunState:
     data_available: bool | None = None
     data_automatable: bool | None = None
     data_source: str | None = None
-    analysis_language: str = "R"
+    analysis_language: str = "r"
     analysis_rounds_run: int = 0
+    analysis_review_report_paths: list[str] = field(default_factory=list)
+    analysis_review_critical_count: int | None = None
+    analysis_review_high_count: int | None = None
     r_review_report_paths: list[str] = field(default_factory=list)
     r_review_critical_count: int | None = None
     r_review_high_count: int | None = None
@@ -106,7 +111,16 @@ class RunState:
     @classmethod
     def from_dict(cls, data: dict) -> RunState:
         valid = set(cls.__dataclass_fields__.keys())
-        return cls(**{k: v for k, v in data.items() if k in valid})
+        values = {k: v for k, v in data.items() if k in valid}
+        values["analysis_language"] = normalize_analysis_language(values.get("analysis_language")).value
+        state = cls(**values)
+        if not state.analysis_review_report_paths and state.r_review_report_paths:
+            state.analysis_review_report_paths = list(state.r_review_report_paths)
+        if state.analysis_review_critical_count is None:
+            state.analysis_review_critical_count = state.r_review_critical_count
+        if state.analysis_review_high_count is None:
+            state.analysis_review_high_count = state.r_review_high_count
+        return state
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

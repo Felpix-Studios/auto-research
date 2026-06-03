@@ -4,6 +4,7 @@ struct ThreadDiskState: Decodable, Equatable {
     let workspacePath: String?
     let budgetMode: BudgetMode?
     let providerMode: ProviderMode?
+    let analysisLanguage: AnalysisLanguage?
     let status: ThreadStatus?
     let currentStage: String?
     let stagesCompleted: [String]?
@@ -32,6 +33,7 @@ struct ThreadDiskState: Decodable, Equatable {
         case workspacePath = "workspace_path"
         case budgetMode = "budget_mode"
         case providerMode = "provider_mode"
+        case analysisLanguage = "analysis_language"
         case status
         case currentStage = "current_stage"
         case stagesCompleted = "stages_completed"

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from auto_research.agent_routing import CODEX_54, CODEX_54_MINI, CODEX_55, route_for
-from auto_research.budget import BUDGETS, OPUS_47, SONNET_46
+from auto_research.budget import BUDGETS, OPUS_48, SONNET_46
 from auto_research.budget import get as get_budget
 from auto_research.runners.base import ProviderMode, normalize_provider_mode
 from auto_research.usage_accounting import (
@@ -188,7 +188,9 @@ DEFAULT_RATES: dict[str, ModelRate] = {
     "claude-sonnet-4.5": _SONNET_RATE,
     "claude-sonnet-4": _SONNET_RATE,
     "sonnet": _SONNET_RATE,
-    OPUS_47: _OPUS_RATE,
+    OPUS_48: _OPUS_RATE,
+    "claude-opus-4.8": _OPUS_RATE,
+    "claude-opus-4-7": _OPUS_RATE,
     "claude-opus-4.7": _OPUS_RATE,
     "claude-opus-4-6": _OPUS_RATE,
     "claude-opus-4.6": _OPUS_RATE,
@@ -304,7 +306,9 @@ def canonical_stage_for_cost(stage: str | None) -> str:
     if (
         re.match(r"^analysis(_backtrack)?_r\d+$", name)
         or re.match(r"^review_r_r\d+$", name)
+        or re.match(r"^review_py_r\d+$", name)
         or name == "r_review_summary"
+        or name == "analysis_review_summary"
         or name == "analysis"
     ):
         return "analysis_loop"
@@ -644,7 +648,7 @@ def _rate_for_model(model: str, rates: dict[str, ModelRate]) -> ModelRate | None
     if "haiku" in lowered:
         return rates.get(HAIKU_45) or rates.get("haiku")
     if "opus" in lowered:
-        return rates.get(OPUS_47) or rates.get("opus")
+        return rates.get(OPUS_48) or rates.get("opus")
     if "sonnet" in lowered:
         return rates.get(SONNET_46) or rates.get("sonnet")
     return None
@@ -959,7 +963,7 @@ def _forecast_basis(history: list[dict[str, Any]], active_call: ActiveCallEstima
 def _high_multiplier(stages: list[StageCostForecast], active_call: ActiveCallEstimate | None) -> float:
     if active_call is not None:
         return 1.50
-    if any(stage.model == OPUS_47 or "opus" in stage.model.lower() for stage in stages):
+    if any(stage.model == OPUS_48 or "opus" in stage.model.lower() for stage in stages):
         return 1.75
     return 1.50
 

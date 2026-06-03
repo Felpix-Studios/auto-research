@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from pathlib import Path
@@ -16,7 +15,7 @@ from auto_research.runners.base import (
     RunnerResult,
     provider_label,
 )
-from auto_research.runtime import RunCancelled
+from auto_research.runtime import RunCancelled, atomic_write_json
 
 
 def clean_model(value: str | None) -> str | None:
@@ -180,6 +179,7 @@ class TraceMixin:
             stage=stage,
             trace_path=trace_path,
             active=True,
+            attempt=attempt if attempt > 1 else None,
         )
 
     def _emit_finished(
@@ -194,6 +194,7 @@ class TraceMixin:
         assistant_text_path: str | None,
         result_text_path: str | None,
         attempt: int,
+        stream_path: str | None = None,
     ) -> None:
         if emit is None:
             return
@@ -231,6 +232,7 @@ class TraceMixin:
             session_id=result.session_id,
             trace_path=trace_path,
             prompt_path=prompt_path,
+            stream_path=stream_path,
             assistant_text_path=assistant_text_path,
             result_text_path=result_text_path,
             tool_calls=_result_tool_calls(result),
@@ -244,6 +246,7 @@ class TraceMixin:
             stage=stage,
             trace_path=trace_path,
             active=False,
+            attempt=attempt if attempt > 1 else None,
         )
 
     def _write_live_activity(
@@ -254,39 +257,39 @@ class TraceMixin:
         stage: str | None,
         trace_path: str | None,
         active: bool,
+        started_at: str | None = None,
         elapsed_s: float = 0.0,
         tool_calls: int = 0,
         last_tool_name: str = "",
         last_tool_preview: str = "",
         last_text_excerpt: str = "",
+        attempt: int | None = None,
     ) -> None:
         if not workspace or workspace == Path("."):
             return
         target = workspace / "control" / "live_activity.json"
-        target.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema_version": 1,
             "active": active,
             "run_id": run_id,
             "stage": stage,
-            "started_at": utcnow_iso(),
+            "started_at": started_at or utcnow_iso(),
             "elapsed_s": elapsed_s,
             "tool_calls": tool_calls,
             "last_tool_name": last_tool_name or None,
             "last_tool_preview": last_tool_preview or None,
             "last_text_excerpt": last_text_excerpt or None,
-            "attempt": None,
+            "attempt": attempt,
             "trace_path": trace_path,
             "provider": self.provider,
             "provider_label": self.provider_label,
         }
-        target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        atomic_write_json(target, payload)
         root = _analysis_root_workspace(workspace)
         if root is not None:
             mirrored = {**payload, "staging_path": str(workspace)}
             mirror_target = root / "control" / "live_activity.json"
-            mirror_target.parent.mkdir(parents=True, exist_ok=True)
-            mirror_target.write_text(json.dumps(mirrored, indent=2, sort_keys=True) + "\n")
+            atomic_write_json(mirror_target, mirrored)
 
 
 def result_from_text(

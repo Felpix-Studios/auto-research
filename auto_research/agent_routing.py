@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from auto_research.budget import OPUS_47, SONNET_46
+from auto_research.budget import OPUS_48, SONNET_46
 from auto_research.runners.base import ProviderMode, normalize_provider_mode
 
 CLAUDE_HAIKU = "haiku"
@@ -41,103 +41,113 @@ _CLAUDE_ROUTES: dict[str, dict[str, tuple[str, str | None]]] = {
     },
     "topic_seed": {
         LOW: (SONNET_46, "medium"),
-        MEDIUM: (OPUS_47, "medium"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "medium"),
+        HIGH: (OPUS_48, "max"),
     },
     "research_design": {
         LOW: (SONNET_46, "medium"),
-        MEDIUM: (OPUS_47, "high"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "high"),
+        HIGH: (OPUS_48, "max"),
     },
     "lit_review": {
         LOW: (SONNET_46, "medium"),
-        MEDIUM: (OPUS_47, "medium"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "medium"),
+        HIGH: (OPUS_48, "max"),
     },
     "data_finder": {
         LOW: (SONNET_46, "medium"),
-        MEDIUM: (OPUS_47, "medium"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "medium"),
+        HIGH: (OPUS_48, "max"),
     },
     "data_finder_backtrack": {
         LOW: (SONNET_46, "high"),
-        MEDIUM: (OPUS_47, "high"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "high"),
+        HIGH: (OPUS_48, "max"),
     },
     "data_selection": {
         LOW: (SONNET_46, "medium"),
-        MEDIUM: (OPUS_47, "medium"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "medium"),
+        HIGH: (OPUS_48, "max"),
     },
     "provider_docs": {
         LOW: (SONNET_46, "medium"),
-        MEDIUM: (OPUS_47, "medium"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "medium"),
+        HIGH: (OPUS_48, "max"),
     },
     "analysis": {
         LOW: (SONNET_46, "max"),
-        MEDIUM: (OPUS_47, "max"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "max"),
+        HIGH: (OPUS_48, "max"),
     },
     "analysis_backtrack": {
         LOW: (SONNET_46, "max"),
-        MEDIUM: (OPUS_47, "max"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "max"),
+        HIGH: (OPUS_48, "max"),
     },
     "review_r": {
         LOW: (SONNET_46, "high"),
-        MEDIUM: (OPUS_47, "high"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "high"),
+        HIGH: (OPUS_48, "max"),
+    },
+    "review_py": {
+        LOW: (SONNET_46, "high"),
+        MEDIUM: (OPUS_48, "high"),
+        HIGH: (OPUS_48, "max"),
     },
     "r_review_summary": {
         LOW: (CLAUDE_HAIKU, None),
         MEDIUM: (SONNET_46, "low"),
-        HIGH: (OPUS_47, "high"),
+        HIGH: (OPUS_48, "high"),
+    },
+    "analysis_review_summary": {
+        LOW: (CLAUDE_HAIKU, None),
+        MEDIUM: (SONNET_46, "low"),
+        HIGH: (OPUS_48, "high"),
     },
     "draft": {
         LOW: (SONNET_46, "max"),
-        MEDIUM: (OPUS_47, "max"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "max"),
+        HIGH: (OPUS_48, "max"),
     },
     "proofread": {
         LOW: (SONNET_46, "medium"),
-        MEDIUM: (OPUS_47, "medium"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "medium"),
+        HIGH: (OPUS_48, "max"),
     },
     "revise_paper": {
         LOW: (SONNET_46, "high"),
-        MEDIUM: (OPUS_47, "high"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "high"),
+        HIGH: (OPUS_48, "max"),
     },
     "quality_gate": {
         LOW: (SONNET_46, "high"),
-        MEDIUM: (OPUS_47, "high"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "high"),
+        HIGH: (OPUS_48, "max"),
     },
     "review_paper": {
         LOW: (SONNET_46, "high"),
-        MEDIUM: (OPUS_47, "high"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "high"),
+        HIGH: (OPUS_48, "max"),
     },
     "review_triage": {
         LOW: (SONNET_46, "high"),
-        MEDIUM: (OPUS_47, "high"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "high"),
+        HIGH: (OPUS_48, "max"),
     },
     "validate_bib": {
         LOW: (SONNET_46, "medium"),
-        MEDIUM: (OPUS_47, "medium"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "medium"),
+        HIGH: (OPUS_48, "max"),
     },
     "plugin_skill": {
         LOW: (SONNET_46, "medium"),
-        MEDIUM: (OPUS_47, "medium"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "medium"),
+        HIGH: (OPUS_48, "max"),
     },
     "structured_reasoning": {
         LOW: (SONNET_46, "medium"),
-        MEDIUM: (OPUS_47, "medium"),
-        HIGH: (OPUS_47, "max"),
+        MEDIUM: (OPUS_48, "medium"),
+        HIGH: (OPUS_48, "max"),
     },
 }
 
@@ -202,7 +212,17 @@ _CODEX_ROUTES: dict[str, dict[str, tuple[str, str | None]]] = {
         MEDIUM: (CODEX_55, "high"),
         HIGH: (CODEX_55, "xhigh"),
     },
+    "review_py": {
+        LOW: (CODEX_54, "high"),
+        MEDIUM: (CODEX_55, "high"),
+        HIGH: (CODEX_55, "xhigh"),
+    },
     "r_review_summary": {
+        LOW: (CODEX_54_MINI, "minimal"),
+        MEDIUM: (CODEX_54, "low"),
+        HIGH: (CODEX_55, "high"),
+    },
+    "analysis_review_summary": {
         LOW: (CODEX_54_MINI, "minimal"),
         MEDIUM: (CODEX_54, "low"),
         HIGH: (CODEX_55, "high"),
@@ -265,7 +285,9 @@ _ROUTE_OVERRIDE_KEYS: dict[str, str] = {
     "analysis": "analysis_model",
     "analysis_backtrack": "analysis_model",
     "review_r": "analysis_model",
+    "review_py": "analysis_model",
     "draft": "writing_model",
+    "analysis_review_summary": "reasoning_model",
 }
 
 
@@ -296,8 +318,12 @@ def route_key_for_call(stage: str | None, profile_name: str | None = None) -> st
         return "analysis"
     if re.match(r"^review_r_r\d+$", raw) or raw == "review_r":
         return "review_r"
+    if re.match(r"^review_py_r\d+$", raw) or raw == "review_py":
+        return "review_py"
     if raw == "r_review_summary":
         return "r_review_summary"
+    if raw == "analysis_review_summary":
+        return "analysis_review_summary"
     if raw == "draft":
         return "draft"
     if raw.startswith("proofread"):
@@ -396,7 +422,7 @@ def _override_model_for_route(
     value = (overrides.get(key) or "").strip()
     if value:
         return value
-    if route_key in {"analysis", "analysis_backtrack", "review_r"}:
+    if route_key in {"analysis", "analysis_backtrack", "review_r", "review_py"}:
         return (overrides.get("plugin_model") or "").strip() or None
     if route_key == "draft":
         return (overrides.get("plugin_model") or "").strip() or None

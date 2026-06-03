@@ -9,12 +9,13 @@ import shutil
 import signal
 import subprocess
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from auto_research.agent_routing import AgentRoute, route_for
 from auto_research.context_builder import write_registered_context_ledger
+from auto_research.events import EventDetail, utcnow_iso
 from auto_research.plugin_bundle import PluginBundleInfo, load_stage_plugin_context
 from auto_research.runners.base import (
     ProviderMode,
@@ -50,6 +51,24 @@ CODEX_REQUIRED_SKILLS = {
     "proofread",
     "validate-bib",
 }
+
+
+@dataclass
+class _CodexLiveState:
+    started_at: str
+    started_monotonic: float
+    stage: str | None
+    trace_path: str | None
+    attempt: int | None
+    tool_calls: int = 0
+    text_chars: int = 0
+    last_tool_name: str = ""
+    last_tool_preview: str = ""
+    last_text_excerpt: str = ""
+    last_live_at: float = 0.0
+
+    def elapsed_s(self) -> float:
+        return round(max(0.0, time.time() - self.started_monotonic), 1)
 
 
 class CodexCLIRunner(BasicProfileMixin, TraceMixin):
@@ -227,12 +246,15 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
             route_key=route.route_key,
         )
         trace_dir = self._next_trace_dir(workspace, emit, stage, attempt)
-        prompt_path = trace_path = last_message_path = None
+        prompt_path = trace_path = stream_path = last_message_path = None
+        stream_file_path: Path | None = None
         if trace_dir is not None:
             (trace_dir / "prompt.md").write_text(prompt)
             write_registered_context_ledger(prompt, trace_dir)
             prompt_path = (trace_dir / "prompt.md").relative_to(workspace).as_posix()
             trace_path = trace_dir.relative_to(workspace).as_posix()
+            stream_file_path = trace_dir / "codex_stream.jsonl"
+            stream_path = stream_file_path.relative_to(workspace).as_posix()
             last_message_path = trace_dir / "last_message.txt"
         else:
             control = workspace / "control"
@@ -267,6 +289,13 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         cmd.append("-")
 
         t0 = time.time()
+        live_state = _CodexLiveState(
+            started_at=utcnow_iso(),
+            started_monotonic=t0,
+            stage=stage,
+            trace_path=trace_path,
+            attempt=attempt if attempt > 1 else None,
+        )
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -291,6 +320,10 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         stderr_text = ""
         timed_out = False
         last_byte_at = time.time()
+        stream_handle: TextIO | None = None
+        if stream_file_path is not None:
+            stream_handle = stream_file_path.open("a", encoding="utf-8")
+        self._write_codex_live_activity(emit, workspace, live_state, force=True, active=True)
         selector = selectors.DefaultSelector()
         assert proc.stdout is not None
         selector.register(proc.stdout, selectors.EVENT_READ)
@@ -311,6 +344,7 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
                     timeout = min(timeout, max(0.0, deadline - time.time()))
                 ready = selector.select(timeout)
                 if not ready:
+                    self._write_codex_live_activity(emit, workspace, live_state, active=True)
                     if proc.poll() is not None:
                         break
                     continue
@@ -321,8 +355,20 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
                     continue
                 last_byte_at = time.time()
                 stdout_lines.append(line)
+                if stream_handle is not None:
+                    stream_handle.write(line)
+                    stream_handle.flush()
                 try:
-                    events.append(json.loads(line))
+                    event = json.loads(line)
+                    events.append(event)
+                    changed = _update_codex_live_state(live_state, event)
+                    self._write_codex_live_activity(
+                        emit,
+                        workspace,
+                        live_state,
+                        force=changed,
+                        active=True,
+                    )
                 except json.JSONDecodeError:
                     pass
         except RunCancelled:
@@ -330,6 +376,8 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
             raise
         finally:
             selector.close()
+            if stream_handle is not None:
+                stream_handle.close()
             if proc.poll() is None:
                 try:
                     proc.wait(timeout=3)
@@ -379,9 +427,10 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
         )
         if timed_out and result.transient_class is None:
             result.transient_class = "idle_timeout"
+        if live_state.tool_calls > 0:
+            result.raw_model_usage = {**result.raw_model_usage, "tool_calls": live_state.tool_calls}
         assistant_path = result_path = None
         if trace_dir is not None:
-            (trace_dir / "codex_stream.jsonl").write_text("".join(stdout_lines))
             (trace_dir / "assistant_text.md").write_text(final_text)
             (trace_dir / "result_text.md").write_text(final_text)
             assistant_path = (trace_dir / "assistant_text.md").relative_to(workspace).as_posix()
@@ -396,8 +445,53 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
             assistant_text_path=assistant_path,
             result_text_path=result_path,
             attempt=attempt,
+            stream_path=stream_path,
         )
+        self._write_codex_live_activity(emit, workspace, live_state, force=True, active=False)
         return result
+
+    def _write_codex_live_activity(
+        self,
+        emit: Any | None,
+        workspace: Path,
+        live_state: _CodexLiveState,
+        *,
+        force: bool = False,
+        active: bool,
+    ) -> None:
+        if emit is None:
+            return
+        now = time.time()
+        if active and not force and now - live_state.last_live_at < 5.0:
+            return
+        live_state.last_live_at = now
+        elapsed_s = live_state.elapsed_s()
+        self._write_live_activity(
+            workspace,
+            run_id=str(getattr(emit, "run_id", "") or ""),
+            stage=live_state.stage,
+            trace_path=live_state.trace_path,
+            active=active,
+            started_at=live_state.started_at,
+            elapsed_s=elapsed_s,
+            tool_calls=live_state.tool_calls,
+            last_tool_name=live_state.last_tool_name,
+            last_tool_preview=live_state.last_tool_preview,
+            last_text_excerpt=live_state.last_text_excerpt,
+            attempt=live_state.attempt,
+        )
+        if active:
+            emit.emit(
+                "claude_progress",
+                detail=EventDetail.TRACE_ONLY,
+                stage=live_state.stage,
+                provider=self.provider,
+                provider_label=self.provider_label,
+                elapsed_s=elapsed_s,
+                tool_calls=live_state.tool_calls,
+                text_chars=live_state.text_chars,
+                attempt=live_state.attempt,
+            )
 
     def _resolve_route(
         self,
@@ -458,6 +552,10 @@ class CodexCLIRunner(BasicProfileMixin, TraceMixin):
 def _extract_codex_text(events: list[dict[str, Any]]) -> str:
     texts: list[str] = []
     for ev in events:
+        event_text = _codex_event_text(ev)
+        if event_text:
+            texts.append(event_text)
+            continue
         msg = ev.get("msg") if isinstance(ev.get("msg"), dict) else ev
         content = msg.get("content")
         if isinstance(content, str):
@@ -469,6 +567,110 @@ def _extract_codex_text(events: list[dict[str, Any]]) -> str:
         elif isinstance(msg.get("text"), str):
             texts.append(msg["text"])
     return "\n".join(texts).strip()
+
+
+def _update_codex_live_state(state: _CodexLiveState, event: dict[str, Any]) -> bool:
+    changed = False
+    event_type = str(event.get("type") or "")
+    item = event.get("item") if isinstance(event.get("item"), dict) else {}
+    item_type = str(item.get("type") or "")
+
+    if event_type == "item.completed" and item_type in {
+        "function_call",
+        "command_execution",
+        "web_search",
+    }:
+        state.tool_calls += 1
+        state.last_tool_name = _codex_tool_name(item_type, item)
+        state.last_tool_preview = _codex_tool_preview(item)
+        changed = True
+    elif event_type in {"function_call", "web_search_call"}:
+        state.tool_calls += 1
+        state.last_tool_name = "web_search" if event_type == "web_search_call" else _codex_tool_name(event_type, event)
+        state.last_tool_preview = _codex_tool_preview(event)
+        changed = True
+
+    text = _codex_event_text(event)
+    if text:
+        state.text_chars += len(text)
+        state.last_text_excerpt = _excerpt(text, 160)
+        changed = True
+
+    return changed
+
+
+def _codex_event_text(event: dict[str, Any]) -> str:
+    item = event.get("item") if isinstance(event.get("item"), dict) else {}
+    if item:
+        for key in ("text", "message", "content"):
+            value = item.get(key)
+            text = _text_from_value(value)
+            if text:
+                return text
+
+    msg = event.get("msg") if isinstance(event.get("msg"), dict) else event
+    for key in ("content", "text", "message"):
+        text = _text_from_value(msg.get(key))
+        if text:
+            return text
+    return ""
+
+
+def _text_from_value(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(part.strip() for part in parts if part.strip()).strip()
+    return ""
+
+
+def _codex_tool_name(item_type: str, item: dict[str, Any]) -> str:
+    for key in ("name", "tool_name"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    function = item.get("function")
+    if isinstance(function, dict):
+        name = function.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    if item_type == "command_execution":
+        return "command_execution"
+    if item_type in {"web_search", "web_search_call"}:
+        return "web_search"
+    return item_type or "tool"
+
+
+def _codex_tool_preview(item: dict[str, Any]) -> str:
+    for key in ("arguments", "input", "query", "command"):
+        if key not in item:
+            continue
+        value = item.get(key)
+        if isinstance(value, str):
+            return _excerpt(value, 160)
+        if isinstance(value, (dict, list)):
+            try:
+                return _excerpt(json.dumps(value, sort_keys=True), 160)
+            except TypeError:
+                return _excerpt(str(value), 160)
+        if value is not None:
+            return _excerpt(str(value), 160)
+    return ""
+
+
+def _excerpt(text: str, limit: int) -> str:
+    clean = " ".join(str(text).split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(0, limit - 3)].rstrip() + "..."
 
 
 def _extract_usage(events: list[dict[str, Any]]) -> dict[str, Any]:

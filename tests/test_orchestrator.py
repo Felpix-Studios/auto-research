@@ -14,7 +14,7 @@ import pytest
 
 import auto_research.orchestrator as orchestrator_module
 from auto_research import runtime
-from auto_research.budget import OPUS_47, SONNET_46
+from auto_research.budget import OPUS_48, SONNET_46
 from auto_research.budget import get as get_budget
 from auto_research.control import request_cancel, request_pause
 from auto_research.credentials import IPUMS_CREDENTIAL, CredentialRequired
@@ -62,8 +62,8 @@ def test_orchestrator_budget_model_defaults_allow_explicit_overrides():
 
     assert orchestrator_module._model_or_budget_default(None, budget.ingest_model) == SONNET_46
     assert orchestrator_module._model_or_budget_default("", budget.plugin_model) == SONNET_46
-    assert orchestrator_module._model_or_budget_default("", budget.analysis_model) == OPUS_47
-    assert orchestrator_module._model_or_budget_default("", budget.writing_model) == OPUS_47
+    assert orchestrator_module._model_or_budget_default("", budget.analysis_model) == OPUS_48
+    assert orchestrator_module._model_or_budget_default("", budget.writing_model) == OPUS_48
     assert orchestrator_module._model_or_budget_default("custom-model", budget.plugin_model) == "custom-model"
 
 
@@ -84,8 +84,8 @@ def test_provider_model_defaults_match_effort_shape():
         "ingest_model": SONNET_46,
         "reasoning_model": SONNET_46,
         "plugin_model": SONNET_46,
-        "analysis_model": OPUS_47,
-        "writing_model": OPUS_47,
+        "analysis_model": OPUS_48,
+        "writing_model": OPUS_48,
     }
     assert claude_defaults == expected_claude
     assert anthropic_defaults == expected_claude
@@ -123,6 +123,67 @@ def test_cli_runner_construction_preserves_routing_inputs():
 
     assert runner.budget_mode == "fast-and-dirty"
     assert runner.model_overrides == {"codex_model": "custom-codex"}
+
+
+def test_orchestrator_run_analysis_language_override_persists(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    RunState(workspace_path=str(ws), budget_mode="fast-and-dirty").save(ws / "state.json")
+
+    class DummyRunner:
+        provider_label = "dummy"
+
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+    monkeypatch.setattr(orchestrator_module, "create_runner", lambda *args, **kwargs: DummyRunner())
+    monkeypatch.setattr(orchestrator_module, "STAGES", [])
+    monkeypatch.setattr(final_report, "run", lambda state, runner, budget, emit: state)
+
+    rc = orchestrator_run(
+        ws,
+        "fast-and-dirty",
+        claude_bin=str(fake_claude_bin),
+        analysis_language="python",
+    )
+
+    assert rc == 0
+    assert RunState.load(ws / "state.json").analysis_language == "python"
+    events = [json.loads(line) for line in (ws / "events.jsonl").read_text().splitlines()]
+    start = next(event for event in events if event["type"] == "engine_start")
+    assert start["analysis_language"] == "python"
+    assert start["analysis_language_label"] == "Python"
+
+
+def test_orchestrator_restart_preserves_persisted_analysis_language(
+    tmp_path: Path, fake_claude_bin: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ws = tmp_path / "ws"
+    create_workspace(ws, field="econ", author="A", project_name="P")
+    RunState(
+        workspace_path=str(ws),
+        budget_mode="fast-and-dirty",
+        status=ThreadStatus.DONE.value,
+        analysis_language="python",
+    ).save(ws / "state.json")
+
+    class DummyRunner:
+        provider_label = "dummy"
+
+    monkeypatch.setenv("AUTO_RESEARCH_SKIP_PLUGIN_HEALTH", "1")
+    monkeypatch.setattr(orchestrator_module, "create_runner", lambda *args, **kwargs: DummyRunner())
+    monkeypatch.setattr(orchestrator_module, "STAGES", [])
+    monkeypatch.setattr(final_report, "run", lambda state, runner, budget, emit: state)
+
+    rc = orchestrator_run(
+        ws,
+        "fast-and-dirty",
+        claude_bin=str(fake_claude_bin),
+        restart=True,
+    )
+
+    assert rc == 0
+    assert RunState.load(ws / "state.json").analysis_language == "python"
 
 
 def test_main_stage_list_runs_pdf_verification_inside_final_polish():
@@ -262,15 +323,15 @@ def test_medium_routes_use_stage_aware_opus_efforts(
         for e in events
         if e["type"] == "claude_call_started" and e.get("stage") not in {"plugin_health"}
     }
-    assert routes["lit_review"] == (OPUS_47, "medium", "lit_review")
-    assert routes["data_finder"] == (OPUS_47, "medium", "data_finder")
-    assert routes["analysis_r1"] == (OPUS_47, "max", "analysis")
-    assert routes["review_r_r1"] == (OPUS_47, "high", "review_r")
-    assert routes["draft"] == (OPUS_47, "max", "draft")
-    assert routes["proofread_initial"] == (OPUS_47, "medium", "proofread")
-    assert routes["revise_proofread"] == (OPUS_47, "high", "revise_paper")
-    assert routes["quality_gate_r1"] == (OPUS_47, "high", "quality_gate")
-    assert routes["review_paper_r1"] == (OPUS_47, "high", "review_paper")
+    assert routes["lit_review"] == (OPUS_48, "medium", "lit_review")
+    assert routes["data_finder"] == (OPUS_48, "medium", "data_finder")
+    assert routes["analysis_r1"] == (OPUS_48, "max", "analysis")
+    assert routes["review_r_r1"] == (OPUS_48, "high", "review_r")
+    assert routes["draft"] == (OPUS_48, "max", "draft")
+    assert routes["proofread_initial"] == (OPUS_48, "medium", "proofread")
+    assert routes["revise_proofread"] == (OPUS_48, "high", "revise_paper")
+    assert routes["quality_gate_r1"] == (OPUS_48, "high", "quality_gate")
+    assert routes["review_paper_r1"] == (OPUS_48, "high", "review_paper")
 
 
 def test_plugin_model_override_flows_to_analysis_and_writing_by_default(
@@ -428,6 +489,7 @@ def test_full_orchestrator_skipping_ingest(tmp_path: Path, fake_claude_bin: Path
         "data_selection_manifest.json",
         "data_access_manifest.json",
         "analysis_manifest.json",
+        "analysis_review_manifest_round_1.json",
         "r_review_manifest_round_1.json",
         "draft_manifest.json",
         "proofread_manifest.json",

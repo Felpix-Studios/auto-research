@@ -9,8 +9,9 @@ def test_runstate_defaults():
     assert s.stages_completed == []
     assert s.cost_usd == 0.0
     assert s.manuscript_path is None
-    assert s.analysis_language == "R"
+    assert s.analysis_language == "r"
     assert s.analysis_rounds_run == 0
+    assert s.analysis_review_report_paths == []
     assert s.r_review_report_paths == []
 
 
@@ -73,5 +74,48 @@ def test_runstate_loads_existing_files_without_new_fields(tmp_path):
 
     assert s.research_track is None
     assert s.data_available is None
-    assert s.analysis_language == "R"
+    assert s.analysis_language == "r"
+    assert s.analysis_review_report_paths == []
     assert s.r_review_report_paths == []
+
+
+def test_runstate_normalizes_analysis_language_variants(tmp_path):
+    import json
+
+    for raw, expected in [
+        (None, "r"),
+        ("R", "r"),
+        ("r", "r"),
+        ("Python", "python"),
+        ("python", "python"),
+    ]:
+        data = {
+            "workspace_path": str(tmp_path),
+            "budget_mode": "fast-and-dirty",
+        }
+        if raw is not None:
+            data["analysis_language"] = raw
+        (tmp_path / "state.json").write_text(json.dumps(data))
+        state = RunState.load(tmp_path / "state.json")
+        assert state.analysis_language == expected
+
+
+def test_runstate_backfills_generic_analysis_review_fields_from_legacy_r(tmp_path):
+    import json
+
+    data = {
+        "workspace_path": str(tmp_path),
+        "budget_mode": "fast-and-dirty",
+        "analysis_language": "R",
+        "r_review_report_paths": ["quality_reports/test_r_review.md"],
+        "r_review_critical_count": 1,
+        "r_review_high_count": 2,
+    }
+    (tmp_path / "state.json").write_text(json.dumps(data))
+
+    state = RunState.load(tmp_path / "state.json")
+
+    assert state.analysis_language == "r"
+    assert state.analysis_review_report_paths == ["quality_reports/test_r_review.md"]
+    assert state.analysis_review_critical_count == 1
+    assert state.analysis_review_high_count == 2

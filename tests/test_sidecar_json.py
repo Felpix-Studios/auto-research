@@ -54,6 +54,7 @@ def test_data_finder_uses_valid_selection_sidecar(tmp_path: Path):
 
     assert runner.calls == 0
     assert selection["best_dataset"] == "Sidecar Dataset"
+    assert selection["analysis_language"] == "r"
 
 
 def test_data_finder_falls_back_to_extractor_when_sidecar_invalid(tmp_path: Path):
@@ -87,6 +88,7 @@ def test_data_finder_falls_back_to_extractor_when_sidecar_invalid(tmp_path: Path
 
     assert runner.calls == 1
     assert selection["best_dataset"] == "Extractor Dataset"
+    assert selection["analysis_language"] == "r"
 
 
 def test_review_r_uses_summary_sidecar(tmp_path: Path):

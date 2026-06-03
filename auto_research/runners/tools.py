@@ -26,6 +26,10 @@ PROTECTED_WRITE_PATHS = {
     "Bibliography_base.bib",
 }
 
+PROTECTED_WRITE_PREFIXES = (
+    ".auto_research/plugin/",
+)
+
 DEFAULT_ALLOWED_EXECUTABLES = {
     "python",
     "python3",
@@ -373,6 +377,8 @@ class WorkspaceTools:
         rel = self._rel(target)
         if rel in PROTECTED_WRITE_PATHS:
             raise ToolSecurityError(f"protected file cannot be edited by model tool: {rel}")
+        if any(rel.startswith(prefix) for prefix in PROTECTED_WRITE_PREFIXES):
+            raise ToolSecurityError(f"protected plugin copy cannot be edited by model tool: {rel}")
         return target
 
     def _rel(self, path: Path) -> str:

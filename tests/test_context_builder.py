@@ -54,11 +54,15 @@ def test_context_builder_preserves_draftable_degraded_analysis_outputs(tmp_path:
                 "stage": "analysis_loop",
                 "status": "degraded",
                 "artifacts": [
-                    {"path": "output/tables/caveated.tex", "kind": "table", "required": False}
+                    {"path": "scripts/ingest/source_ingest.R", "kind": "ingest_script", "required": False},
+                    {"path": "data/processed/source.parquet", "kind": "processed_data", "required": False},
+                    {"path": "output/tables/caveated.tex", "kind": "table", "required": False},
                 ],
                 "payload": {
                     "allows_draft": True,
                     "draft_disposition": "degraded_empirical",
+                    "ingest_scripts": ["scripts/ingest/source_ingest.R"],
+                    "processed_data": ["data/processed/source.parquet"],
                     "scripts": ["scripts/R/analysis.R"],
                     "run_script": "scripts/R/99_run_all.R",
                     "tables": ["output/tables/caveated.tex"],
@@ -75,6 +79,8 @@ def test_context_builder_preserves_draftable_degraded_analysis_outputs(tmp_path:
 
     assert "output/tables/caveated.tex" in context
     assert "scripts/R/analysis.R" in context
+    assert "scripts/ingest/source_ingest.R" in context
+    assert "data/processed/source.parquet" in context
     assert "causal_credibility.json" in context
 
 

@@ -13,6 +13,7 @@ final class ResearchThread: ObservableObject, Identifiable {
     @Published var status: ThreadStatus = .idle
     @Published var budgetMode: BudgetMode = .caffeinatedPostDoc
     @Published var providerMode: ProviderMode = .claudeCodeCLI
+    @Published var analysisLanguage: AnalysisLanguage = .r
     @Published var currentStage: String? = nil
     @Published var events: [EngineEvent] = []
     @Published var costUSD: Double = 0.0
@@ -39,6 +40,7 @@ final class ResearchThread: ObservableObject, Identifiable {
     @Published var costForecast: CostForecastDisk? = nil
     @Published var liveActivity: LiveActivityDisk? = nil
     @Published var liveArtifacts: LiveArtifactDisk? = nil
+    @Published var eventListSnapshot: EventListSnapshot = .empty
     @Published var credentialRequest: CredentialRequest? = nil
     @Published var rawEventCount: Int = 0
     @Published var compactEventCount: Int = 0
@@ -85,6 +87,7 @@ final class ResearchThread: ObservableObject, Identifiable {
         tailEventsFromDisk()
         readSidecarsFromDisk()
         refreshEventCounts()
+        rebuildEventListSnapshot()
         applyEventAggregatesWhenStateTotalsAreMissing(diskState)
     }
 
@@ -107,6 +110,7 @@ final class ResearchThread: ObservableObject, Identifiable {
             assignIfChanged(\.budgetMode, bm)
         }
         assignIfChanged(\.providerMode, diskState.providerMode ?? .claudeCodeCLI)
+        assignIfChanged(\.analysisLanguage, diskState.analysisLanguage ?? .r)
         let fallbackStage = runtime?.isLive() == true ? runtime?.activeStage : nil
         assignIfChanged(\.currentStage, effective == .interrupted ? nil : (diskState.currentStage ?? fallbackStage))
         assignIfChanged(\.costUSD, diskState.costUSD ?? 0.0)
@@ -179,6 +183,18 @@ final class ResearchThread: ObservableObject, Identifiable {
         assignIfChanged(\.compactEventCount, events.filter(\.isCompactVisible).count)
     }
 
+    private func rebuildEventListSnapshot() {
+        assignIfChanged(
+            \.eventListSnapshot,
+            EventListSnapshot.build(
+                events: events,
+                liveArtifacts: liveArtifacts,
+                currentStage: currentStage,
+                workspaceURL: workspaceURL
+            )
+        )
+    }
+
     private func applyEventAggregatesWhenStateTotalsAreMissing(_ diskState: ThreadDiskState?) {
         guard !events.isEmpty else { return }
         let totals = events.reduce((cost: 0.0, tokensIn: 0, tokensOut: 0)) { partial, event in
@@ -248,6 +264,7 @@ final class ResearchThread: ObservableObject, Identifiable {
             workspaceURL: workspaceURL,
             mode: budgetMode,
             providerMode: providerMode,
+            analysisLanguage: analysisLanguage,
             settings: settings,
             resume: resume,
             restart: restart

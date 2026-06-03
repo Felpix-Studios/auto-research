@@ -1,16 +1,18 @@
 # social-science-research — Plugin Contract
 
-Distilled reference for the plugin auto-research orchestrates. The plugin lives at `/Users/kevin/Developer/2026/social-science-research/`. Its own `CLAUDE.md` has the full inter-component dependency map and is the authoritative source — this file is the subset auto-research depends on.
+Distilled reference for the plugin auto-research orchestrates. The upstream plugin source lives at `/Users/kevin/Developer/2026/social-science-research/`, while AutoResearch runs from the bundled snapshot under `auto_research/bundled_plugins/social-science-research/` by default. The upstream plugin's own guidance has the full inter-component dependency map; this file is the subset auto-research depends on.
 
 ---
 
 ## How auto-research invokes the plugin and skill ports
 
-AutoResearch now has four provider modes. The original Claude Code mode remains
-the default and continues to use Claude slash commands. Codex CLI mode uses the
-Social Science Research Codex plugin. Direct API modes load the Codex plugin's
-skill/rule/agent Markdown and execute the same file-based workflow through
-provider-neutral workspace tools.
+AutoResearch has four provider modes. The original Claude Code mode remains
+the default. Installed-plugin Claude mode can use native slash commands; bundled
+Claude mode, Codex CLI mode, and direct API modes use AutoResearch's bundled
+prompt adapter. The adapter materializes the bundled plugin into each workspace
+at `.auto_research/plugin/social-science-research`, loads the relevant
+skill/rule/agent/reference Markdown, and executes the same file-based workflow
+through the selected provider.
 
 See `provider-contract.md` for runner result fields, events, credentials, and
 tool sandbox policy.
@@ -58,21 +60,28 @@ For each: input precondition (files that must exist), output postcondition (file
 - **Reads:** latest `quality_reports/specs/project_spec_*.md` or top-level `quality_reports/project_spec_*.md`, `references/domain-profile.md`, optional user context
 - **Writes:** `quality_reports/data_exploration_<topic>.md`
 - **Launches agents:** `explorer`, `explorer-critic`
-- **Postcondition:** new `data_exploration_*.md` file exists with ranked candidates, recommended path forward, access path, and R ingest recipe
+- **Postcondition:** new `data_exploration_*.md` file exists with ranked candidates, recommended path forward, access path, selected `analysis_language`, and selected-language ingest recipe
 - **Gotcha:** Auto-research only treats original empirical estimates as supported when the selected data are public and automatable. Restricted/manual-access data keep the run empirical but continue as a caveated proposal/analysis note after bounded retries rather than silently switching to theory.
 
 ### `/data-analysis <description>`
-- **Reads:** `rules/r-code-conventions.md` (auto-loaded via path matcher), dataset path/access recipe from `/data-finder`
-- **Writes:** `scripts/R/<name>.R`, `output/analysis/`, `output/diagnostics/`, `output/figures/`, `output/tables/`
-- **Postcondition:** at least one R script and at least one output artifact exist
-- **Gotcha:** Auto-research forces R by default and verifies artifacts before drafting. Degraded real-data artifacts may still be passed forward with explicit caveats and disabled clean causal claims.
+- **Reads:** selected-language dataset path/access recipe from `/data-finder`, data-analysis sibling files under `${CLAUDE_SKILL_DIR}/references/` and `${CLAUDE_SKILL_DIR}/templates/`, and R conventions when running R
+- **Writes:** `scripts/ingest/<name>_ingest.R|.py` for slow extraction when needed, `data/processed/<name>.csv|.parquet` for cleaned intermediates, selected-language scripts under `scripts/R/` or `scripts/python/`, and artifacts under `output/analysis/`, `output/diagnostics/`, `output/figures/`, `output/tables/`
+- **Postcondition:** at least one selected-language script and at least one output artifact exist
+- **Gotcha:** AutoResearch defaults to R but may select Python per workspace. The orchestrator supplies `scripts/R/00_engine_contract.R` or `scripts/python/00_engine_contract.py`, requires a run-all script in the selected script directory, and verifies artifacts before drafting. `data/processed/*` files are useful intermediates but do not count as final analysis outputs. Provenance must include at least one verified original raw/source input plus any derivative processed file used by analysis. Degraded real-data artifacts may still be passed forward with explicit caveats and disabled clean causal claims.
 
 ### `/review-r all`
 - **Reads:** `scripts/R/*.R`, `output/**`
 - **Writes:** `quality_reports/*_r_review.md`
 - **Launches agent:** `r-reviewer`
 - **Postcondition:** new R review report exists
-- **Gotcha:** Critical or High findings trigger a bounded `/data-analysis` fix loop: Low 1 repair, Medium 2 repairs, High 3 repairs. Substantive identification/causal-credibility blockers should be classified separately from transient execution failures and may proceed with caveats.
+- **Gotcha:** `/review-r` is R-only. Critical or High findings trigger a bounded `/data-analysis` fix loop: Low 1 repair, Medium 2 repairs, High 3 repairs. Substantive identification/causal-credibility blockers should be classified separately from transient execution failures and may proceed with caveats.
+
+### AutoResearch Python analysis review
+- **Reads:** `scripts/python/*.py`, Python run-all script, `output/**`, logs, diagnostics, tables, figures, and `output/analysis/data_provenance.json`
+- **Writes:** `quality_reports/*_python_review.md` and `quality_reports/python_review_summary_round_<N>.json`
+- **Launches agent:** no slash command; AutoResearch runs a noninteractive provider prompt with `skills/data-analysis`, `rules/analysis-verification.md`, `rules/quality-gates.md`, Python identification references, and the verifier context
+- **Postcondition:** new Python review report and `analysis_review_manifest_round_<N>.json` exist
+- **Gotcha:** Python mode never calls `/review-r`. It uses the same Critical/High summary schema and bounded repair behavior as R mode.
 
 ### `/write-paper`
 - **Reads:** `CLAUDE.md`, `quality_reports/specs/`, `quality_reports/lit_review_*.md`, `output/tables/**`, `output/figures/**`, `output/**/*.rds|*.pkl|*.parquet`
@@ -179,8 +188,12 @@ The most relevant for auto-research: `quality-gates.md` defines the 0-100 score 
 ├── references/
 │   ├── domain-profile.md
 │   └── papers/                 # input PDFs (Mode A)
-├── input/                      # input dataset (Mode B)
+├── data/
+│   ├── raw/                     # verified downloaded/local source files
+│   └── processed/               # cleaned intermediates from ingest scripts
 ├── Bibliography_base.bib       # owned by orchestrator
+├── .auto_research/plugin/social-science-research/
+│   └── ...                      # materialized bundled plugin snapshot
 ├── quality_reports/            # plugin writes here
 │   ├── specs/                  # project_spec_*.md (also at top level — both work)
 │   ├── plans/                  # plan files (claude writes via plan-first-workflow rule)
@@ -191,6 +204,7 @@ The most relevant for auto-research: `quality-gates.md` defines the 0-100 score 
 │   ├── paper_review_*.md
 │   ├── quality_gate_*.md
 │   └── revision_summary_*.md
+├── scripts/ingest/             # non-tabular/API extraction scripts
 ├── scripts/{R,python}/         # /data-analysis writes
 ├── output/{analysis,diagnostics,figures,tables}/
 └── manuscripts/                # /write-paper writes
@@ -198,9 +212,14 @@ The most relevant for auto-research: `quality-gates.md` defines the 0-100 score 
 
 ---
 
-## ${CLAUDE_PLUGIN_ROOT}
+## `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_SKILL_DIR}`
 
-When skills reference templates or seed files, they use `${CLAUDE_PLUGIN_ROOT}` which expands to the plugin's install path. Auto-research never needs to set or read this — it's an internal plugin convention. Mentioned only because some skills (`/research-setup`, `/session-log`) read seed files from there. Since auto-research bypasses those, it doesn't matter operationally.
+When skills reference templates or seed files, they use `${CLAUDE_PLUGIN_ROOT}` for the plugin root and `${CLAUDE_SKILL_DIR}` for the active skill directory. In bundled AutoResearch workspaces these resolve conceptually to:
+
+- `${CLAUDE_PLUGIN_ROOT}` → `.auto_research/plugin/social-science-research`
+- `${CLAUDE_SKILL_DIR}` → `.auto_research/plugin/social-science-research/skills/<skill-name>`
+
+The data-analysis skill now reads sibling files from `${CLAUDE_SKILL_DIR}/references/` and `${CLAUDE_SKILL_DIR}/templates/`. The prompt adapter must make those files available to non-Claude providers and should point models to the materialized workspace plugin copy.
 
 ---
 
