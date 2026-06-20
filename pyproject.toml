@@ -7,6 +7,10 @@ name = "auto-research"
 version = "0.1.0"
 description = "Drives the social-science-research Claude Code plugin to auto-generate research papers."
 authors = [{ name = "Kevin Li" }]
+license = { text = "Apache-2.0" }
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+]
 requires-python = ">=3.11"
 dependencies = [
     "pymupdf>=1.24",

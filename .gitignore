@@ -36,6 +36,13 @@ htmlcov/
 runs/
 cache/
 
+# Dev / prototype scratch (not for public repo)
+scripts/dryrun.py
+DRYRUN.md
+NEXT_SESSION.md
+plan.md
+/references/
+
 # Swift / SPM
 macos/.build/
 macos/.swiftpm/
